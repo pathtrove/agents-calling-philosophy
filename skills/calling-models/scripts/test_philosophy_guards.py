@@ -110,6 +110,17 @@ class PurposeRoutingTests(unittest.TestCase):
         self.assertIn("勿用 wb/glm-5.3-flash", proc.stdout)
         self.assertIn("- pj-lab/glm-5.3-flash", proc.stdout)
 
+    def test_specific_purpose_beats_overview_and_chinese_overview_phrases(self):
+        proc_sr = self.run_ask("现在有哪些强模型能用")
+        self.assert_compact_card(proc_sr)
+        self.assertIn("用途：强模型 / 复核 / 深度推理", proc_sr.stdout)
+
+        for phrase in ("现在有哪些模型能用", "能用什么模型", "有什么可用模型"):
+            with self.subTest(phrase=phrase):
+                proc_ov = self.run_ask(phrase)
+                self.assert_compact_card(proc_ov)
+                self.assertIn("可用入口总览", proc_ov.stdout)
+
     def test_overview_with_live_status(self):
         proc = self.run_ask("现在哪些能用", disable_live=False)
         self.assert_compact_card(proc)
@@ -264,6 +275,81 @@ class LlmCallPolicyTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("已下线，禁止静默替换", proc.stderr)
+
+    def test_targets_priority_by_api_and_id_plus_bare_high_cost_names(self):
+        data = json.loads((REAL_LOCAL / "targets.json").read_text(encoding="utf-8"))
+        # Shared alias across two channels: direct boyue vs ask_first suige
+        data["targets"].insert(0, {
+            "id": "boyue/shared-entry",
+            "aliases": ["shared-entry", "boyue/shared-entry"],
+            "kind": "cpa-v1",
+            "api_id": "cpa-boyue",
+            "model": "boyue/shared-entry",
+            "ask_first": False,
+            "state": "available",
+        })
+        data["targets"].append({
+            "id": "suige/shared-entry",
+            "aliases": ["shared-entry", "suige/shared-entry"],
+            "kind": "cpa-v1",
+            "api_id": "cpa-suige",
+            "model": "suige/shared-entry",
+            "ask_first": True,
+            "ask_first_reason": "收费 suige 通道",
+            "state": "available",
+        })
+        # Exact id on cpa-boyue beats alias hit on another cpa-boyue target
+        data["targets"].insert(0, {
+            "id": "boyue/alias-first",
+            "aliases": ["boyue/exact-id-target"],
+            "kind": "cpa-v1",
+            "api_id": "cpa-boyue",
+            "model": "boyue/alias-first",
+            "ask_first": True,
+            "ask_first_reason": "should lose to exact id",
+            "state": "available",
+        })
+        data["targets"].append({
+            "id": "boyue/exact-id-target",
+            "aliases": ["boyue/exact-id-target"],
+            "kind": "cpa-v1",
+            "api_id": "cpa-boyue",
+            "model": "boyue/exact-id-target",
+            "ask_first": False,
+            "state": "available",
+        })
+        local = _write_minimal_local(self.tmp.name, data)
+        # Same alias picks matching api_id instead of breaking on first entry
+        p_suige = self.run_llm(["--local-dir", str(local), "--api", "cpa-suige", "--model", "shared-entry", "--dry-run"], local_flag=False)
+        self.assertEqual(p_suige.returncode, 2, p_suige.stderr)
+        self.assertIn("[已拦截]", p_suige.stderr)
+        p_boyue = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", "shared-entry", "--dry-run"], local_flag=False)
+        self.assertEqual(p_boyue.returncode, 0, p_boyue.stderr)
+        p_exact = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", "boyue/exact-id-target", "--dry-run"], local_flag=False)
+        self.assertEqual(p_exact.returncode, 0, p_exact.stderr)
+
+        # Bare unlisted high-cost model names blocked via --api or local 8317 --base-url
+        for model in ("claude-opus-5-6", "claude-fable-5-6", "claude-sonnet-5-6", "gpt-6.3-astra"):
+            with self.subTest(via="api", model=model):
+                p = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", model, "--dry-run"], local_flag=False)
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertIn("[已拦截]", p.stderr)
+            for base in ("http://127.0.0.1:8317/v1", "http://localhost:8317/v1"):
+                with self.subTest(via=base, model=model):
+                    p = self.run_llm(
+                        ["--local-dir", str(local), "--base-url", base, "--key-env", "TEST_KEY", "--model", model, "--dry-run"],
+                        env_extra={"TEST_KEY": "x"},
+                        local_flag=False,
+                    )
+                    self.assertEqual(p.returncode, 2, p.stderr)
+                    self.assertIn("[已拦截]", p.stderr)
+        p_ok = self.run_llm(
+            ["--local-dir", str(local), "--base-url", "http://127.0.0.1:8317/v1", "--key-env", "TEST_KEY", "--model", "claude-opus-5-6", "--user-approval", "文浩说用 opus", "--dry-run"],
+            env_extra={"TEST_KEY": "x"},
+            local_flag=False,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertIn("[ask_first 已放行]", p_ok.stderr)
 
     def test_all_failed_emits_stop_ask_hint(self):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fail400Handler)

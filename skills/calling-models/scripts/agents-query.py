@@ -938,12 +938,12 @@ _FALLBACK_STOP_ASK_LINE = "兜底：若上述免问通道均不通，直接向�
 _LIVE_STATUS_URL = "http://127.0.0.1:8317/tools-status/models"
 
 _PURPOSE_PATTERNS = (
-    ("overview", re.compile(r"(哪些能用|什么能用|模型列表|可用模型|入口表|清单|\bgateway\b|\bavailable\b|\blist\b)", re.I)),
     ("strong_review", re.compile(r"(强模型|比.*强|更强|复核|审查|深.{0,2}推理|深度分析|\breview\b|\bstrong\b)", re.I)),
     ("vision", re.compile(r"(看图|识图|读图|图片|视觉|多模态|\bvision\b|\bimage\b)", re.I)),
     ("judge", re.compile(r"(批量判定|判定|分类|打分|筛查|\bjudge\b|\bnoul\b|\bchoice\b|\bscore\b)", re.I)),
     ("pdf_parse", re.compile(r"(pdf|论文解析|文档解析|解析|\bparse\b)", re.I)),
     ("coding_cheap", re.compile(r"(写代码|看代码|代码|便宜|廉价|杂事|低成本|免费|省钱|\bcheap\b|\bfree\b|\bcoding\b)", re.I)),
+    ("overview", re.compile(r"(哪些.{0,4}(?:能用|可用)|能用什么|有什么.{0,4}模型|什么能用|模型列表|可用模型|入口表|清单|\bgateway\b|\bavailable\b|\blist\b)", re.I)),
 )
 
 _PURPOSE_SPECS = {

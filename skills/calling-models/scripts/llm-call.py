@@ -146,6 +146,10 @@ _ROUTE_ASK_RE = re.compile(
     r'(先问|ask_first|须文浩点名|未授权|requires\s+wenhao\s+approval|require\s+asking\s+wenhao)',
     re.I,
 )
+_BARE_HIGH_COST_RE = re.compile(
+    r'^(?:claude-(?:[0-9.]+-)*(?:opus|fable|sonnet)(?:[-._0-9a-z]*)?|gpt-\d+(?:\.\d+)?-astra(?:[-._0-9a-z]*)?|opus|fable|sonnet|astra)$',
+    re.I,
+)
 _STOP_ASK_FAIL_HINT = (
     '提示：当前免问通道调用失败；若其余免问通道也均不通，请直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要继续轮番空试。'
 )
@@ -226,7 +230,17 @@ def _block_ask_first(model, channel_label, reason, user_approval):
     print('[ask_first 已放行] user-approval: %s' % approval, file=sys.stderr)
 
 
-def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label):
+def _is_local_8317_url(url):
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.hostname in ('127.0.0.1', 'localhost', '::1') and parsed.port == 8317
+    except ValueError:
+        return False
+
+
+def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label, base_url=''):
     m = (model or '').strip()
     m_low = m.casefold()
     api_id = (api or '').strip()
@@ -240,24 +254,44 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
         )
         sys.exit(2)
 
-    allow_remote = bool(api_id) or m_low.startswith(_CONTROLLED_MODEL_PREFIXES)
+    is_local_8317 = _is_local_8317_url(base_url or channel_label)
+    allow_remote = bool(api_id) or is_local_8317 or m_low.startswith(_CONTROLLED_MODEL_PREFIXES)
     targets_data = _load_targets_for_policy(local_dir, allow_remote_fetch=allow_remote)
     matched = None
+    matched_rank = None
     if targets_data is not None:
         key = _normalize_key(m)
         for target in targets_data.get('targets') or []:
             if not isinstance(target, dict):
                 continue
+            tid_key = _normalize_key(target.get('id') or '') if isinstance(target.get('id'), str) else ''
+            id_exact = bool(key and tid_key and key == tid_key)
             cand_keys = set()
-            for field in (target.get('id'), target.get('model')):
-                if isinstance(field, str) and field.strip():
-                    cand_keys.add(_normalize_key(field))
+            if tid_key:
+                cand_keys.add(tid_key)
+            model_val = target.get('model')
+            if isinstance(model_val, str) and model_val.strip():
+                cand_keys.add(_normalize_key(model_val))
             for alias in target.get('aliases') or []:
                 if isinstance(alias, str) and alias.strip():
                     cand_keys.add(_normalize_key(alias))
-            if key and key in cand_keys:
+            if not (key and key in cand_keys):
+                continue
+            t_api = _normalize_key(target.get('api_id') or '') if isinstance(target.get('api_id'), str) else ''
+            api_match = bool(api_low and t_api == api_low)
+            if id_exact and api_match:
+                rank = 0
+            elif api_match:
+                rank = 1
+            elif id_exact:
+                rank = 2
+            else:
+                rank = 3
+            if matched_rank is None or rank < matched_rank:
                 matched = target
-                break
+                matched_rank = rank
+                if rank == 0:
+                    break
 
     if matched is not None:
         if matched.get('state') == 'unavailable':
@@ -305,6 +339,9 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
         return
     if api_low == 'cpa-wb' and 'deepseek-' not in m_low:
         _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
+        return
+    if (api_id or is_local_8317) and _BARE_HIGH_COST_RE.match(m_low):
+        _block_ask_first(m, channel_label, '未单列高价模型名，须先征得用户同意', user_approval)
         return
     if api_id and api_low not in _DIRECT_APIS and route_notes and _ROUTE_ASK_RE.search(route_notes):
         _block_ask_first(m, channel_label, '路由备注标明须先问用户', user_approval)
@@ -680,7 +717,7 @@ def main():
         die('base URL is not a valid URL (scheme://host[:port]/path)')
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         die('base URL is not a valid URL (scheme://host[:port]/path)')
-    check_model_policy(a.model, a.api, route_notes, local_dir, a.user_approval, a.api or base)
+    check_model_policy(a.model, a.api, route_notes, local_dir, a.user_approval, a.api or base, base_url=base)
     if a.api:
         _, creds = data_paths()
         key = read_credential(creds, pending_cred)
