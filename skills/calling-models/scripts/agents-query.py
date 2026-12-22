@@ -592,6 +592,8 @@ def _enrich_target(target, routes_by_id, source_str=None):
             resolved["auth_scheme"] = auth_scheme
         if route_state and route_state != "-":
             resolved["route_state"] = route_state
+    if target.get("state") == "unavailable":
+        resolved["notice"] = _retired_notice(target)
     if source_str is not None:
         resolved["source"] = source_str
     return _compact_dict(resolved)
@@ -637,6 +639,7 @@ def _candidate_summary(target, routes_by_id):
         "invoke",
         "machines",
         "replacement",
+        "notice",
         "reason",
         "notes",
     )
@@ -817,6 +820,13 @@ _TABLE2_STATE_LABELS = {
 }
 
 
+def _retired_notice(target):
+    replacement = target.get("replacement")
+    if isinstance(replacement, str) and replacement.strip():
+        return f"已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 {replacement.strip()}，不要自己换。"
+    return "已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。"
+
+
 def render_entries_markdown(targets_data, route_rows):
     """Deterministically render local/entries.md from targets.json + api-routes.tsv.
 
@@ -871,6 +881,8 @@ def render_entries_markdown(targets_data, route_rows):
     ])
     for t in non_available:
         details = []
+        if t.get("state") == "unavailable":
+            details.append(_md_cell(_retired_notice(t)))
         if t.get("reason"):
             details.append(_md_cell(t["reason"]))
         if t.get("notes"):
@@ -1025,6 +1037,8 @@ def _format_candidate_block(cand):
         parts.append("  " + " | ".join(meta))
     if cand.get("invoke"):
         parts.append(f"  怎么调: {cand['invoke']}")
+    if cand.get("state") == "unavailable":
+        parts.append(f"  提示: {cand.get('notice') or _retired_notice(cand)}")
     if cand.get("replacement"):
         parts.append(f"  替代: {cand['replacement']}")
     if cand.get("notes"):
@@ -1079,6 +1093,7 @@ def _format_ask_result(name, result):
         lines = [
             f"状态  {_STATE_LABELS['unavailable']}",
             f"名称/ID  {result.get('id', '')}",
+            f"提示  {result.get('notice') or _retired_notice(result)}",
         ]
         if result.get("model"):
             lines.append(f"模型  {result['model']}")
@@ -1173,7 +1188,10 @@ def _run_resolve(args):
     if result.get("state") != "available":
         reason = result.get("reason") or f"state={result.get('state')}"
         replacement = result.get("replacement")
-        msg = f"目标不可用 ({result.get('state')}): {reason}"
+        if result.get("state") == "unavailable":
+            msg = f"目标不可用 (unavailable): {result.get('notice') or _retired_notice(result)} 原因: {reason}"
+        else:
+            msg = f"目标不可用 ({result.get('state')}): {reason}"
         if replacement:
             msg += f" -> replacement={replacement}"
         print(msg, file=sys.stderr)

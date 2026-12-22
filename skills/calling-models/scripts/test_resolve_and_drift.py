@@ -1030,12 +1030,74 @@ class SingleSourceAskAndDriftTests(unittest.TestCase):
         self.assertIn("待核  Check price.", out2)
 
     def test_ask_unavailable_reports_reason_and_replacement_never_available(self):
+        expected = "已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 jev，不要自己换。"
         code, out, _ = self.run_cli("ask", "vela")
         self.assertEqual(code, 0)
         self.assertIn("已下线/不可用", out)
+        self.assertIn(expected, out)
         self.assertIn("Decommissioned 2026-12-22.", out)
         self.assertIn("jev", out)
         self.assertNotIn("可用 (available)", out)
+
+        code_r, out_r, err_r = self.run_cli("resolve", "vela", "--json")
+        self.assertEqual(code_r, 1)
+        data_r = json.loads(out_r)
+        self.assertEqual(data_r["notice"], expected)
+        self.assertIn(expected, err_r)
+
+        code_t, out_t, err_t = self.run_cli("resolve", "vela")
+        self.assertEqual(code_t, 1)
+        self.assertIn(expected, out_t)
+        self.assertIn(expected, err_t)
+
+        entries_text = (self.local / "entries.md").read_text(encoding="utf-8")
+        self.assertIn(expected, entries_text)
+
+    def test_unavailable_without_replacement_notice_everywhere(self):
+        bad_free = json.loads((self.local / "targets.json").read_text(encoding="utf-8"))
+        bad_free["targets"].append({
+            "id": "legacy-tool",
+            "aliases": ["legacy-tool"],
+            "kind": "cpa-tool",
+            "api_id": "tool",
+            "tool": "legacy-tool",
+            "ask_first": False,
+            "state": "unavailable",
+            "verified_at": "2026-12-22",
+            "reason": "Removed with no successor.",
+        })
+        (self.local / "targets.json").write_text(json.dumps(bad_free, ensure_ascii=False), encoding="utf-8")
+        rc_w, _, err_w = self.run_cli("render-entries", "--write")
+        self.assertEqual(rc_w, 0, err_w)
+
+        expected = "已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。"
+        code_a, out_a, _ = self.run_cli("ask", "legacy-tool")
+        self.assertEqual(code_a, 0)
+        self.assertIn(expected, out_a)
+
+        code_r, out_r, err_r = self.run_cli("resolve", "legacy-tool", "--json")
+        self.assertEqual(code_r, 1)
+        self.assertEqual(json.loads(out_r)["notice"], expected)
+        self.assertIn(expected, err_r)
+
+        entries_text = (self.local / "entries.md").read_text(encoding="utf-8")
+        self.assertIn(expected, entries_text)
+
+    def test_codex_default_model_in_ask_resolve_and_drift(self):
+        data = json.loads((self.local / "targets.json").read_text(encoding="utf-8"))
+        for target in data["targets"]:
+            if target["id"] == "codex":
+                target["invoke"] = "codex -m gpt-6-luna -c model_reasoning_effort='\"max\"'；codex exec -m gpt-6-luna -c model_reasoning_effort='\"max\"' -；codex-off exec resume <id> -"
+                target["notes"] = "用户未点名时默认用 -m gpt-6-luna、effort max，切勿编造模型名。"
+        (self.local / "targets.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        rc_w, _, err_w = self.run_cli("render-entries", "--write")
+        self.assertEqual(rc_w, 0, err_w)
+        proc = self.run_drift()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        code_a, out_a, _ = self.run_cli("ask", "codex")
+        self.assertEqual(code_a, 0)
+        self.assertIn("-m gpt-6-luna", out_a)
+        self.assertIn("max", out_a)
 
     def test_families_disambiguation_in_ask_and_resolve(self):
         code_a, out_a, _ = self.run_cli("ask", "gemini")
