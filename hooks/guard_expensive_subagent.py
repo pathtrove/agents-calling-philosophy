@@ -52,6 +52,13 @@ CLAUSE_SPLIT_RE = re.compile(r"[。！？!?；;\n,.，]+")
 SYS_REMINDER_RE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S | re.I)
 CTX_SUMMARY_RE = re.compile(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", re.S | re.I)
 
+NON_HUMAN_USER_PREFIXES = (
+    "[agentbus]",
+    "<task-notification>",
+    "another claude session",
+    "this session is being continued",
+)
+
 NEGATE_MENTION_RE = re.compile(
     r"(不要用|别用|别派|不用|勿用|禁用|禁止|不能用|不允许|不准|避免|不要|don't\s+use|do\s+not\s+use|never\s+use|avoid|without)",
     re.I,
@@ -99,6 +106,19 @@ def _extract_plain_text(content):
     return ""
 
 
+def _is_human_user_record(rec, text):
+    if rec.get("isCompactSummary"):
+        return False
+    origin = rec.get("origin")
+    if isinstance(origin, dict) and origin:
+        return str(origin.get("kind") or "").strip().lower() == "human"
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip().lower() == "human"
+    if origin is not None and not (isinstance(origin, str) or isinstance(origin, dict)):
+        return False
+    return not text.lstrip().casefold().startswith(NON_HUMAN_USER_PREFIXES)
+
+
 def _is_approved_by_transcript(transcript_path, target_family):
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         return True  # fail-open
@@ -137,7 +157,7 @@ def _is_approved_by_transcript(transcript_path, target_family):
 
         if rtype == "user" and not rec.get("isMeta") and (role is None or role == "user"):
             text = _extract_plain_text(content)
-            if not text:
+            if not text or not _is_human_user_record(rec, text):
                 continue
 
             for clause in CLAUSE_SPLIT_RE.split(text):
