@@ -15,9 +15,18 @@
   - 修复 `llm-call.py --out /dev/stdout`（或任意非普通文件）在 `load_done()` 中阻塞挂起的问题（`#14`），普通文件断点续跑保持不变。
   - 4 项展示微调：`BOTH_DOWN_STOP_MSG` 改为「经网关的模型多半也调不通」；`resolve` 在仅 `/tools-status/models` 不可用且无缓存时于 `stderr` 输出 `MODELS_DOWN_STOP_MSG`（保持 `--json` stdout 严格合法 JSON）；总览不可用/降级恢复时间显示为 `(预计恢复 <timestamp>)`；`show harnesses` 在 `stderr` 说明其输出为未经客户端新鲜度与故障规则判定的原始 API JSON（保持 `stdout` 严格合法 JSON）。
 
+- **收口加固（Commit 4，`docs#678`）**：
+  - 补齐 `setsid` 包装器、`<` 输入文件重定向与 `<<<` here-string 送脚本、`(...)` 子 shell 括号 / `{ ...; }` 花括号与 `if`/`then`/`elif`/`else`/`fi`/`while`/`until`/`do`/`done`/`!` 关键字剥离、`python3 - <<'EOF'`（及 stdin）内 `subprocess.run` 检查，并将递归层数上限 `MAX_DEPTH` 由 `4` 上调至 `12`；
+  - 状态表可达时未登记模型一律按 `ask_first` 拦截；状态表不可达时放行已知免问模型（`haiku`/`claude-haiku-*`、`luna`/`gpt-6-luna`/`boyue/gpt-6-luna`、`gemini-helium*`/`ag/gemini-helium*`、`deepseek-flash`/`wb|yf|auto-free|pj-lab/deepseek-flash`），其余未知或高价模型拦截；
+  - 中枢 `node.db` `incoming2` 核验新增 `to_key` 精确会话号匹配（覆盖 Claude Code 主会话、子代理所属主会话、AGY 当前会话），不按 `origin.kind == "peer"` 误拒正常中枢消息；
+  - 修复经 `wsl-shell` 传递并由 `$(cat /tmp/m.json)` 作为普通参数传给 `python3` 时，内含字面反引号的 JSON 数据被误当命令解析的误拦（保持命令位置 `$(cat f.sh)` 仍拦截）；
+  - 审计日志 `ask-first-approvals.jsonl` 在 `jev` 判通过时写入 `jev_model`（`d3-ultra`）与 `jev_scores`（`d`/`a`/`y`/`r`）；
+  - 单测全部接入本地离线 mock（含 `/tool/jev/systemone` 与 `/tools-status/*`），在无网关凭据隔离环境下全量通过。
+
 ### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
 
 - 无法在本地读取的远端脚本内容；
+- 用 `sed` 现场拼脚本、把脚本打包后在函数里调用、整条命令放进变量或数组、`eval`、`find -exec`、`sudo -u`、`tmux new`、函数传参；
 - 本地既有脚本文件内无法静态算出的变量模型名（如磁盘上已存在的 `batch.sh` 内 `codex exec -m "$MODEL"`）默认放行；
 - `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
 - `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；

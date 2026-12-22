@@ -109,6 +109,8 @@ def main():
                 quote=res.quote,
                 approved_at=res.approved_at,
                 source=res.source,
+                jev_model=res.jev_model,
+                jev_scores=res.jev_scores,
             )
         except Exception:
             pass

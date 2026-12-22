@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Optional
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -238,6 +239,8 @@ class ApprovalResult:
     approved_at: str = ""
     reason: str = ""
     denied_recently_expensive: bool = False
+    jev_model: str = ""
+    jev_scores: Optional[dict] = None
 
 
 def _routes():
@@ -293,6 +296,42 @@ def scrub_secrets(text):
         else:
             out = pat.sub("***", out)
     return out
+
+
+_FALLBACK_GATED_PREFIXES = (
+    "suige/",
+    "fh/",
+    "zzz/",
+    "auto-interactive/",
+    "auto-batch/",
+)
+
+
+def is_known_direct_fallback_model(model):
+    """Return True ONLY for known direct/free models when /tools-status is unreachable."""
+    raw = str(model or "").strip().casefold()
+    if not raw:
+        return False
+    if raw.startswith(_FALLBACK_GATED_PREFIXES):
+        return False
+    tail = raw.rsplit("/", 1)[-1]
+    norm_raw = re.sub(r"[\s_]+", "-", normalize_for_match(raw)).strip("-")
+    norm_tail = re.sub(r"[\s_]+", "-", normalize_for_match(tail)).strip("-")
+    if norm_tail == "haiku" or norm_tail.startswith("claude-haiku-"):
+        return True
+    if norm_tail in ("luna", "gpt-6-luna") or norm_raw in ("luna", "gpt-6-luna", "boyue/gpt-6-luna"):
+        return True
+    if norm_tail in ("helium", "gemini-helium") or norm_tail.startswith("gemini-helium-"):
+        return True
+    if norm_tail == "deepseek-flash" or norm_raw in (
+        "deepseek-flash",
+        "wb/deepseek-flash",
+        "yf/deepseek-flash",
+        "auto-free/deepseek-flash",
+        "pj-lab/deepseek-flash",
+    ):
+        return True
+    return False
 
 
 def is_generic_approval_token(token):
@@ -866,9 +905,11 @@ def _judge_events(events, target_model, target_aliases=None, *, now_ts=None, jev
         )
 
     # Support both new (bool, dict, err) and legacy injected float score mocks
+    jev_scores_dict = None
     if isinstance(approved_res, bool):
         is_ok = approved_res
         if isinstance(probs, dict) and all(k in probs for k in JEV_REF_QUESTIONS):
+            jev_scores_dict = {k: round(float(probs[k]), 4) for k in ("d", "a", "y", "r")}
             score_tag = f"d={probs['d']:.3f},a={probs['a']:.3f},y={probs['y']:.3f},r={probs['r']:.3f}"
         else:
             score_tag = "ok" if is_ok else "denied"
@@ -883,6 +924,8 @@ def _judge_events(events, target_model, target_aliases=None, *, now_ts=None, jev
             quote=scrub_secrets(last_user_raw)[:MAX_AUDIT_QUOTE_CHARS],
             approved_at=_iso_utc(last_ts),
             reason=f"approved (jev {score_tag})",
+            jev_model=JEV_APPROVAL_MODEL,
+            jev_scores=jev_scores_dict,
         )
     return ApprovalResult(
         approved=False,
@@ -998,11 +1041,20 @@ def _extract_refs(text):
     return {f"#{m}" for m in REF_NUM_RE.findall(str(text or ""))}
 
 
-def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=None):
+def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=None, expected_session_ids=None):
     """Verify an inbound [agentbus] message against local node.db incoming2.
 
+    Checks BOTH from_key (<host>:service:comm-hub) AND to_key (exact full session ID match).
+    Never rejects normal comm-hub messages based on origin.kind == "peer".
     Returns (ok, body_text, received_at_ts, reason).
     """
+    expected = {
+        str(s).strip().casefold()
+        for s in (expected_session_ids or ())
+        if isinstance(s, str) and s.strip()
+    }
+    if not expected:
+        return False, "", None, "comm_hub_no_session_id"
     db_path = Path(node_db_path) if node_db_path is not None else DEFAULT_NODE_DB
     if not db_path.is_file():
         return False, "", None, "node_db_missing"
@@ -1012,7 +1064,7 @@ def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=Non
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
         try:
             row = conn.execute(
-                "SELECT from_key, envelope, received_at FROM incoming2 WHERE msg_id = ?",
+                "SELECT from_key, to_key, envelope, received_at FROM incoming2 WHERE msg_id = ?",
                 (msg_id,),
             ).fetchone()
         finally:
@@ -1021,10 +1073,16 @@ def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=Non
         return False, "", None, "node_db_error"
     if not row:
         return False, "", None, "msg_id_not_found"
-    from_key, envelope_raw, received_at_raw = row
+    from_key, to_key, envelope_raw, received_at_raw = row
     parts = str(from_key or "").split(":")
     if len(parts) < 3 or parts[1] != "service" or parts[2] != "comm-hub":
         return False, "", None, "not_comm_hub"
+    to_key_str = str(to_key or "").strip()
+    if not to_key_str:
+        return False, "", None, "comm_hub_to_key_missing"
+    to_sid = to_key_str.rsplit(":", 1)[-1].strip().casefold()
+    if not to_sid or to_sid not in expected:
+        return False, "", None, "comm_hub_to_key_mismatch"
     recv_ts = _parse_timestamp(received_at_raw)
     if recv_ts is None:
         return False, "", None, "comm_hub_missing_timestamp"
@@ -1182,7 +1240,7 @@ def _append_comm_hub_events(events, body, raw_text, recv_ts, sent_comm_cards):
     events.append({"role": "user", "text": reply_text, "ts": recv_ts, "source": "comm_hub", "raw_user_text": reply_text, "is_human_verified": True})
 
 
-def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _allow_parent_lookup=True):
+def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _allow_parent_lookup=True, expected_session_ids=None):
     """Collect verified chronological events and denial markers from a Claude Code transcript.
 
     Returns (events, denials, error_reason).
@@ -1223,12 +1281,35 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
         parent = _find_claude_parent_transcript(transcript_path, first_rec)
         if parent is None:
             return None, [], "subagent_parent_missing"
+        parent_sids = set()
+        if parent.stem.strip():
+            parent_sids.add(parent.stem.strip())
+        try:
+            p_dir_name = Path(transcript_path).parents[1].name.strip()
+            if p_dir_name:
+                parent_sids.add(p_dir_name)
+        except IndexError:
+            pass
+        if isinstance(first_rec, dict):
+            sub_sid = first_rec.get("sessionId")
+            if isinstance(sub_sid, str) and sub_sid.strip():
+                parent_sids.add(sub_sid.strip())
         return _collect_claude_events(
             str(parent),
             now_ts=now_ts,
             node_db_path=node_db_path,
             _allow_parent_lookup=False,
+            expected_session_ids=parent_sids,
         )
+
+    claude_expected_sids = set(expected_session_ids) if expected_session_ids else set()
+    stem_sid = Path(transcript_path).stem.strip()
+    if stem_sid:
+        claude_expected_sids.add(stem_sid)
+    if isinstance(first_rec, dict):
+        rec_sid = first_rec.get("sessionId")
+        if isinstance(rec_sid, str) and rec_sid.strip():
+            claude_expected_sids.add(rec_sid.strip())
 
     events = []
     denials = []
@@ -1259,6 +1340,7 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
                     if m_ab:
                         ok, body, recv_ts, _ = _verify_agentbus_comm_hub(
                             m_ab.group(1), prompt, node_db_path=node_db_path, now_ts=now_ts,
+                            expected_session_ids=claude_expected_sids,
                         )
                         if ok:
                             _append_comm_hub_events(events, body, prompt, recv_ts, sent_comm_cards)
@@ -1332,6 +1414,7 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
                 if m_ab and plain_text.lstrip().startswith("[agentbus]"):
                     ok, body, recv_ts, _ = _verify_agentbus_comm_hub(
                         m_ab.group(1), plain_text, node_db_path=node_db_path, now_ts=now_ts,
+                        expected_session_ids=claude_expected_sids,
                     )
                     if ok:
                         _append_comm_hub_events(events, body, plain_text, recv_ts, sent_comm_cards)
@@ -1344,6 +1427,7 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
                 if m_ab:
                     ok, body, recv_ts, _ = _verify_agentbus_comm_hub(
                         m_ab.group(1), plain_text, node_db_path=node_db_path, now_ts=now_ts,
+                        expected_session_ids=claude_expected_sids,
                     )
                     if ok:
                         _append_comm_hub_events(events, body, plain_text, recv_ts, sent_comm_cards)
@@ -1444,6 +1528,7 @@ def _verify_agy_transcript(
     node_db_path,
     history_path,
     jev_judge=None,
+    conversation_id=None,
 ):
     if not isinstance(transcript_path, str) or not transcript_path.strip():
         return ApprovalResult(approved=False, reason="transcript_missing")
@@ -1457,6 +1542,16 @@ def _verify_agy_transcript(
             lines = fh.readlines()
     except OSError:
         return ApprovalResult(approved=False, reason="transcript_unreadable")
+
+    agy_expected_sids = set()
+    try:
+        cid_from_path = tp.parents[2].name.strip()
+        if cid_from_path:
+            agy_expected_sids.add(cid_from_path)
+    except IndexError:
+        pass
+    if isinstance(conversation_id, str) and conversation_id.strip():
+        agy_expected_sids.add(conversation_id.strip())
 
     history_displays, _history_ok = _load_agy_history_displays(str(tp), history_path=history_path)
 
@@ -1524,6 +1619,7 @@ def _verify_agy_transcript(
             if m_ab:
                 ok, body, recv_ts, _ = _verify_agentbus_comm_hub(
                     m_ab.group(1), content, node_db_path=node_db_path, now_ts=now_ts,
+                    expected_session_ids=agy_expected_sids,
                 )
                 if ok:
                     _append_comm_hub_events(events, body, content, recv_ts, sent_comm_cards)
@@ -1561,6 +1657,7 @@ def verify_transcript_approval(
     history_path=None,
     requested_quote=None,
     jev_judge=None,
+    conversation_id=None,
 ):
     """Verify explicit human or comm-hub approval for target_model in a harness transcript."""
     h = str(harness or "").strip().casefold()
@@ -1570,7 +1667,8 @@ def verify_transcript_approval(
         )
     if h == "agy":
         return _verify_agy_transcript(
-            transcript_path, target_model, target_aliases, now_ts, node_db_path, history_path, jev_judge=jev_judge,
+            transcript_path, target_model, target_aliases, now_ts, node_db_path, history_path,
+            jev_judge=jev_judge, conversation_id=conversation_id,
         )
     if h == "codex":
         return verify_codex_approval(
@@ -1731,6 +1829,8 @@ def verify_codex_approval(
         quote=scrub_secrets(matched_text)[:MAX_AUDIT_QUOTE_CHARS],
         approved_at=_iso_utc(matched_ts),
         reason=res.reason,
+        jev_model=res.jev_model,
+        jev_scores=res.jev_scores,
     )
 
 
@@ -1844,6 +1944,8 @@ def append_approval_audit(
     host=None,
     harnesses_payload=None,
     audit_path=None,
+    jev_model=None,
+    jev_scores=None,
 ):
     """Write a sanitized JSONL audit record (NEVER logs raw command line, env vars, or keys)."""
     dest = Path(audit_path) if audit_path is not None else DEFAULT_AUDIT_LOG
@@ -1857,6 +1959,10 @@ def append_approval_audit(
         "approved_at": str(approved_at or ""),
         "source": str(source or ""),
     }
+    if jev_model:
+        entry["jev_model"] = str(jev_model)
+    if isinstance(jev_scores, dict) and jev_scores:
+        entry["jev_scores"] = jev_scores
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:

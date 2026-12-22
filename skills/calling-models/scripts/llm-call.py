@@ -322,6 +322,8 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             quote=res.quote,
             approved_at=res.approved_at,
             source=res.source,
+            jev_model=res.jev_model,
+            jev_scores=res.jev_scores,
         )
     else:
         res = ag.evaluate_approval_quote_detail(approval, model, target_aliases=aliases)
@@ -339,6 +341,8 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             quote=res.quote or approval,
             approved_at=res.approved_at,
             source=res.source or 'standalone_cli_quote',
+            jev_model=res.jev_model,
+            jev_scores=res.jev_scores,
         )
     print('[ask_first 已放行] user-approval: %s' % ag.scrub_secrets(approval), file=sys.stderr)
 
@@ -425,7 +429,8 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
             )
 
     if models_payload is None:
-        if should_check_status and is_gated:
+        ag = _approval_guard()
+        if should_check_status and (is_gated or not ag.is_known_direct_fallback_model(m)):
             err = (status_meta or {}).get('error') or '端点不可达'
             print(
                 '[已拦截] 无法读取 /tools-status/models 且无可用缓存（fail-closed，原因：%s）；'
@@ -470,6 +475,9 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
                     _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval, aliases=matched_aliases)
                     return
                 return
+        elif not (is_gated_prefix or is_gated_api or is_bare_high):
+            _block_ask_first(m, channel_label, '未在 /tools-status/models 登记，须先征得用户同意', user_approval)
+            return
 
     if is_gated_prefix:
         prefix_label = m.split('/', 1)[0] + '/*'

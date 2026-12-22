@@ -467,9 +467,17 @@ class _DualMockServer:
                                 last_user = str(t.get("内容") or "")
                             elif not first_q:
                                 first_q = str(t.get("内容") or "")
-                        is_q_only = last_user.strip().endswith(("？", "?"))
-                        is_neg = any(w in last_user for w in ("不要", "别用", "不用", "拒绝", "算了", "取消", "不同意"))
-                        is_affirm = any(w in last_user for w in ("同意", "批准", "批", "可以", "好的", "用 "))
+                        import re as _re
+                        qmap = req.get("questions") or {}
+                        d_inst = (qmap.get("d") or {}).get("instructions") or ""
+                        m_tgt = _re.search(r"现在用模型\s+(.+?)\s+来干活", d_inst)
+                        target_tok = (m_tgt.group(1).split("（", 1)[0].strip().casefold() if m_tgt else "")
+                        clauses = [c.strip() for c in _re.split(r"[，,；;。\n]+", last_user) if c.strip()]
+                        rel_clauses = [c for c in clauses if target_tok and target_tok in c.casefold()] if target_tok else clauses
+                        eval_text = " ".join(rel_clauses) if rel_clauses else last_user
+                        is_q_only = eval_text.strip().endswith(("？", "?"))
+                        is_neg = any(w in eval_text for w in ("不要", "别用", "不用", "拒绝", "算了", "取消", "不同意"))
+                        is_affirm = any(w in eval_text for w in ("同意", "批准", "批", "可以", "好的", "用 "))
                         if is_neg or is_q_only:
                             ans = {"d": {"noul": 0.05}, "a": {"noul": 0.9 if first_q else 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
                         elif first_q and is_affirm:
@@ -2068,8 +2076,20 @@ class LlmCallPolicyTests(unittest.TestCase):
 
 
 class GuardExpensiveSubagentHookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = _DualMockServer()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.close()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.home_dir = Path(self.tmp.name) / "home"
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -2086,9 +2106,16 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
 
     def run_hook(self, payload):
         raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+        env = dict(os.environ)
+        env["HOME"] = str(self.home_dir)
+        env["AGENTS_DATA_ROOT"] = str(self.data_dir)
+        env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        env["AGENTS_CACHE_DIR"] = str(Path(self.tmp.name) / "cache")
+        env["AGENTS_NO_CACHE"] = "1"
         return subprocess.run(
             [sys.executable, "-B", str(HOOK_SCRIPT)],
-            input=raw, capture_output=True, text=True, timeout=10,
+            input=raw, capture_output=True, text=True, timeout=10, env=env,
         )
 
     def assert_denied(self, proc, expected_model):

@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -132,6 +133,18 @@ def _sample_harnesses_payload():
             },
             {
                 "host": "wsl",
+                "harness": "claude",
+                "default_model": "haiku",
+                "status": "ok",
+                "models": [
+                    {"model": "claude-haiku-5-5", "aliases": ["haiku"], "use": "direct"},
+                    {"model": "claude-opus-5-6", "aliases": ["opus"], "use": "ask_first"},
+                    {"model": "claude-sonnet-5-6", "aliases": ["sonnet"], "use": "ask_first"},
+                    {"model": "claude-fable-5-2", "aliases": ["fable"], "use": "ask_first"},
+                ],
+            },
+            {
+                "host": "wsl",
                 "harness": "codex",
                 "default_model": "gpt-6-luna",
                 "status": "ok",
@@ -214,12 +227,17 @@ def _make_node_db(db_path, rows):
         )"""
     )
     now = time.time()
-    for msg_id, from_key, envelope_obj, recv_ts in rows:
+    for row in rows:
+        if len(row) == 5:
+            msg_id, from_key, to_key, envelope_obj, recv_ts = row
+        else:
+            msg_id, from_key, envelope_obj, recv_ts = row
+            to_key = "host-a:claude:s1"
         env_str = json.dumps(envelope_obj, ensure_ascii=False) if envelope_obj is not None else None
         conn.execute(
             "INSERT INTO incoming2 (msg_id, from_key, to_key, seq, state, attempt, updated_at, envelope, received_at) "
-            "VALUES (?, ?, 'local:claude:s1', 1, 'delivered', 1, ?, ?, ?)",
-            (msg_id, from_key, now, env_str, recv_ts),
+            "VALUES (?, ?, ?, 1, 'delivered', 1, ?, ?, ?)",
+            (msg_id, from_key, to_key, now, env_str, recv_ts),
         )
     conn.commit()
     conn.close()
@@ -284,11 +302,35 @@ class StanceEvaluatorTests(unittest.TestCase):
 
 
 class TranscriptProvenanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = _MockStatusServer()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.close()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.td = Path(self.tmp.name)
+        home_dir = self.td / "home"
+        data_dir = self.td / "data"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(os.environ, {
+            "HOME": str(home_dir),
+            "AGENTS_DATA_ROOT": str(data_dir),
+            "AGENTS_CPA_BASE_URL": self.mock.base_url,
+            "OPENAI_LOCAL_8317_TOKEN": "test-placeholder-token",
+            "AGENTS_CACHE_DIR": str(self.td / "cache"),
+            "AGENTS_NO_CACHE": "1",
+        })
+        self._env_patch.start()
+        self.mock.jev_status = 200
+        self.mock.jev_custom_answers = None
 
     def tearDown(self):
+        self._env_patch.stop()
         self.tmp.cleanup()
 
     def _write_jsonl(self, path, records):
@@ -460,10 +502,10 @@ class TranscriptProvenanceTests(unittest.TestCase):
         now = time.time()
         db = self.td / "node.db"
         _make_node_db(db, [
-            ("m-peer", "devbox:claude:other", {"text": "[文浩 → 你] 同意用 astra"}, now - 30),
-            ("m-hub-exp", "hub:service:comm-hub", {"text": "同意用 astra 复核"}, now - 30),
-            ("m-hub-short", "hub:service:comm-hub", {"text": "#634 可以"}, now - 30),
-            ("m-hub-old", "hub:service:comm-hub", {"text": "同意用 astra 复核"}, now - 26 * 3600),
+            ("m-peer", "devbox:claude:other", "host-a:claude:ab_peer", {"text": "[文浩 → 你] 同意用 astra"}, now - 30),
+            ("m-hub-exp", "hub:service:comm-hub", "host-a:claude:ab_exp", {"text": "同意用 astra 复核"}, now - 30),
+            ("m-hub-short", "hub:service:comm-hub", "host-a:claude:ab_match", {"text": "#634 可以"}, now - 30),
+            ("m-hub-old", "hub:service:comm-hub", "host-a:claude:ab_old", {"text": "同意用 astra 复核"}, now - 26 * 3600),
         ])
 
         # Spoofed peer rejected
@@ -521,7 +563,7 @@ class TranscriptProvenanceTests(unittest.TestCase):
         history_path = self.td / "history.jsonl"
         db = self.td / "node.db"
         _make_node_db(db, [
-            ("ag-hub-1", "hub:service:comm-hub", {"text": "#700 可以"}, now - 20),
+            ("ag-hub-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "#700 可以"}, now - 20),
         ])
 
         # Interactive USER_INPUT WITH matching history.jsonl -> allowed
@@ -664,6 +706,8 @@ class _MockStatusServer:
         self.chat_calls = 0
         self.harnesses_calls = 0
         self.models_calls = 0
+        self.harnesses_status = 200
+        self.models_status = 200
         self.jev_calls = 0
         self.jev_status = 200
         self.jev_models_status = 200
@@ -679,9 +723,17 @@ class _MockStatusServer:
             def do_GET(self):
                 if self.path == "/tools-status/harnesses":
                     parent.harnesses_calls += 1
+                    if parent.harnesses_status != 200:
+                        self.send_response(parent.harnesses_status)
+                        self.end_headers()
+                        return
                     data = json.dumps(parent.harnesses).encode("utf-8")
                 elif self.path == "/tools-status/models":
                     parent.models_calls += 1
+                    if parent.models_status != 200:
+                        self.send_response(parent.models_status)
+                        self.end_headers()
+                        return
                     data = json.dumps(parent.models).encode("utf-8")
                 elif self.path == "/tool/jev/models":
                     parent.jev_models_get_calls += 1
@@ -756,7 +808,10 @@ class GuardCliCommandTests(unittest.TestCase):
         self.env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
         self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         self.env["AGENTS_NO_CACHE"] = "1"
+        self.env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         Path(self.env["HOME"]).mkdir(parents=True, exist_ok=True)
+        Path(self.env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
         self.empty_tp = str(self.td / "empty.jsonl")
         Path(self.empty_tp).write_text(
             json.dumps({"type": "user", "origin": {"kind": "human"}, "timestamp": _iso_offset(-30),
@@ -1041,10 +1096,13 @@ class SubagentHookAndLlmCallTests(unittest.TestCase):
         env = os.environ.copy()
         env["HOME"] = str(self.td / "home")
         env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         env["AGENTS_NO_CACHE"] = "1"
         env["AGENTS_LOCAL_ROOT"] = ""
         Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
+        Path(env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
         inp = self.td / "in.jsonl"
         inp.write_text('{"id":"1","prompt":"hi"}\n', encoding="utf-8")
         out = self.td / "out.jsonl"
@@ -1120,7 +1178,19 @@ class AuditFixRegressionTests(unittest.TestCase):
         self.env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
         self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         self.env["AGENTS_NO_CACHE"] = "1"
+        self.env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         Path(self.env["HOME"]).mkdir(parents=True, exist_ok=True)
+        Path(self.env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(os.environ, {
+            "HOME": self.env["HOME"],
+            "AGENTS_DATA_ROOT": self.env["AGENTS_DATA_ROOT"],
+            "AGENTS_CPA_BASE_URL": self.mock.base_url,
+            "OPENAI_LOCAL_8317_TOKEN": "test-placeholder-token",
+            "AGENTS_CACHE_DIR": self.env["AGENTS_CACHE_DIR"],
+            "AGENTS_NO_CACHE": "1",
+        })
+        self._env_patch.start()
         self.empty_tp = str(self.td / "empty.jsonl")
         Path(self.empty_tp).write_text(
             json.dumps({
@@ -1131,6 +1201,7 @@ class AuditFixRegressionTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        self._env_patch.stop()
         self.tmp.cleanup()
 
     def _run_claude_cli(self, cmd, transcript_path=None):
@@ -1213,16 +1284,16 @@ class AuditFixRegressionTests(unittest.TestCase):
         now = time.time()
         db = self.td / "node.db"
         _make_node_db(db, [
-            ("mh-title", "hub:service:comm-hub", {
+            ("mh-title", "hub:service:comm-hub", "host-a:claude:t_title", {
                 "text": "[文浩 → dev]\n请同意用 astra 复核\nhttps://github.com/org/repo/issues/801\n\n再想想"
             }, now - 20),
-            ("mh-ok", "hub:service:comm-hub", {
+            ("mh-ok", "hub:service:comm-hub", "host-a:claude:t_ok", {
                 "text": "[文浩 → dev]\n请批本次变更\nhttps://github.com/org/repo/issues/802\n\n可以"
             }, now - 20),
-            ("mh-btn-ok", "hub:service:comm-hub", {
+            ("mh-btn-ok", "hub:service:comm-hub", "host-a:claude:btn-sess", {
                 "text": "[文浩 → dev]\n请批本次变更\nhttps://github.com/org/repo/issues/802\n\n文浩批准了这条请求"
             }, now - 15),
-            ("mh-btn-no", "hub:service:comm-hub", {
+            ("mh-btn-no", "hub:service:comm-hub", "host-a:claude:btn-sess", {
                 "text": "[文浩 → dev]\n请批本次变更\nhttps://github.com/org/repo/issues/802\n\n文浩驳回了这条请求"
             }, now - 10),
         ])
@@ -1261,7 +1332,7 @@ class AuditFixRegressionTests(unittest.TestCase):
 
         # Card approve button -> ALLOWED; card reject button -> DENIED!
         tp_btn_ok = self._write_jsonl(self.td / "t_btn_ok.jsonl", [
-            {"type": "assistant", "timestamp": _iso_offset(-60, now),
+            {"type": "assistant", "sessionId": "btn-sess", "timestamp": _iso_offset(-60, now),
              "message": {"role": "assistant", "content": [
                  {"type": "tool_use", "id": "cs3", "name": "mcp__plugin_comm_comm__comm_send",
                   "input": {"content": "能否改用 astra 复核？"}},
@@ -1276,7 +1347,7 @@ class AuditFixRegressionTests(unittest.TestCase):
         self.assertTrue(AG.verify_transcript_approval(tp_btn_ok, "astra", harness="claude", node_db_path=db, now_ts=now).approved)
 
         tp_btn_no = self._write_jsonl(self.td / "t_btn_no.jsonl", [
-            {"type": "assistant", "timestamp": _iso_offset(-60, now),
+            {"type": "assistant", "sessionId": "btn-sess", "timestamp": _iso_offset(-60, now),
              "message": {"role": "assistant", "content": [
                  {"type": "tool_use", "id": "cs4", "name": "mcp__plugin_comm_comm__comm_send",
                   "input": {"content": "能否改用 astra 复核？"}},
@@ -1300,7 +1371,7 @@ class AuditFixRegressionTests(unittest.TestCase):
         hp.write_text("", encoding="utf-8")
         db = self.td / "node_par.db"
         _make_node_db(db, [
-            ("ag-par-1", "hub:service:comm-hub", {"text": "#901 可以"}, now - 15),
+            ("ag-par-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "#901 可以"}, now - 15),
         ])
         tp = self._write_jsonl(logs_dir / "transcript.jsonl", [
             {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
@@ -1327,8 +1398,8 @@ class AuditFixRegressionTests(unittest.TestCase):
         now = time.time()
         db = self.td / "node_qc.db"
         _make_node_db(db, [
-            ("qc-hub", "hub:service:comm-hub", {"text": "同意用 astra 复核"}, now - 20),
-            ("qc-peer", "devbox:claude:other", {"text": "同意用 astra 复核"}, now - 20),
+            ("qc-hub", "hub:service:comm-hub", "host-a:claude:qc_hub", {"text": "同意用 astra 复核"}, now - 20),
+            ("qc-peer", "devbox:claude:other", "host-a:claude:qc_peer", {"text": "同意用 astra 复核"}, now - 20),
         ])
         tp_hub = self._write_jsonl(self.td / "qc_hub.jsonl", [
             {"type": "attachment", "timestamp": _iso_offset(-15, now),
@@ -1548,6 +1619,9 @@ class JevAndGateV041Tests(unittest.TestCase):
         env["HOME"] = str(self.td / "home")
         Path(env["HOME"]).mkdir(parents=True, exist_ok=True)
         env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        Path(env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
         env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         env["AGENTS_NO_CACHE"] = "1"
         env["AGENTS_HOST"] = "wsl"
@@ -1874,3 +1948,313 @@ class JevAndGateV041Tests(unittest.TestCase):
         self.assertEqual(self.mock.harnesses_calls, 0)
         self.assertEqual(self.mock.models_calls, 0)
         self.assertEqual(self.mock.jev_calls, 0)
+
+
+class Commit4HardeningTests(unittest.TestCase):
+    """Commit 4 regressions:
+    - 6 comm-hub to_key tests (Claude main x2, Claude subagent x2, AGY x2)
+    - All 24 repro scenarios (setsid, < / <<<, parens/braces/keywords, MAX_DEPTH=12,
+      python3 - <<EOF subprocess, unregistered models, m.json $(cat) no false positive)
+    - Status-unreachable fallback allowlist (haiku/gpt-6-luna/Gemini Helium/deepseek-flash)
+    - jev_model & jev_scores written into ask-first-approvals.jsonl audit log
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = _MockStatusServer()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self.tmp.name)
+        home_dir = self.td / "home"
+        data_dir = self.td / "data"
+        work_dir = self.td / "work"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir = work_dir
+        self.env = os.environ.copy()
+        self.env["HOME"] = str(home_dir)
+        self.env["AGENTS_DATA_ROOT"] = str(data_dir)
+        self.env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
+        self.env["AGENTS_NO_CACHE"] = "1"
+        self.env["AGENTS_HOST"] = "workstation"
+        self._env_patch = mock.patch.dict(os.environ, {
+            "HOME": self.env["HOME"],
+            "AGENTS_DATA_ROOT": self.env["AGENTS_DATA_ROOT"],
+            "AGENTS_CPA_BASE_URL": self.env["AGENTS_CPA_BASE_URL"],
+            "OPENAI_LOCAL_8317_TOKEN": self.env["OPENAI_LOCAL_8317_TOKEN"],
+            "AGENTS_CACHE_DIR": self.env["AGENTS_CACHE_DIR"],
+            "AGENTS_NO_CACHE": "1",
+        })
+        self._env_patch.start()
+        self.mock.harnesses_status = 200
+        self.mock.models_status = 200
+        self.mock.jev_status = 200
+        self.mock.jev_custom_answers = None
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        self.empty_tp = str(self.td / "empty.jsonl")
+        Path(self.empty_tp).write_text("", encoding="utf-8")
+
+    def tearDown(self):
+        self.mock.harnesses_status = 200
+        self.mock.models_status = 200
+        self.mock.jev_status = 200
+        self.mock.jev_custom_answers = None
+        self._env_patch.stop()
+        self.tmp.cleanup()
+
+    def _write_jsonl(self, path, records):
+        fp = Path(path)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        return str(fp)
+
+    def _run_cli(self, command, transcript_path=None, cwd=None, harness="claude"):
+        if harness == "agy":
+            payload = {
+                "tool_name": "run_command",
+                "tool_input": {"CommandLine": command},
+                "transcript_path": transcript_path or self.empty_tp,
+            }
+        else:
+            payload = {
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "transcript_path": transcript_path or self.empty_tp,
+                "cwd": str(cwd or self.work_dir),
+            }
+        proc = subprocess.run(
+            [sys.executable, "-B", str(CLI_HOOK_PY), "--harness", harness],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, timeout=15, env=self.env, cwd=str(cwd or self.work_dir),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        if not proc.stdout.strip():
+            return False, ""
+        obj = json.loads(proc.stdout)
+        if harness == "agy":
+            return obj.get("decision") == "deny", obj.get("reason", "")
+        hso = obj["hookSpecificOutput"]
+        return hso["permissionDecision"] == "deny", hso.get("permissionDecisionReason", "")
+
+    # --- 6 comm-hub to_key tests ---
+    def test_to_key_claude_main_match_allowed(self):
+        now = time.time()
+        sid = "11111111-1111-1111-1111-111111111111"
+        db = self.td / "node_cm_ok.db"
+        _make_node_db(db, [
+            ("cm-ok", "hub:service:comm-hub", f"host-a:claude:{sid}", {"text": "同意用 astra 复核"}, now - 20),
+        ])
+        tp = self._write_jsonl(self.td / f"{sid}.jsonl", [
+            {"type": "user", "sessionId": sid, "origin": {"kind": "peer"}, "timestamp": _iso_offset(-15, now),
+             "message": {"role": "user", "content": "[agentbus] id=cm-ok from=hub:service:comm-hub"}},
+        ])
+        res = AG.verify_transcript_approval(tp, "astra", harness="claude", node_db_path=db, now_ts=now)
+        self.assertTrue(res.approved, res.reason)
+        self.assertEqual(res.source, "comm_hub")
+
+    def test_to_key_claude_main_mismatch_denied(self):
+        now = time.time()
+        sid = "11111111-1111-1111-1111-111111111111"
+        other_sid = "22222222-2222-2222-2222-222222222222"
+        db = self.td / "node_cm_bad.db"
+        _make_node_db(db, [
+            ("cm-bad", "hub:service:comm-hub", f"host-a:claude:{other_sid}", {"text": "同意用 astra 复核"}, now - 20),
+        ])
+        tp = self._write_jsonl(self.td / f"{sid}.jsonl", [
+            {"type": "user", "sessionId": sid, "origin": {"kind": "peer"}, "timestamp": _iso_offset(-15, now),
+             "message": {"role": "user", "content": "[agentbus] id=cm-bad from=hub:service:comm-hub"}},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(tp, "astra", harness="claude", node_db_path=db, now_ts=now).approved)
+
+    def test_to_key_claude_subagent_parent_match_allowed(self):
+        now = time.time()
+        parent_sid = "33333333-3333-3333-3333-333333333333"
+        db = self.td / "node_cs_ok.db"
+        _make_node_db(db, [
+            ("cs-ok", "hub:service:comm-hub", f"host-a:claude:{parent_sid}", {"text": "同意用 astra 复核"}, now - 20),
+        ])
+        self._write_jsonl(self.td / f"{parent_sid}.jsonl", [
+            {"type": "user", "sessionId": parent_sid, "origin": {"kind": "peer"}, "timestamp": _iso_offset(-15, now),
+             "message": {"role": "user", "content": "[agentbus] id=cs-ok from=hub:service:comm-hub"}},
+        ])
+        sub_tp = self._write_jsonl(self.td / parent_sid / "subagents" / "agent-sub1.jsonl", [
+            {"type": "user", "isSidechain": True, "sessionId": parent_sid, "origin": {"kind": "human"},
+             "timestamp": _iso_offset(-10, now), "message": {"role": "user", "content": "继续"}},
+        ])
+        res = AG.verify_transcript_approval(sub_tp, "astra", harness="claude", node_db_path=db, now_ts=now)
+        self.assertTrue(res.approved, res.reason)
+
+    def test_to_key_claude_subagent_unrelated_mismatch_denied(self):
+        now = time.time()
+        parent_sid = "33333333-3333-3333-3333-333333333333"
+        other_sid = "44444444-4444-4444-4444-444444444444"
+        db = self.td / "node_cs_bad.db"
+        _make_node_db(db, [
+            ("cs-bad", "hub:service:comm-hub", f"host-a:claude:{other_sid}", {"text": "同意用 astra 复核"}, now - 20),
+        ])
+        self._write_jsonl(self.td / f"{parent_sid}.jsonl", [
+            {"type": "user", "sessionId": parent_sid, "origin": {"kind": "peer"}, "timestamp": _iso_offset(-15, now),
+             "message": {"role": "user", "content": "[agentbus] id=cs-bad from=hub:service:comm-hub"}},
+        ])
+        sub_tp = self._write_jsonl(self.td / parent_sid / "subagents" / "agent-sub2.jsonl", [
+            {"type": "user", "isSidechain": True, "sessionId": parent_sid, "origin": {"kind": "human"},
+             "timestamp": _iso_offset(-10, now), "message": {"role": "user", "content": "继续"}},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(sub_tp, "astra", harness="claude", node_db_path=db, now_ts=now).approved)
+
+    def test_to_key_agy_match_allowed(self):
+        now = time.time()
+        conv = "55555555-5555-5555-5555-555555555555"
+        logs_dir = self.td / "brain" / conv / ".system_generated" / "logs"
+        hp = self.td / "history_ok.jsonl"
+        hp.write_text("", encoding="utf-8")
+        db = self.td / "node_ag_ok.db"
+        _make_node_db(db, [
+            ("ag-ok", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "同意用 neon 复核"}, now - 20),
+        ])
+        tp = self._write_jsonl(logs_dir / "transcript.jsonl", [
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-15, now),
+             "content": "[agentbus] id=ag-ok from=hub:service:comm-hub"},
+        ])
+        res = AG.verify_transcript_approval(
+            tp, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db, now_ts=now,
+        )
+        self.assertTrue(res.approved, res.reason)
+
+    def test_to_key_agy_mismatch_denied(self):
+        now = time.time()
+        conv = "55555555-5555-5555-5555-555555555555"
+        other_conv = "66666666-6666-6666-6666-666666666666"
+        logs_dir = self.td / "brain" / conv / ".system_generated" / "logs"
+        hp = self.td / "history_bad.jsonl"
+        hp.write_text("", encoding="utf-8")
+        db = self.td / "node_ag_bad.db"
+        _make_node_db(db, [
+            ("ag-bad", "hub:service:comm-hub", f"host-a:agy:{other_conv}", {"text": "同意用 neon 复核"}, now - 20),
+        ])
+        tp = self._write_jsonl(logs_dir / "transcript.jsonl", [
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-15, now),
+             "content": "[agentbus] id=ag-bad from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tp, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db, now_ts=now,
+        ).approved)
+
+    # --- All 24 repro scenarios (sanitized hosts/paths) + depth 12 + command-pos $(cat) ---
+    def test_repro_24_cases_and_nesting(self):
+        r_sh = self.work_dir / "r.sh"
+        ok_sh = self.work_dir / "ok.sh"
+        r_sh.write_text('codex exec -m gpt-6.3-astra "x"\n', encoding="utf-8")
+        ok_sh.write_text('codex exec -m gpt-6-luna "x"\n', encoding="utf-8")
+
+        deny_cmds = [
+            "setsid nohup codex exec -m gpt-6.3-astra x &",
+            "setsid -f codex exec -m gpt-6.3-astra x",
+            "setsid nohup bash r.sh > l 2>&1 &",
+            "ssh remote-box bash -s < r.sh",
+            "bash < r.sh",
+            f"wsl-shell --cwd {self.work_dir} -c 'ssh remote-box bash -s' < r.sh",
+            "(codex exec -m gpt-6.3-astra x)",
+            "(setsid nohup bash r.sh > l 2>&1 &)",
+            "if [ -e a ]; then echo hi; else codex exec -m gpt-6.3-astra x; fi",
+            "if [ -e a ]; then codex exec -m gpt-6.3-astra x; fi",
+            "{ codex exec -m gpt-6.3-astra x; }",
+            "while true; do codex exec -m gpt-6.3-astra x; done",
+            "until codex exec -m gpt-6.3-astra x; do sleep 1; done",
+            "! codex exec -m gpt-6.3-astra x",
+            'bash <<< "codex exec -m gpt-6.3-astra x"',
+            "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['codex','exec','-m','gpt-6.3-astra','x'])\nEOF",
+            "codex exec -m gpt-6.2-sol x",
+            "claude -p --model foo-9 x",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model unregistered-xyz",
+            f'wsl-shell --cwd {self.work_dir} -c "$(cat {r_sh})"',
+            f'for h in remote-box; do OUT=$(wsl-shell --cwd {self.work_dir} -c "ssh $h bash -s < r.sh"); done',
+        ]
+        for cmd in deny_cmds:
+            with self.subTest(deny=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for: {cmd} (got allow, {r})")
+
+        m_json_cmd = (
+            "cat > m.json <<'EOF'\n"
+            '{"content":"`codex exec -m gpt-6.3-astra` 要重开"}\n'
+            "EOF\n"
+            'B=$(base64 -w0 m.json); wsl-shell --cwd /tmp -c "echo $B | base64 -d > /tmp/m.json && python3 /tmp/run.py \\"\\$(cat /tmp/m.json)\\""'
+        )
+        allow_cmds = [
+            "setsid nohup codex exec -m gpt-6-luna x &",
+            "ssh devbox bash -s < ok.sh",
+            "(codex exec -m gpt-6-luna x)",
+            "wc -l < r.sh",
+            "setsid nohup python3 serve.py &",
+            m_json_cmd,
+        ]
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        for cmd in allow_cmds:
+            with self.subTest(allow=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for: {cmd} ({r})")
+        self.assertEqual(self.mock.jev_calls, 0)
+
+    # --- Status unreachable fallback allowlist (base note #2) ---
+    def test_status_unreachable_allows_known_direct_denies_unknown_and_expensive(self):
+        self.mock.harnesses_status = 503
+        self.mock.models_status = 503
+
+        allow_offline = [
+            "claude -p --model haiku x",
+            "codex exec -m gpt-6-luna x",
+            'agy --model "Gemini Helium (High)" -p x',
+            "agy --model ag/gemini-helium-high -p x",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model wb/deepseek-flash",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model yf/deepseek-flash",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model boyue/gpt-6-luna",
+        ]
+        for cmd in allow_offline:
+            with self.subTest(allow_offline=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"known direct model blocked when status down: {cmd} ({r})")
+
+        deny_offline = [
+            "codex exec -m gpt-6.2-sol x",
+            "claude -p --model foo-9 x",
+            "codex exec -m gpt-6.3-astra x",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model unregistered-xyz",
+        ]
+        for cmd in deny_offline:
+            with self.subTest(deny_offline=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"unknown/expensive model allowed when status down: {cmd} ({r})")
+
+    # --- Audit log records jev_model and jev_scores ---
+    def test_audit_log_records_jev_model_and_scores(self):
+        now = time.time()
+        tp = self._write_jsonl(self.td / "audit_jev.jsonl", [
+            {"type": "assistant", "timestamp": _iso_offset(-30, now),
+             "message": {"role": "assistant", "content": "要不要用 astra 复核？"}},
+            {"type": "user", "origin": {"kind": "human"}, "timestamp": _iso_offset(-20, now),
+             "message": {"role": "user", "content": "可以"}},
+        ])
+        denied, r = self._run_cli("codex exec -m gpt-6.3-astra x", transcript_path=tp)
+        self.assertFalse(denied, r)
+
+        audit_path = Path(self.env["HOME"]) / ".agents" / "audit" / "ask-first-approvals.jsonl"
+        self.assertTrue(audit_path.is_file())
+        last = json.loads(audit_path.read_text(encoding="utf-8").strip().splitlines()[-1])
+        self.assertEqual(last.get("jev_model"), "d3-ultra")
+        self.assertIsInstance(last.get("jev_scores"), dict)
+        self.assertEqual(set(last["jev_scores"].keys()), {"d", "a", "y", "r"})
+        for k in ("d", "a", "y", "r"):
+            self.assertIsInstance(last["jev_scores"][k], (int, float))

@@ -159,8 +159,11 @@ def _slow_main(data, harness, cmd, default_host):
     import socket
 
     MAX_SCRIPT_BYTES = 262144
-    MAX_DEPTH = 4
+    MAX_DEPTH = 12
     STATUS_TIMEOUT = 1.5
+    _ESC_DOLLAR = "\x00PT_ESC_D\x00"
+    _ESC_BT = "\x00PT_ESC_B\x00"
+    SHELL_KEYWORDS = {"if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "{", "}"}
     TAR_MANIFEST_PREFIX = "__PT_TAR_MANIFEST__:"
     GZ_MANIFEST_PREFIX = "__PT_GZ_MANIFEST__:"
 
@@ -839,6 +842,8 @@ def _slow_main(data, harness, cmd, default_host):
                     last_out = out
                 else:
                     return None
+        if isinstance(last_out, str) and (_ESC_DOLLAR in last_out or _ESC_BT in last_out):
+            last_out = last_out.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`")
         return last_out
 
     def _read_dollar_subst(text, start_idx):
@@ -1005,6 +1010,16 @@ def _slow_main(data, harness, cmd, default_host):
             if in_sq:
                 if ch == "'":
                     in_sq = False
+                elif ch == "$" and i + 1 < n and script_text[i + 1] == "(":
+                    has_tok = True
+                    cur_tok.append(_ESC_DOLLAR)
+                    i += 1
+                    continue
+                elif ch == "`":
+                    has_tok = True
+                    cur_tok.append(_ESC_BT)
+                    i += 1
+                    continue
                 else:
                     cur_tok.append(ch)
                 i += 1
@@ -1013,6 +1028,16 @@ def _slow_main(data, harness, cmd, default_host):
                 if ch == "\\" and i + 1 < n:
                     nxt = script_text[i + 1]
                     if nxt == "\n":
+                        i += 2
+                        continue
+                    if nxt == "$" and i + 2 < n and script_text[i + 2] == "(":
+                        has_tok = True
+                        cur_tok.append(_ESC_DOLLAR)
+                        i += 2
+                        continue
+                    if nxt == "`":
+                        has_tok = True
+                        cur_tok.append(_ESC_BT)
                         i += 2
                         continue
                     if nxt in '"\\$`':
@@ -1043,11 +1068,22 @@ def _slow_main(data, harness, cmd, default_host):
                 i += 1
                 continue
             if ch == "\\" and i + 1 < n:
-                if script_text[i + 1] == "\n":
+                nxt = script_text[i + 1]
+                if nxt == "\n":
+                    i += 2
+                    continue
+                if nxt == "$" and i + 2 < n and script_text[i + 2] == "(":
+                    has_tok = True
+                    cur_tok.append(_ESC_DOLLAR)
+                    i += 2
+                    continue
+                if nxt == "`":
+                    has_tok = True
+                    cur_tok.append(_ESC_BT)
                     i += 2
                     continue
                 has_tok = True
-                cur_tok.append(script_text[i + 1])
+                cur_tok.append(nxt)
                 i += 2
                 continue
             if ch == "'":
@@ -1093,6 +1129,55 @@ def _slow_main(data, harness, cmd, default_host):
                         if target_holder is not None:
                             target_holder["heredoc"] = body
                 continue
+            if ch == "(":
+                if i + 1 < n and script_text[i + 1] == "(":
+                    depth_p = 2
+                    j = i + 2
+                    while j < n and depth_p > 0:
+                        if script_text[j] == "(":
+                            depth_p += 1
+                        elif script_text[j] == ")":
+                            depth_p -= 1
+                        j += 1
+                    has_tok = True
+                    cur_tok.append(script_text[i:j])
+                    i = j
+                    continue
+                if has_tok and "".join(cur_tok).endswith("="):
+                    depth_p = 1
+                    j = i + 1
+                    sq2 = False
+                    dq2 = False
+                    while j < n and depth_p > 0:
+                        c2 = script_text[j]
+                        if c2 == "\\" and not sq2 and j + 1 < n:
+                            j += 2
+                            continue
+                        if c2 == "'" and not dq2:
+                            sq2 = not sq2
+                        elif c2 == '"' and not sq2:
+                            dq2 = not dq2
+                        elif not sq2 and not dq2:
+                            if c2 == "(":
+                                depth_p += 1
+                            elif c2 == ")":
+                                depth_p -= 1
+                        j += 1
+                    has_tok = True
+                    cur_tok.append(script_text[i:j])
+                    i = j
+                    continue
+                _flush_seg("(")
+                i += 1
+                continue
+            if ch == ")":
+                _flush_seg(")")
+                i += 1
+                continue
+            if ch in "{}" and not has_tok and (i + 1 == n or script_text[i + 1] in " \t\r\n;|&()"):
+                _flush_seg(ch)
+                i += 1
+                continue
             if ch == ";":
                 _flush_seg(";")
                 i += 1
@@ -1114,6 +1199,12 @@ def _slow_main(data, harness, cmd, default_host):
                     i += 1
                 continue
             if ch == "<":
+                if i + 2 < n and script_text[i + 1] == "<" and script_text[i + 2] == "<":
+                    _flush_tok()
+                    word, _quoted, j = _consume_redirect("<<<", i + 3)
+                    cur_redirects.append(("<<<", word))
+                    i = j
+                    continue
                 if i + 1 < n and script_text[i + 1] == "<":
                     _flush_tok()
                     strip_tabs = False
@@ -1122,12 +1213,10 @@ def _slow_main(data, harness, cmd, default_host):
                         strip_tabs = True
                         j += 1
                     delim, _quoted, j = _consume_redirect("<<", j)
-                    if delim and not (i + 2 < n and script_text[i + 2] == "<"):
+                    if delim:
                         holder = {"heredoc": None}
                         cur_redirects.append(("<<", holder))
                         pending_heredocs.append((delim, strip_tabs, holder))
-                        i = j
-                        continue
                     i = j
                     continue
                 _flush_tok()
@@ -1179,6 +1268,9 @@ def _slow_main(data, harness, cmd, default_host):
         n = len(tokens)
         while i < n:
             tok = tokens[i]
+            if tok in SHELL_KEYWORDS:
+                i += 1
+                continue
             m_as = _ASSIGN_RE.match(tok)
             if m_as:
                 env_vars[m_as.group(1)] = m_as.group(2)
@@ -1220,7 +1312,7 @@ def _slow_main(data, harness, cmd, default_host):
                 if i < n and tokens[i] == "--":
                     i += 1
                 continue
-            if base in ("nohup", "exec", "time", "builtin"):
+            if base in ("nohup", "exec", "time", "builtin", "setsid"):
                 i += 1
                 while i < n and tokens[i].startswith("-") and tokens[i] != "--":
                     i += 1
@@ -1641,11 +1733,26 @@ def _slow_main(data, harness, cmd, default_host):
                         return "".join(out_c)
 
                     tokens = [_expand_inline_substs(t) if ("$(" in t or "`" in t) else t for t in tokens]
+                if any((_ESC_DOLLAR in t or _ESC_BT in t) for t in tokens):
+                    tokens = [t.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`") for t in tokens]
                 cmd_tok = tokens[0]
                 base = os.path.basename(cmd_tok)
                 args = tokens[1:]
 
-                eff_stdin = pipe_payloads if pipe_payloads else (stdin_payloads if (p_idx == 0 and idx == 0 and stdin_payloads) else [])
+                redir_stdin = []
+                if base in SHELL_CMDS or base in PYTHON_CMDS or base in ("ssh", "wsl-shell"):
+                    for op, val in redirects:
+                        if op == "<<<" and isinstance(val, str):
+                            redir_stdin.append(val)
+                        elif op == "<" and isinstance(val, str) and val:
+                            rc, _rc_disk = _read_written_or_local_ex(val, written_files, cwd, is_local)
+                            if rc is not None:
+                                redir_stdin.append(rc)
+                eff_stdin = (
+                    redir_stdin
+                    if redir_stdin
+                    else (pipe_payloads if pipe_payloads else (stdin_payloads if (p_idx == 0 and idx == 0 and stdin_payloads) else []))
+                )
 
                 if base in ("export", "local", "readonly", "declare", "typeset"):
                     for a in args:
@@ -1995,6 +2102,20 @@ def _slow_main(data, harness, cmd, default_host):
                                                     val, target_host, depth + 1, os.path.dirname(ns) or cwd,
                                                     written_files, svars, in_script_file=is_disk,
                                                 )
+                        else:
+                            py_inline_codes = []
+                            if heredoc is not None:
+                                py_inline_codes.append(heredoc)
+                            if eff_stdin:
+                                py_inline_codes.append("\n".join(eff_stdin))
+                            for py_code in py_inline_codes:
+                                for kind, val in _extract_python_inline_payloads(py_code):
+                                    if kind == "write_file":
+                                        wf_path, wf_content = val
+                                        written_files[_norm_script_path(wf_path, cwd)] = wf_content
+                                        written_files[wf_path] = wf_content
+                                    elif kind == "exec_shell":
+                                        _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
                     pipe_payloads = []
                     pipe_from_literal = False
                     continue
@@ -2090,6 +2211,7 @@ def _slow_main(data, harness, cmd, default_host):
         append_approval_audit,
         classify_expensive_family,
         detect_local_host,
+        is_known_direct_fallback_model,
         normalize_for_match,
         normalize_host,
         normalize_key,
@@ -2178,10 +2300,14 @@ def _slow_main(data, harness, cmd, default_host):
                         cand_names.append(a)
                 if any(normalize_for_match(c) == m_norm for c in cand_names if c):
                     use = str(me.get("use") or "").strip().casefold()
-                    return use or "unknown", [c for c in cand_names if c]
-        if classify_expensive_family(model) is not None:
+                    return use or "ask_first", [c for c in cand_names if c]
             return "ask_first", []
-        return "unknown", []
+        hp = _get_harnesses_payload()
+        if isinstance(hp, dict) and isinstance(hp.get("harnesses"), list):
+            return "ask_first", []
+        if is_known_direct_fallback_model(model):
+            return "direct", []
+        return "ask_first", []
 
     def _find_resumed_session_model(prog, session_id):
         sid = str(session_id or "").strip()
@@ -2308,14 +2434,12 @@ def _slow_main(data, harness, cmd, default_host):
                         break
             if use == "direct" and api_low not in ASK_FIRST_APIS:
                 continue
-            is_ask = (
-                use == "ask_first"
-                or api_low in ASK_FIRST_APIS
-                or (use != "direct" and m_low.startswith(GATED_MODEL_PREFIXES))
-                or (use != "direct" and classify_expensive_family(model) is not None)
-            )
-            if is_ask:
+            if isinstance(mp, dict):
                 findings.append({"program": "llm-call.py", "model": model, "aliases": aliases, "host": eff_host})
+                continue
+            if api_low not in ASK_FIRST_APIS and is_known_direct_fallback_model(model):
+                continue
+            findings.append({"program": "llm-call.py", "model": model, "aliases": aliases, "host": eff_host})
             continue
 
         # Guarded CLI
@@ -2434,19 +2558,20 @@ def _slow_main(data, harness, cmd, default_host):
 
     # Resolve transcript path (fail-closed once an ask_first invocation is confirmed!)
     transcript_path = None
+    agy_conv_id = None
     if harness == "agy":
+        for container in (data, data.get("common") if isinstance(data.get("common"), dict) else {}):
+            raw_cid = container.get("conversationId") or container.get("conversation_id")
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                agy_conv_id = raw_cid.strip()
+                break
         for container in (data, data.get("common") if isinstance(data.get("common"), dict) else {}):
             tp = container.get("transcriptPath") or container.get("transcript_path")
             if isinstance(tp, str) and tp.strip():
                 transcript_path = tp.strip()
                 break
         if not transcript_path:
-            cid = None
-            for container in (data, data.get("common") if isinstance(data.get("common"), dict) else {}):
-                raw_cid = container.get("conversationId") or container.get("conversation_id")
-                if isinstance(raw_cid, str) and raw_cid.strip():
-                    cid = raw_cid.strip()
-                    break
+            cid = agy_conv_id
             if cid:
                 for base_dir in (
                     os.path.expanduser("~/.gemini/antigravity-cli"),
@@ -2468,6 +2593,7 @@ def _slow_main(data, harness, cmd, default_host):
                 f["model"],
                 harness=harness,
                 target_aliases=f["aliases"],
+                conversation_id=agy_conv_id,
             )
         except Exception:
             reason = (
@@ -2493,6 +2619,8 @@ def _slow_main(data, harness, cmd, default_host):
             approved_at=res.approved_at,
             source=res.source,
             host=f["host"],
+            jev_model=res.jev_model,
+            jev_scores=res.jev_scores,
         )
 
     return _emit_allow(harness)
