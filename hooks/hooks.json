@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_expensive_subagent.py\"",
-            "timeout": 10,
+            "timeout": 15,
             "onFailure": "continue"
           }
         ]
@@ -18,7 +18,7 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_cli_command.py\" --harness claude",
-            "timeout": 10,
+            "timeout": 15,
             "onFailure": "continue"
           }
         ]

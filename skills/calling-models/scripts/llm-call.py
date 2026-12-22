@@ -305,24 +305,6 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             file=sys.stderr,
         )
         sys.exit(2)
-    stance = ag.evaluate_approval_quote(approval, model, target_aliases=aliases)
-    if stance == 'deny':
-        print(
-            '[已拦截] 这句话是否定或禁用 %s，不算同意；'
-            '请停下来向用户确认，不要换别的要先问的模型或改用其他命令绕过。'
-            % model,
-            file=sys.stderr,
-        )
-        sys.exit(2)
-    if stance != 'approve':
-        print(
-            '[已拦截] 这句话只是提及或询问 %s，没有明确同意使用；'
-            '请先停下来等用户明确同意后再附 --user-approval 重新执行。'
-            '（若用户是在回答一个点明了该型号的问题，如“能不能用该型号？”→“同意”，请把提问和回答一起放进 --user-approval。）'
-            % model,
-            file=sys.stderr,
-        )
-        sys.exit(2)
     codex_tid = os.environ.get('CODEX_THREAD_ID', '').strip()
     if codex_tid:
         res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases)
@@ -342,12 +324,21 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             source=res.source,
         )
     else:
+        res = ag.evaluate_approval_quote_detail(approval, model, target_aliases=aliases)
+        if not res.approved:
+            print(
+                '[已拦截] 未能确认用户明确同意使用 %s（核验结果：%s）。'
+                '请先停下来向用户确认，不要换别的要先问的模型或改用其他命令绕过。'
+                % (model, res.reason),
+                file=sys.stderr,
+            )
+            sys.exit(2)
         ag.append_approval_audit(
             program='llm-call.py',
             model=model,
-            quote=approval,
-            approved_at='',
-            source='standalone_cli_quote',
+            quote=res.quote or approval,
+            approved_at=res.approved_at,
+            source=res.source or 'standalone_cli_quote',
         )
     print('[ask_first 已放行] user-approval: %s' % ag.scrub_secrets(approval), file=sys.stderr)
 

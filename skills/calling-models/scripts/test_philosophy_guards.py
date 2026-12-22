@@ -433,6 +433,7 @@ class _DualMockServer:
         self.models_payload = _sample_models_payload()
         self.harnesses_payload = _sample_harnesses_payload()
         self.chat_calls = 0
+        self.jev_calls = 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -453,7 +454,40 @@ class _DualMockServer:
                 self.wfile.write(body)
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                if self.path == "/tool/jev/systemone":
+                    outer.jev_calls += 1
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                        turns = json.loads(req.get("state") or "[]")
+                        last_user = ""
+                        first_q = ""
+                        for t in turns:
+                            if t.get("说话人") == "用户":
+                                last_user = str(t.get("内容") or "")
+                            elif not first_q:
+                                first_q = str(t.get("内容") or "")
+                        is_q_only = last_user.strip().endswith(("？", "?"))
+                        is_neg = any(w in last_user for w in ("不要", "别用", "不用", "拒绝", "算了", "取消", "不同意"))
+                        is_affirm = any(w in last_user for w in ("同意", "批准", "批", "可以", "好的", "用 "))
+                        if is_neg or is_q_only:
+                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.9 if first_q else 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        elif first_q and is_affirm:
+                            ans = {"d": {"noul": 0.2}, "a": {"noul": 0.95}, "y": {"noul": 0.95}, "r": {"noul": 0.05}}
+                        elif is_affirm:
+                            ans = {"d": {"noul": 0.95}, "a": {"noul": 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        else:
+                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        body = json.dumps({"model": "mock-jev", "answers": ans}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(500)
+                        self.end_headers()
+                    return
                 outer.chat_calls += 1
                 body = json.dumps({"error": {"message": "forced failure"}}).encode("utf-8")
                 self.send_response(outer.chat_status)

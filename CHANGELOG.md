@@ -4,11 +4,12 @@
 
 ### 主要变更
 
-- **CLI / MCP 入口拦截与严格溯源审批（Commit 1，`docs#665`、`docs#678`、`#10`、`#13`）**：
+- **CLI / MCP 入口拦截与严格溯源审批（Commit 1 & 3，`docs#665`、`docs#678`、`#10`、`#13`）**：
   - 覆盖 Claude Code `Bash` 与远端桥接 MCP `bash`、以及 AGY `run_command` / `call_mcp_tool`（远端桥接 `bash`）。
-  - 严格结构化人类溯源校验：仅认可 `origin.kind == "human"`、`queued_command` 与 `AskUserQuestion`；剥离 `<pasted_content>` 粘贴块；AGY 侧要求 `USER_INPUT` + `USER_EXPLICIT` 且核对 `history.jsonl`；本会话中枢入站飞书回复经 `comm-hub` `node.db` 核验。
-  - 显式表态、否定语义、撤销与 24h 陈旧兜底（`批-4` 新任务仍须重新询问用户）。
-  - 单条命令先写后执行、`base64` 解码执行与本地脚本内容检查；落实 `#10` 第 3 条（拒绝后不静默回退到未授权模型）；脱敏审计日志（不记录原始命令或密钥）。
+  - 严格结构化人类溯源校验：仅认可 `origin.kind == "human"`、`queued_command` 与 `AskUserQuestion`（含选项）；剥离 `<pasted_content>` 粘贴块；AGY 侧要求 `USER_INPUT` + `USER_EXPLICIT` 且核对 `history.jsonl`；本会话中枢入站飞书回复经 `comm-hub` `node.db` 核验。
+  - **由 `jev` 判定“是否明确同意”**：移除关键词/否定/拆句规则，按定稿 `judge_ref.py` 接入独立函数 `judge_approval_with_jev(turns, target_model, ...)`——固定使用 `d3-ultra`（四问提示语与 `0.6` 阈值针对该模型校准；若 `d3-ultra` 返回 400/404/502/超时/缺凭据/响应异常则一律按 `jev` 不通走兜底），直接以结构化 JSON 列表（`说话人`/`内容`）一次请求 `POST <CPA_BASE>/tool/jev/systemone` 同时问 `d`/`a`/`y`/`r` 四题（阈值 `0.6`，判定 `(d >= 0.6 or (a >= 0.6 and y >= 0.6)) and r < 0.6`；任一问项缺失或非数值均按 `jev` 不通走兜底）。窗口取 24h 内第一次提及目标模型的事件起至最后一条已核验人类发言（首条为用户发言时连带紧邻前一条助手发言；每次用户回复前的连续助手发言仅保留最后一段且完整不截断；总长上限 `MAX_JEV_STATE_CHARS = 24000`，对应 `jev` 32k token 窗口，超长从最早 turn 逐条丢弃）。整句精确匹配「同意用 `<模型名>`」无论 `jev` 通不通均无条件放行；`jev` 不通时另放行整句「用 `<模型名>`」，其余拒绝并提示。`llm-call.py --user-approval` 与 hook 共用同一判定与兜底；拒绝文案不再写死具体免问模型，统一引导先查 `agents_ask`。
+  - **跨机编码脚本传输、变量展开、`xargs` 拆包与零联网快路径**：覆盖 `$(base64 -w0 /tmp/f.sh)` / 反引号 / `$(cat /tmp/f.sh)` / `$(</tmp/f.sh)` / `base64 -w 0 ... | tr -d '\n'` / `printf '%s' "$B" | base64 -d | sh` / `tar czf - | base64` / `gzip -c | base64` / `scp|rsync|wsl-cp` + `ssh` / `ssh 'cat > run.sh && bash run.sh'`（含 stdin heredoc 及 `base64 -d > run.sh && bash run.sh`）；展开同命令简单变量赋值与 `for` 循环；命令行上算不出来的变量模型名（含 `xargs -I{}` 占位符）直接拒绝；`xargs` 拆出目标命令继续核验；静态解析阶段零联网（未发现实际 CLI/模型调用前不查 `/tools-status`）；修复写文档 heredoc 内反引号、`command -v`/`type`/`which`/`whereis`/`hash`、带前置选项的管理子命令及 `bash -n` 语法检查等误拦；脱敏审计日志统一调用共享 `detect_local_host()` 归一化主机名（不记录原始命令或密钥）。
+  - 落实 `#10` 第 3 条（拒绝高价子代理后，省略 `model` 回退默认高价模型仍被拦；普通 `haiku` 派发与普通命令不调 `jev`）。
 - **缺失网关凭据提示、`--out /dev/stdout` 管道修复与展示微调（Commit 2，`docs#675`、`#14`、`docs#617`、`docs#665`）**：
   - `routes.py` 新增 `has_gateway_credentials`（不返回、不打印密钥值）；`llm-call.py` 与 `tool-call.py` 在缺失网关凭据或凭据文件不可读时直接给出中文提示「这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。」；`agents_ask` / `agents-query.py ask` 在正常回答首行前置该提示（双端都连不上时保持 `BOTH_DOWN_STOP_MSG` 在首句，提示附在末尾）。
   - 修复 `llm-call.py --out /dev/stdout`（或任意非普通文件）在 `load_done()` 中阻塞挂起的问题（`#14`），普通文件断点续跑保持不变。
@@ -17,6 +18,7 @@
 ### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
 
 - 无法在本地读取的远端脚本内容；
+- 本地既有脚本文件内无法静态算出的变量模型名（如磁盘上已存在的 `batch.sh` 内 `codex exec -m "$MODEL"`）默认放行；
 - `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
 - `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；
 - 直接篡改本地 transcript / `history.jsonl` 文件；
@@ -24,7 +26,7 @@
 - 跨会话 / 外部 `comm` 审批（`0.4.1` 一律拒绝，待 `comm` 签发卡片包含正文与模型名；同机跨会话读取延后至第二步）；
 - 续接会话（`codex exec resume`、`codex review`、`agy --continue/--conversation`、`claude --resume`）且原始会话记录位于远端或本地不可读时；
 - 不写 `history.jsonl` 的 AGY 非 TUI 远端/hub 输入（fail-closed；需走 `comm-hub` 审批）；
-- `批-4` 下的新任务边界无法由程序自动判定（24 小时仅作过期兜底，新任务仍需重新询问用户）。
+- `jev` 问项 `r` 会在对话中明确提到「做完了 / 后面自己做」时拦截复用旧批准；若对话里未说明前事已做完，24 小时内的任务切换仍无法由程序自动判定（24 小时仅作过期兜底，新任务仍须重新询问用户）。
 
 ## v0.4.0 (2026-12-22)
 

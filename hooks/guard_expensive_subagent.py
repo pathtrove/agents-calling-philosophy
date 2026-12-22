@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse gate: deny unapproved high-cost native subagents.
 
-Delegates stance evaluation, provenance verification, TTL, revocation, subagent parent
+Delegates jev-backed approval verification, provenance checks, TTL, subagent parent
 lookup, comm-hub node.db verification, and sanitized audit logging to
 skills/calling-models/scripts/_approval_guard.py.
 
@@ -43,7 +43,7 @@ def _deny_model(model, detail=""):
     extra = f"（核验结果：{detail}）" if detail else ""
     reason = (
         f"已拦截：当前会话中用户未点名或同意使用高价模型（{model}）{extra}。"
-        "请勿未问就派高价原生子代理；若免问通道（如 gemini4-carbon / boyue/gpt-6-luna）均不通，"
+        "请勿未问就派高价原生子代理；请先用 agents_ask 查现在能用的、不用先问的模型；若免问通道均不通，"
         f"请先向用户说明哪些通道不通并停下来问用户是否同意改用 {model}，得到用户回复后再调用。"
         "换成别的贵模型（opus、sonnet、fable 等）也一样要先问。（同样涵盖 astra、grok、kimi、glm、argon。）"
         "（24 小时仅为过期上限；新任务按规则仍须重新询问。）"
@@ -54,7 +54,7 @@ def _deny_model(model, detail=""):
 def _deny_omitted_after_denial():
     reason = (
         "已拦截：当前会话中刚刚拦截过高价模型子代理调用，此时省略 model 参数会默认继承主会话模型。"
-        "请停下来先问用户是否同意使用高价模型，或显式指定免问便宜模型（如 haiku）。"
+        "请停下来先问用户是否同意使用高价模型，或先用 agents_ask 查现在能用的、不用先问的模型。"
     )
     return _deny(reason)
 

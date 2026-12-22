@@ -7,10 +7,20 @@ Covers:
 
 Design invariants:
 - Fast-path ordinary commands (ls, git status, etc.) before importing heavy modules.
-- Zero false positives on non-executing mentions (grep, git commit -m, cat, --help, write-only heredocs).
-- Unwraps wsl-shell, ssh, wsl-bridge MCP bash, env/nohup/timeout/exec, bash -c,
-  single-command write-script-then-execute, base64-decode-and-execute, and local regular scripts
+- ZERO network calls during static parsing: /tools-status/{harnesses,models} and host
+  normalization are ONLY queried once an actual CLI/API invocation is detected.
+- Zero false positives on non-executing mentions (grep, git commit -m, cat, --help,
+  write-only heredocs with backticks, command -v/type/which/whereis/hash, bash -n,
+  management subcommands even after leading flags like --plugin-dir).
+- Unwraps wsl-shell, ssh, wsl-bridge MCP bash, env/nohup/timeout/exec, xargs, bash -c,
+  single-command write-script-then-execute, base64-decode-and-execute, cross-machine
+  encoded script transfer ($(base64 -w0 ...), backticks, $(cat ...), $(<...), tr -d,
+  printf '%s', tar czf - | base64, gzip -c | base64, scp/rsync/wsl-cp + ssh,
+  ssh 'cat > run.sh && bash run.sh' / stdin heredoc / base64 -d > run.sh),
+  simple shell variable assignments & for-loops, and local regular scripts
   (skipping /data/ and /shared/ FUSE paths, capped at 256 KiB).
+- Unresolved variable/placeholder model names on the command line are denied;
+  unresolved variable model names inside already-existing local script files are allowed.
 - Fail-closed once an ask_first invocation is confirmed and transcript is missing/unreadable/unapproved.
 - Zero environment bypass switches; sanitized audit logging on allow.
 """
@@ -22,7 +32,8 @@ import sys
 
 # Ultra-light fast-path trigger: avoid importing shlex/base64/pathlib/sqlite3/urllib for ordinary commands.
 _FAST_TRIGGER_RE = re.compile(
-    r"(?:codex|agy|claude|grok|dsh|llm-call|wsl-shell|\bssh\b|\bbase64\b|\bsource\b|"
+    r"(?:codex|agy|claude|grok|dsh|llm-call|wsl-shell|\bssh\b|\bscp\b|\brsync\b|wsl-cp|"
+    r"\bbase64\b|\btar\b|\bgzip\b|\bgunzip\b|\bzcat\b|\bsource\b|"
     r"(?:^|[\s;|&(])(?:sh|bash|zsh|dash|python3?|env)\b|"
     r"(?:^|[\s;|&(])\.(?:\s|/)|\./)",
     re.I,
@@ -144,35 +155,32 @@ def _fast_main():
 def _slow_main(data, harness, cmd, default_host):
     import base64
     from pathlib import Path
+    import shlex
     import socket
-
-    scripts_dir = Path(__file__).resolve().parent.parent / "skills" / "calling-models" / "scripts"
-    if str(scripts_dir) not in sys.path:
-        sys.path.insert(0, str(scripts_dir))
-
-    from _approval_guard import (
-        append_approval_audit,
-        classify_expensive_family,
-        normalize_for_match,
-        normalize_key,
-        verify_transcript_approval,
-    )
 
     MAX_SCRIPT_BYTES = 262144
     MAX_DEPTH = 4
     STATUS_TIMEOUT = 1.5
+    TAR_MANIFEST_PREFIX = "__PT_TAR_MANIFEST__:"
+    GZ_MANIFEST_PREFIX = "__PT_GZ_MANIFEST__:"
 
     NON_EXEC_CMDS = {
         "grep", "rg", "egrep", "fgrep", "git", "cat", "head", "tail", "less", "more",
-        "sed", "awk", "wc", "ls", "find", "stat", "file", "which", "type", "man",
-        "echo", "printf", "tee", "mkdir", "rm", "mv", "cp", "chmod", "chown", "touch",
-        "diff", "jq", "sort", "uniq", "gh", "cut", "tr", "dirname", "basename", "realpath",
-        "readlink", "date", "pwd", "true", "false", "test", "[", "[[", "sleep", "kill",
-        "pkill", "ps", "du", "df", "tar", "gzip", "gunzip", "zip", "unzip", "curl", "wget",
-        "scp", "rsync", "cd", "export", "unset", "alias", "unalias", "history", "exit",
+        "sed", "awk", "wc", "ls", "find", "stat", "file", "which", "whereis", "type",
+        "hash", "man", "echo", "printf", "tee", "mkdir", "rm", "mv", "cp", "chmod",
+        "chown", "touch", "diff", "jq", "sort", "uniq", "gh", "cut", "tr", "dirname",
+        "basename", "realpath", "readlink", "date", "pwd", "true", "false", "test",
+        "[", "[[", "sleep", "kill", "pkill", "ps", "du", "df", "zip", "unzip", "curl",
+        "wget", "cd", "export", "unset", "alias", "unalias", "history", "exit",
+        "local", "readonly", "declare", "typeset",
     }
     SHELL_CMDS = {"bash", "sh", "zsh", "dash"}
     PYTHON_CMDS = {"python", "python3"}
+    GUARDED_CLIS = {
+        "codex", "codex-api", "agy", "agy-min",
+        "claude", "claude_old", "claude-old", "claude-launch.sh",
+        "grok", "dsh",
+    }
     WRAPPER_SKIP_WITH_ARG = {
         "timeout": {"-k", "--kill-after", "-s", "--signal"},
         "nice": {"-n", "--adjustment"},
@@ -182,172 +190,168 @@ def _slow_main(data, harness, cmd, default_host):
         "-i", "-p", "-o", "-F", "-l", "-J", "-W", "-L", "-R", "-D",
         "-c", "-E", "-S", "-b", "-B", "-e", "-I", "-m", "-O", "-Q", "-w",
     }
+    SCP_OPTS_WITH_ARG = {"-c", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-D"}
+    RSYNC_OPTS_WITH_ARG = {"-e", "--rsh", "--exclude", "--include", "--exclude-from", "--include-from", "--chmod", "--bwlimit", "--timeout", "--log-file"}
+    XARGS_SHORT_WITH_ARG = {"I", "L", "n", "P", "s", "d", "E", "a", "J"}
+    XARGS_LONG_WITH_ARG = {
+        "--replace", "--max-lines", "--max-args", "--max-procs",
+        "--max-chars", "--delimiter", "--eof", "--arg-file",
+    }
+    XARGS_REPLACE_LONG = {"--replace"}
+
+    # Complete management / non-invocation subcommands (gate real-command audit)
     NON_INVOKE_SUBCMDS = {
-        "codex": {"login", "logout", "mcp", "mcp-server", "features", "completion", "plugin", "help", "version", "app-server", "debug", "cloud", "sandbox", "execpolicy", "apply", "status", "whoami"},
-        "codex-api": {"login", "logout", "mcp", "mcp-server", "features", "completion", "plugin", "help", "version", "sandbox", "execpolicy", "apply", "status", "whoami"},
-        "agy": {"models", "plugin", "auth", "login", "logout", "version", "help", "status", "config", "mcp", "list", "conversations", "update", "whoami"},
-        "agy-min": {"models", "plugin", "auth", "login", "logout", "version", "help", "status", "config", "mcp", "list", "conversations", "update", "whoami"},
-        "claude": {"plugin", "mcp", "config", "doctor", "update", "login", "logout", "models", "versions", "rollback", "help", "auth", "setup-token", "install", "migrate-installer", "status", "whoami"},
-        "claude_old": {"plugin", "mcp", "config", "doctor", "update", "login", "logout", "models", "versions", "rollback", "help", "auth", "setup-token", "install", "migrate-installer", "status", "whoami"},
-        "claude-old": {"plugin", "mcp", "config", "doctor", "update", "login", "logout", "models", "versions", "rollback", "help", "auth", "setup-token", "install", "migrate-installer", "status", "whoami"},
+        "codex": {
+            "login", "logout", "mcp", "mcp-server", "app-server", "completion",
+            "features", "sandbox", "debug", "cloud", "help", "version", "apply",
+            "fork", "plugin", "plugins", "execpolicy", "status", "whoami",
+        },
+        "codex-api": {
+            "login", "logout", "mcp", "mcp-server", "app-server", "completion",
+            "features", "sandbox", "debug", "cloud", "help", "version", "apply",
+            "fork", "plugin", "plugins", "execpolicy", "status", "whoami",
+        },
+        "agy": {
+            "acp", "agent", "agents", "agentview", "changelog", "conversations",
+            "help", "install", "login", "logout", "mcp", "mic-serve", "models",
+            "plugin", "plugins", "remote-control", "server", "update", "usage",
+            "auth", "version", "status", "config", "list", "whoami",
+        },
+        "agy-min": {
+            "acp", "agent", "agents", "agentview", "changelog", "conversations",
+            "help", "install", "login", "logout", "mcp", "mic-serve", "models",
+            "plugin", "plugins", "remote-control", "server", "update", "usage",
+            "auth", "version", "status", "config", "list", "whoami",
+        },
+        "claude": {
+            "auth", "config", "doctor", "install", "login", "logout", "mcp",
+            "migrate-installer", "plugin", "plugins", "setup-token", "update",
+            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
+            "auto-mode", "models", "versions", "rollback", "status", "whoami",
+        },
+        "claude_old": {
+            "auth", "config", "doctor", "install", "login", "logout", "mcp",
+            "migrate-installer", "plugin", "plugins", "setup-token", "update",
+            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
+            "auto-mode", "models", "versions", "rollback", "status", "whoami",
+        },
+        "claude-old": {
+            "auth", "config", "doctor", "install", "login", "logout", "mcp",
+            "migrate-installer", "plugin", "plugins", "setup-token", "update",
+            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
+            "auto-mode", "models", "versions", "rollback", "status", "whoami",
+        },
+        "claude-launch.sh": {
+            "auth", "config", "doctor", "install", "login", "logout", "mcp",
+            "migrate-installer", "plugin", "plugins", "setup-token", "update",
+            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
+            "auto-mode", "models", "versions", "rollback", "status", "whoami",
+        },
         "grok": {"plugin", "auth", "login", "logout", "help", "version", "config", "models"},
     }
+
+    # Leading flags taking an argument before a CLI positional subcommand
+    CLI_LEADING_FLAGS_WITH_ARG = {
+        "claude": {
+            "--plugin-dir", "--settings", "--add-dir", "--mcp-config",
+            "--output-format", "--input-format", "--permission-mode",
+            "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+            "--system-prompt", "--append-system-prompt", "--model", "-m", "--fallback-model",
+            "--max-turns", "--max-budget-usd", "--agents", "--agent", "--betas",
+            "--json-schema", "--resume", "-r", "--session-id", "--debug-file",
+            "--setting-sources", "--effort",
+        },
+        "claude_old": {
+            "--plugin-dir", "--settings", "--add-dir", "--mcp-config",
+            "--output-format", "--input-format", "--permission-mode",
+            "--model", "-m", "--fallback-model", "--resume", "-r", "--session-id",
+        },
+        "claude-old": {
+            "--plugin-dir", "--settings", "--add-dir", "--mcp-config",
+            "--output-format", "--input-format", "--permission-mode",
+            "--model", "-m", "--fallback-model", "--resume", "-r", "--session-id",
+        },
+        "claude-launch.sh": {
+            "--plugin-dir", "--settings", "--add-dir", "--mcp-config",
+            "--output-format", "--input-format", "--permission-mode",
+            "--model", "-m", "--fallback-model", "--resume", "-r", "--session-id",
+        },
+        "agy": {
+            "--plugin-dir", "--config", "--workspace", "--cwd", "--log",
+            "--format", "--output-format", "--model", "-m", "--conversation",
+            "--resume", "-r",
+        },
+        "agy-min": {
+            "--plugin-dir", "--config", "--workspace", "--cwd", "--log",
+            "--format", "--output-format", "--model", "-m", "--conversation",
+            "--resume", "-r",
+        },
+        "codex": {
+            "-c", "--config", "-C", "--cd", "-m", "--model", "-s", "--sandbox",
+            "-a", "--ask-for-approval", "-p", "--profile", "-o", "--output-last-message",
+            "-i", "--image", "--add-dir", "--color",
+        },
+        "codex-api": {
+            "-c", "--config", "-C", "--cd", "-m", "--model", "-s", "--sandbox",
+            "-a", "--ask-for-approval", "-p", "--profile", "-o", "--output-last-message",
+            "-i", "--image", "--add-dir", "--color",
+        },
+        "grok": {"-m", "--model", "--config", "--cwd"},
+    }
+
     GATED_MODEL_PREFIXES = (
         "yf/", "wb/", "suige/", "fh/", "zzz/",
         "auto-interactive/", "auto-batch/",
     )
     ASK_FIRST_APIS = {"cpa-suige", "cpa-fh", "cpa-zzz", "cpa-auto-interactive", "cpa-auto-batch"}
 
-    _status_cache = {
-        "harnesses": None,
-        "models": None,
-        "harnesses_loaded": False,
-        "models_loaded": False,
-        "alias_map": None,
-        "alias_map_loaded": False,
-        "local_host": None,
-    }
+    _VAR_REF_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`")
+    _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+    _FOR_HEADER_RE = re.compile(
+        r"(?:^|[;\n&|])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+?)\s*(?:;|\n)\s*do(?:\s|;|\n|$)",
+    )
 
-    def _get_harnesses_payload():
-        if _status_cache["harnesses_loaded"]:
-            return _status_cache["harnesses"]
-        _status_cache["harnesses_loaded"] = True
+    # Zero-network offline local host tokens (used ONLY for is_local check during static parsing)
+    def _cheap_local_host_tokens():
+        toks = set()
+        for env_k in ("AGENTS_HOST", "CLAUDE_INSTANCE_NAME"):
+            v = os.environ.get(env_k, "").strip().casefold()
+            if v:
+                toks.add(v)
         try:
-            import routes
-            payload, _meta = routes.fetch_status_endpoint("harnesses", timeout=STATUS_TIMEOUT)
-            _status_cache["harnesses"] = payload
-        except Exception:
-            _status_cache["harnesses"] = None
-        return _status_cache["harnesses"]
-
-    def _get_models_payload():
-        if _status_cache["models_loaded"]:
-            return _status_cache["models"]
-        _status_cache["models_loaded"] = True
+            h = socket.gethostname().strip().casefold()
+            if h:
+                toks.add(h)
+                toks.add(h.split(".", 1)[0])
+        except OSError:
+            pass
         try:
-            import routes
-            payload, _meta = routes.fetch_status_endpoint("models", timeout=STATUS_TIMEOUT)
-            _status_cache["models"] = payload
-        except Exception:
-            _status_cache["models"] = None
-        return _status_cache["models"]
+            pv = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+            if "microsoft" in pv.casefold():
+                toks.add("wsl")
+        except OSError:
+            pass
+        return toks
 
-    def _get_host_alias_map():
-        if _status_cache["alias_map_loaded"]:
-            return _status_cache["alias_map"]
-        _status_cache["alias_map_loaded"] = True
-        mapping = {}
-        hp = _get_harnesses_payload()
-        if isinstance(hp, dict) and isinstance(hp.get("host_aliases"), dict):
-            for k, v in hp["host_aliases"].items():
-                if not isinstance(k, str) or not k.strip():
-                    continue
-                k_low = k.strip().casefold()
-                if isinstance(v, list):
-                    # Primary /tools-status/harnesses format: {canonical: [alias1, alias2, ...]}
-                    mapping[k_low] = k_low
-                    for alias in v:
-                        if isinstance(alias, str) and alias.strip():
-                            mapping[alias.strip().casefold()] = k_low
-                elif isinstance(v, str) and v.strip():
-                    # Alternate format: {alias: canonical}
-                    c_low = v.strip().casefold()
-                    mapping[k_low] = c_low
-                    mapping.setdefault(c_low, c_low)
-        _status_cache["alias_map"] = mapping
-        return mapping
+    _LOCAL_TOKS = _cheap_local_host_tokens()
 
-    def _alias_lookup(raw_val, amap):
-        h = str(raw_val or "").strip()
-        if not h:
-            return ""
+    def _raw_host_keys(raw_host):
+        if not raw_host or not str(raw_host).strip():
+            return set()
+        h = str(raw_host).strip()
         if "@" in h:
             h = h.rsplit("@", 1)[1].strip()
         h_low = h.casefold()
-        if h_low in amap:
-            return amap[h_low]
+        keys = {h_low}
         short = h_low.split(".", 1)[0]
-        if short in amap:
-            return amap[short]
-        return h_low
+        if short:
+            keys.add(short)
+        return keys
 
-    def _known_harnesses_hosts(amap):
-        known = set(amap.values())
-        hp = _get_harnesses_payload()
-        if isinstance(hp, dict) and isinstance(hp.get("harnesses"), list):
-            for item in hp["harnesses"]:
-                if isinstance(item, dict) and isinstance(item.get("host"), str) and item["host"].strip():
-                    h_low = item["host"].strip().casefold()
-                    known.add(amap.get(h_low, h_low))
-        return known
-
-    def _detect_local_host():
-        if _status_cache["local_host"] is not None:
-            return _status_cache["local_host"]
-        amap = _get_host_alias_map()
-        resolved = ""
-        # 1. Explicit AGENTS_HOST
-        env_host = os.environ.get("AGENTS_HOST", "").strip()
-        if env_host:
-            resolved = _alias_lookup(env_host, amap)
-        # 2. CLAUDE_INSTANCE_NAME
-        if not resolved:
-            inst_host = os.environ.get("CLAUDE_INSTANCE_NAME", "").strip()
-            if inst_host:
-                resolved = _alias_lookup(inst_host, amap)
-        # 3. socket.gethostname() full & short name against host_aliases
-        try:
-            raw_host = socket.gethostname().strip()
-        except OSError:
-            raw_host = ""
-        if not resolved and raw_host:
-            raw_low = raw_host.casefold()
-            if raw_low in amap:
-                resolved = amap[raw_low]
-            else:
-                short = raw_low.split(".", 1)[0]
-                if short in amap:
-                    resolved = amap[short]
-        # 4. Platform heuristics (dynamic, zero hardcoded private machine names)
-        known = _known_harnesses_hosts(amap) if not resolved else set()
-        if not resolved and sys.platform == "darwin":
-            for cand in ("darwin", "mac", "macos"):
-                if cand in amap:
-                    resolved = amap[cand]
-                    break
-            if not resolved:
-                for kh in sorted(known):
-                    if re.match(r"^(?:darwin|mac(?:os|mini|book|studio|pro)?)(?:$|[-_0-9])", kh):
-                        resolved = kh
-                        break
-        if not resolved:
-            try:
-                proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
-                if "microsoft" in proc_ver.casefold():
-                    resolved = amap.get("wsl", "wsl")
-            except OSError:
-                pass
-        # 5. Home directory basename matched dynamically against host_aliases / harnesses[].host
-        if not resolved:
-            try:
-                home_name = Path.home().name.strip().casefold()
-            except Exception:
-                home_name = ""
-            if home_name:
-                if home_name in amap:
-                    resolved = amap[home_name]
-                elif home_name in known:
-                    resolved = home_name
-        # 6. Fallback to short hostname
-        if not resolved:
-            resolved = raw_host.split(".", 1)[0].casefold() if raw_host else "unknown"
-        _status_cache["local_host"] = resolved
-        return resolved
-
-    def _normalize_host(raw_host):
-        if not raw_host or not str(raw_host).strip():
-            return _detect_local_host()
-        return _alias_lookup(raw_host, _get_host_alias_map())
+    def _is_raw_host_local(raw_host):
+        if raw_host is None or not str(raw_host).strip():
+            return True
+        return bool(_raw_host_keys(raw_host) & _LOCAL_TOKS)
 
     def _is_fuse_path(path_str):
         norm = os.path.normpath(str(path_str or ""))
@@ -368,7 +372,6 @@ def _slow_main(data, harness, cmd, default_host):
             st = os.stat(real)
             if not os.path.isfile(real) or st.st_size > MAX_SCRIPT_BYTES:
                 return None
-            # Reject FIFOs / sockets / devices
             import stat as _stat
             if not _stat.S_ISREG(st.st_mode):
                 return None
@@ -376,6 +379,34 @@ def _slow_main(data, harness, cmd, default_host):
                 return fh.read(MAX_SCRIPT_BYTES)
         except OSError:
             return None
+
+    def _norm_script_path(path_str, cwd):
+        p = os.path.expanduser(str(path_str or "").strip())
+        if not p:
+            return ""
+        if not os.path.isabs(p) and cwd:
+            p = os.path.join(cwd, p)
+        return os.path.normpath(p)
+
+    def _read_written_or_local_ex(path_str, written_files, cwd, target_host_is_local):
+        """Return (content_or_None, is_existing_disk_file)."""
+        np = _norm_script_path(path_str, cwd)
+        if np in written_files:
+            return written_files[np], False
+        if path_str in written_files:
+            return written_files[path_str], False
+        base_name = os.path.basename(np) if np else os.path.basename(str(path_str or ""))
+        if base_name and base_name in written_files:
+            return written_files[base_name], False
+        if target_host_is_local:
+            content = _safe_read_local_script(path_str, cwd)
+            if content is not None:
+                return content, True
+        return None, False
+
+    def _read_written_or_local(path_str, written_files, cwd, target_host_is_local):
+        content, _is_disk = _read_written_or_local_ex(path_str, written_files, cwd, target_host_is_local)
+        return content
 
     def _try_decode_base64(text):
         s = re.sub(r"\s+", "", str(text or ""))
@@ -391,14 +422,280 @@ def _slow_main(data, harness, cmd, default_host):
             return None
         return None
 
+    def _encode_tar_manifest(files_dict):
+        raw = json.dumps(files_dict, ensure_ascii=False).encode("utf-8")
+        return TAR_MANIFEST_PREFIX + base64.b64encode(raw).decode("ascii")
+
+    def _decode_tar_manifest(text):
+        s = str(text or "").strip()
+        if not s.startswith(TAR_MANIFEST_PREFIX):
+            return None
+        b64 = s[len(TAR_MANIFEST_PREFIX) :]
+        dec = _try_decode_base64(b64)
+        if not dec:
+            return None
+        try:
+            obj = json.loads(dec)
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+
+    def _encode_gz_manifest(text):
+        return GZ_MANIFEST_PREFIX + base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    def _decode_gz_manifest(text):
+        s = str(text or "").strip()
+        if not s.startswith(GZ_MANIFEST_PREFIX):
+            return None
+        return _try_decode_base64(s[len(GZ_MANIFEST_PREFIX) :])
+
+    def _parse_base64_args(args):
+        is_decode = False
+        file_args = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                file_args.extend(args[i + 1 :])
+                break
+            if a in ("-d", "--decode", "-D"):
+                is_decode = True
+                i += 1
+                continue
+            if a in ("-w", "--wrap"):
+                i += 2
+                continue
+            if a.startswith(("-w", "--wrap=")):
+                i += 1
+                continue
+            if a in ("-i", "--ignore-garbage"):
+                i += 1
+                continue
+            if a.startswith("-") and a != "-":
+                i += 1
+                continue
+            file_args.append(a)
+            i += 1
+        return is_decode, file_args
+
+    def _apply_tr_filter(text, args):
+        if not args or args[0] not in ("-d", "--delete") or len(args) < 2:
+            return text
+        charset = args[1]
+        out = text
+        if "\\n" in charset or "\n" in charset:
+            out = out.replace("\n", "")
+        if "\\r" in charset or "\r" in charset:
+            out = out.replace("\r", "")
+        if "[:space:]" in charset:
+            out = re.sub(r"\s+", "", out)
+        return out
+
+    def _extract_printf_text(args):
+        a_start = 0
+        while a_start < len(args) and args[a_start] in ("--", "-v"):
+            if args[a_start] == "-v":
+                a_start += 2
+            else:
+                a_start += 1
+                break
+        rest = args[a_start:]
+        if not rest:
+            return ""
+        if len(rest) >= 2 and rest[0] in ("%s", "%s\\n", "%s\n", "%b", "%b\\n"):
+            sep = "\n" if rest[0].endswith(("n", "\n")) else ""
+            return sep.join(rest[1:])
+        return " ".join(rest)
+
+    def _parse_tar_cmd(args, cwd, written_files, is_local, pipe_buf):
+        mode_create = False
+        mode_extract = False
+        archive_target = None
+        tar_cwd = cwd
+        file_args = []
+        i = 0
+        if args and not args[0].startswith("-") and re.fullmatch(r"[cxtvzfJjOphkKmU]+", args[0]):
+            flags = args[0]
+            if "c" in flags:
+                mode_create = True
+            if "x" in flags:
+                mode_extract = True
+            i = 1
+            if "f" in flags and i < len(args):
+                archive_target = args[i]
+                i += 1
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                file_args.extend(args[i + 1 :])
+                break
+            if a in ("-C", "--directory") and i + 1 < len(args):
+                tar_cwd = _norm_script_path(args[i + 1], tar_cwd)
+                i += 2
+                continue
+            if a.startswith("--directory="):
+                tar_cwd = _norm_script_path(a.split("=", 1)[1], tar_cwd)
+                i += 1
+                continue
+            if a in ("-f", "--file") and i + 1 < len(args):
+                archive_target = args[i + 1]
+                i += 2
+                continue
+            if a.startswith("--file="):
+                archive_target = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a in ("--create",):
+                mode_create = True
+                i += 1
+                continue
+            if a in ("--extract", "--get"):
+                mode_extract = True
+                i += 1
+                continue
+            if a.startswith("--"):
+                i += 1
+                continue
+            if a.startswith("-") and a != "-":
+                fl = a[1:]
+                if "c" in fl:
+                    mode_create = True
+                if "x" in fl:
+                    mode_extract = True
+                if "f" in fl:
+                    fidx = fl.index("f")
+                    if fidx + 1 < len(fl):
+                        archive_target = fl[fidx + 1 :]
+                    elif i + 1 < len(args):
+                        archive_target = args[i + 1]
+                        i += 1
+                elif "C" in fl:
+                    cidx = fl.index("C")
+                    if cidx + 1 < len(fl):
+                        tar_cwd = _norm_script_path(fl[cidx + 1 :], tar_cwd)
+                    elif i + 1 < len(args):
+                        tar_cwd = _norm_script_path(args[i + 1], tar_cwd)
+                        i += 1
+                i += 1
+                continue
+            file_args.append(a)
+            i += 1
+
+        if mode_create and (archive_target == "-" or archive_target is None):
+            packed = {}
+            for fa in file_args:
+                if fa.startswith("-"):
+                    continue
+                content = _read_written_or_local(fa, written_files, tar_cwd, is_local)
+                if content is not None:
+                    packed[fa] = content
+                    packed[os.path.basename(fa)] = content
+            if packed:
+                return "manifest", _encode_tar_manifest(packed)
+        if mode_extract and (archive_target == "-" or archive_target is None) and pipe_buf:
+            for item in pipe_buf:
+                mf = _decode_tar_manifest(item)
+                if mf is not None:
+                    out = {}
+                    for k, v in mf.items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            out[k] = v
+                            out[os.path.basename(k)] = v
+                            if tar_cwd:
+                                out[_norm_script_path(k, tar_cwd)] = v
+                    return "extract", out
+        return None, None
+
+    def _strip_heredoc_bodies(script_text):
+        """Remove heredoc body contents before scanning command substitutions.
+
+        Prevents markdown/doc heredocs (cat > x.md <<'EOF' ... `claude` ... EOF) from
+        triggering false-positive backtick/command-substitution scans.
+        """
+        lines = script_text.splitlines(keepends=True)
+        out = []
+        pending = []  # list of (delim, strip_tabs)
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if pending:
+                delim, strip_tabs = pending[0]
+                raw_no_nl = line.rstrip("\r\n")
+                cmp_line = raw_no_nl.lstrip("\t") if strip_tabs else raw_no_nl
+                if cmp_line == delim:
+                    pending.pop(0)
+                i += 1
+                continue
+            out.append(line)
+            j = 0
+            n = len(line)
+            sq = False
+            dq = False
+            while j < n:
+                ch = line[j]
+                if ch == "\\" and not sq and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == "'" and not dq:
+                    sq = not sq
+                    j += 1
+                    continue
+                if ch == '"' and not sq:
+                    dq = not dq
+                    j += 1
+                    continue
+                if not sq and not dq and ch == "#":
+                    break
+                if not sq and not dq and ch == "<" and j + 1 < n and line[j + 1] == "<":
+                    if j + 2 < n and line[j + 2] == "<":
+                        j += 3
+                        continue
+                    k = j + 2
+                    strip_tabs = False
+                    if k < n and line[k] == "-":
+                        strip_tabs = True
+                        k += 1
+                    while k < n and line[k] in " \t":
+                        k += 1
+                    delim_chars = []
+                    dsq = False
+                    ddq = False
+                    while k < n:
+                        c = line[k]
+                        if c == "\\" and not dsq and k + 1 < n:
+                            delim_chars.append(line[k + 1])
+                            k += 2
+                            continue
+                        if c == "'" and not ddq:
+                            dsq = not dsq
+                            k += 1
+                            continue
+                        if c == '"' and not dsq:
+                            ddq = not ddq
+                            k += 1
+                            continue
+                        if not dsq and not ddq and c in " \t\r\n;|&<>":
+                            break
+                        delim_chars.append(c)
+                        k += 1
+                    delim = "".join(delim_chars)
+                    if delim:
+                        pending.append((delim, strip_tabs))
+                    j = k
+                    continue
+                j += 1
+            i += 1
+        return "".join(out)
+
     def _extract_command_substitutions(text):
-        """Extract $(...) and `...` bodies respecting single quotes."""
+        """Extract $(...) and `...` bodies respecting single quotes AND stripped of heredoc bodies."""
+        cleaned = _strip_heredoc_bodies(text)
         subs = []
-        n = len(text)
+        n = len(cleaned)
         i = 0
         in_sq = False
         while i < n:
-            ch = text[i]
+            ch = cleaned[i]
             if ch == "\\" and not in_sq and i + 1 < n:
                 i += 2
                 continue
@@ -406,9 +703,8 @@ def _slow_main(data, harness, cmd, default_host):
                 in_sq = not in_sq
                 i += 1
                 continue
-            if not in_sq and ch == "$" and i + 1 < n and text[i + 1] == "(":
-                # Skip arithmetic $((...))
-                if i + 2 < n and text[i + 2] == "(":
+            if not in_sq and ch == "$" and i + 1 < n and cleaned[i + 1] == "(":
+                if i + 2 < n and cleaned[i + 2] == "(":
                     i += 3
                     continue
                 depth = 1
@@ -416,7 +712,7 @@ def _slow_main(data, harness, cmd, default_host):
                 sq2 = False
                 dq2 = False
                 while j < n and depth > 0:
-                    c2 = text[j]
+                    c2 = cleaned[j]
                     if c2 == "\\" and not sq2 and j + 1 < n:
                         j += 2
                         continue
@@ -431,34 +727,190 @@ def _slow_main(data, harness, cmd, default_host):
                             depth -= 1
                     j += 1
                 if depth == 0:
-                    subs.append(text[i + 2 : j - 1])
+                    subs.append(cleaned[i + 2 : j - 1])
                     i = j
                     continue
             if not in_sq and ch == "`":
                 j = i + 1
                 while j < n:
-                    if text[j] == "\\" and j + 1 < n:
+                    if cleaned[j] == "\\" and j + 1 < n:
                         j += 2
                         continue
-                    if text[j] == "`":
+                    if cleaned[j] == "`":
                         break
                     j += 1
                 if j < n:
-                    subs.append(text[i + 1 : j])
+                    subs.append(cleaned[i + 1 : j])
                     i = j + 1
                     continue
             i += 1
         return subs
 
-    def _parse_shell_segments(script_text):
-        """Parse script into list of pipelines; each pipeline is list of dicts:
-        {tokens: [...], redirects: [(op, target)], heredoc: str|None, sep: str}
-        """
+    def _eval_subst_output(expr, written_files, cwd, is_local, shell_vars, subst_depth=0):
+        """Evaluate simple command-substitution stdout without executing anything."""
+        if subst_depth > 4:
+            return None
+        s = (expr or "").strip()
+        if not s:
+            return None
+        if s.startswith("<") and "|" not in s and ";" not in s and "\n" not in s:
+            fpath = s[1:].strip()
+            if fpath:
+                if len(fpath) >= 2 and fpath[0] == fpath[-1] and fpath[0] in "'\"":
+                    fpath = fpath[1:-1]
+                return _read_written_or_local(fpath, written_files, cwd, is_local)
+            return None
+
+        sub_pipes = _parse_shell_segments(
+            s, shell_vars=shell_vars, written_files=written_files, cwd=cwd,
+            is_local=is_local, subst_depth=subst_depth + 1,
+        )
+        if not sub_pipes:
+            return None
+        last_out = None
+        for pipe in sub_pipes:
+            pipe_buf = []
+            for seg in pipe:
+                raw_tokens = seg["tokens"]
+                if not raw_tokens:
+                    continue
+                tokens, _env = _strip_wrappers(raw_tokens)
+                if not tokens:
+                    continue
+                base = os.path.basename(tokens[0])
+                args = tokens[1:]
+                out = None
+                if base == "cat":
+                    if args and not args[0].startswith("-"):
+                        parts = []
+                        for fp in args:
+                            txt = _read_written_or_local(fp, written_files, cwd, is_local)
+                            if txt is not None:
+                                parts.append(txt)
+                        if parts:
+                            out = "\n".join(parts)
+                    elif pipe_buf:
+                        out = "\n".join(pipe_buf)
+                elif base == "tar":
+                    tmode, tpayload = _parse_tar_cmd(args, cwd, written_files, is_local, pipe_buf)
+                    if tmode == "manifest":
+                        out = tpayload
+                elif base == "gzip":
+                    if any(a in ("-c", "--stdout", "--to-stdout") for a in args):
+                        fargs = [a for a in args if not a.startswith("-")]
+                        if fargs:
+                            raw_src = _read_written_or_local(fargs[0], written_files, cwd, is_local)
+                            if raw_src is not None:
+                                out = _encode_gz_manifest(raw_src)
+                        elif pipe_buf:
+                            out = _encode_gz_manifest("\n".join(pipe_buf))
+                elif base in ("gunzip", "zcat"):
+                    if pipe_buf:
+                        dec = _decode_gz_manifest("\n".join(pipe_buf))
+                        if dec is not None:
+                            out = dec
+                elif base == "base64":
+                    is_decode, file_args = _parse_base64_args(args)
+                    if is_decode:
+                        src_b64 = "\n".join(pipe_buf)
+                        if file_args and file_args[0] != "-":
+                            txt = _read_written_or_local(file_args[0], written_files, cwd, is_local)
+                            if txt is not None:
+                                src_b64 = txt
+                        out = _try_decode_base64(src_b64)
+                    elif file_args and file_args[0] != "-":
+                        raw_src = _read_written_or_local(file_args[0], written_files, cwd, is_local)
+                        if raw_src is not None:
+                            out = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
+                    elif pipe_buf:
+                        raw_src = "\n".join(pipe_buf)
+                        out = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
+                elif base == "tr" and pipe_buf:
+                    out = _apply_tr_filter("\n".join(pipe_buf), args)
+                elif base == "echo":
+                    a_start = 0
+                    while a_start < len(args) and args[a_start] in ("-n", "-e", "-E"):
+                        a_start += 1
+                    out = " ".join(args[a_start:])
+                elif base == "printf":
+                    out = _extract_printf_text(args)
+                if out is not None:
+                    pipe_buf = [out]
+                    last_out = out
+                else:
+                    return None
+        return last_out
+
+    def _read_dollar_subst(text, start_idx):
+        n = len(text)
+        if start_idx + 2 < n and text[start_idx + 2] == "(":
+            return None, start_idx
+        depth = 1
+        j = start_idx + 2
+        sq2 = False
+        dq2 = False
+        while j < n and depth > 0:
+            c2 = text[j]
+            if c2 == "\\" and not sq2 and j + 1 < n:
+                j += 2
+                continue
+            if c2 == "'" and not dq2:
+                sq2 = not sq2
+            elif c2 == '"' and not sq2:
+                dq2 = not dq2
+            elif not sq2 and not dq2:
+                if c2 == "(":
+                    depth += 1
+                elif c2 == ")":
+                    depth -= 1
+            j += 1
+        if depth == 0:
+            return text[start_idx + 2 : j - 1], j
+        return None, start_idx
+
+    def _read_backtick_subst(text, start_idx):
+        n = len(text)
+        j = start_idx + 1
+        while j < n:
+            if text[j] == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if text[j] == "`":
+                return text[start_idx + 1 : j], j + 1
+            j += 1
+        return None, start_idx
+
+    def _read_var_ref(text, start_idx):
+        n = len(text)
+        if start_idx + 1 >= n:
+            return None, None, start_idx
+        nxt = text[start_idx + 1]
+        if nxt == "{":
+            j = text.find("}", start_idx + 2)
+            if j == -1:
+                return None, None, start_idx
+            expr = text[start_idx + 2 : j]
+            raw = text[start_idx : j + 1]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr):
+                return expr, raw, j + 1
+            return None, raw, j + 1
+        if nxt.isalpha() or nxt == "_":
+            j = start_idx + 2
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            return text[start_idx + 1 : j], text[start_idx:j], j
+        return None, None, start_idx
+
+    def _parse_shell_segments(script_text, shell_vars=None, written_files=None, cwd=None, is_local=True, subst_depth=0):
+        svars = shell_vars if isinstance(shell_vars, dict) else {}
+        wfiles = written_files if isinstance(written_files, dict) else {}
+        can_expand = subst_depth <= 4
+
         pipelines = []
         cur_pipeline = []
         cur_tokens = []
         cur_redirects = []
-        pending_heredocs = []  # list of (delim, strip_tabs, seg_dict)
+        pending_heredocs = []
         cur_tok = []
         has_tok = False
         in_sq = False
@@ -476,7 +928,6 @@ def _slow_main(data, harness, cmd, default_host):
         def _flush_seg(sep):
             nonlocal cur_tokens, cur_redirects, cur_pipeline
             _flush_tok()
-            # Pull redirections out of tokens (stored as marker pairs)
             seg = {"tokens": cur_tokens, "redirects": cur_redirects, "heredoc": None}
             cur_tokens = []
             cur_redirects = []
@@ -489,7 +940,6 @@ def _slow_main(data, harness, cmd, default_host):
             return seg
 
         def _consume_redirect(op, idx):
-            # skip spaces
             j = idx
             while j < n and script_text[j] in " \t":
                 j += 1
@@ -520,6 +970,36 @@ def _slow_main(data, harness, cmd, default_host):
                 j += 1
             return "".join(word), quoted, j
 
+        def _try_expand_dollar_or_backtick(pos):
+            nonlocal has_tok
+            ch = script_text[pos]
+            if not can_expand:
+                return False, pos
+            if ch == "$" and pos + 1 < n and script_text[pos + 1] == "(":
+                body, end_p = _read_dollar_subst(script_text, pos)
+                if body is not None:
+                    has_tok = True
+                    val = _eval_subst_output(body, wfiles, cwd, is_local, svars, subst_depth=subst_depth + 1)
+                    cur_tok.append(val if val is not None else script_text[pos:end_p])
+                    return True, end_p
+                return False, pos
+            if ch == "`":
+                body, end_p = _read_backtick_subst(script_text, pos)
+                if body is not None:
+                    has_tok = True
+                    unesc = re.sub(r'\\(["$`\\])', r"\1", body)
+                    val = _eval_subst_output(unesc, wfiles, cwd, is_local, svars, subst_depth=subst_depth + 1)
+                    cur_tok.append(val if val is not None else script_text[pos:end_p])
+                    return True, end_p
+                return False, pos
+            if ch == "$":
+                vname, raw_expr, end_p = _read_var_ref(script_text, pos)
+                if raw_expr is not None:
+                    has_tok = True
+                    cur_tok.append(svars[vname] if (vname is not None and vname in svars) else raw_expr)
+                    return True, end_p
+            return False, pos
+
         while i < n:
             ch = script_text[i]
             if in_sq:
@@ -543,12 +1023,17 @@ def _slow_main(data, harness, cmd, default_host):
                     continue
                 if ch == '"':
                     in_dq = False
-                else:
-                    cur_tok.append(ch)
+                    i += 1
+                    continue
+                if ch in ("$", "`"):
+                    handled, end_p = _try_expand_dollar_or_backtick(i)
+                    if handled:
+                        i = end_p
+                        continue
+                cur_tok.append(ch)
                 i += 1
                 continue
 
-            # Outside quotes
             if ch == "#":
                 if not has_tok:
                     while i < n and script_text[i] != "\n":
@@ -575,17 +1060,22 @@ def _slow_main(data, harness, cmd, default_host):
                 in_dq = True
                 i += 1
                 continue
+            if ch in ("$", "`"):
+                handled, end_p = _try_expand_dollar_or_backtick(i)
+                if handled:
+                    i = end_p
+                    continue
             if ch in " \t\r":
                 _flush_tok()
                 i += 1
                 continue
             if ch == "\n":
-                seg = _flush_seg("\n")
+                _flush_seg("\n")
                 i += 1
                 if pending_heredocs:
                     queue = list(pending_heredocs)
                     pending_heredocs.clear()
-                    for delim, strip_tabs, target_seg in queue:
+                    for delim, strip_tabs, target_holder in queue:
                         body_lines = []
                         while i < n:
                             nl = script_text.find("\n", i)
@@ -600,8 +1090,8 @@ def _slow_main(data, harness, cmd, default_host):
                                 break
                             body_lines.append(cmp_line if strip_tabs else line)
                         body = "\n".join(body_lines)
-                        if target_seg is not None:
-                            target_seg["heredoc"] = body
+                        if target_holder is not None:
+                            target_holder["heredoc"] = body
                 continue
             if ch == ";":
                 _flush_seg(";")
@@ -633,9 +1123,6 @@ def _slow_main(data, harness, cmd, default_host):
                         j += 1
                     delim, _quoted, j = _consume_redirect("<<", j)
                     if delim and not (i + 2 < n and script_text[i + 2] == "<"):
-                        # Create placeholder seg reference
-                        seg_ref = {"tokens": cur_tokens, "redirects": cur_redirects, "heredoc": None}
-                        # Link to actual seg when flushed via mutable container
                         holder = {"heredoc": None}
                         cur_redirects.append(("<<", holder))
                         pending_heredocs.append((delim, strip_tabs, holder))
@@ -649,7 +1136,6 @@ def _slow_main(data, harness, cmd, default_host):
                 i = j
                 continue
             if ch == ">":
-                # Drop leading numeric fd like 2> or 1>
                 if has_tok and "".join(cur_tok).isdigit():
                     cur_tok = []
                     has_tok = False
@@ -661,7 +1147,6 @@ def _slow_main(data, harness, cmd, default_host):
                     op = ">>"
                     j += 1
                 if j < n and script_text[j] == "&":
-                    # 2>&1 redirection
                     while j < n and script_text[j] not in " \t\r\n;|&":
                         j += 1
                     i = j
@@ -677,7 +1162,6 @@ def _slow_main(data, harness, cmd, default_host):
             i += 1
 
         _flush_seg("")
-        # Resolve heredoc holders onto segment dict
         for pipe in pipelines:
             for seg in pipe:
                 for op, val in seg["redirects"]:
@@ -686,15 +1170,18 @@ def _slow_main(data, harness, cmd, default_host):
         return pipelines
 
     def _strip_wrappers(tokens):
-        """Strip env/nohup/timeout/nice/stdbuf/command/exec prefixes and capture inline env vars."""
+        """Strip env/nohup/timeout/nice/stdbuf/command/exec prefixes.
+
+        NEVER strips `command -v / -V / -pv` (pure lookup, returns ([], {})).
+        """
         env_vars = {}
         i = 0
         n = len(tokens)
         while i < n:
             tok = tokens[i]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
-                k, v = tok.split("=", 1)
-                env_vars[k] = v
+            m_as = _ASSIGN_RE.match(tok)
+            if m_as:
+                env_vars[m_as.group(1)] = m_as.group(2)
                 i += 1
                 continue
             base = os.path.basename(tok)
@@ -711,14 +1198,29 @@ def _slow_main(data, harness, cmd, default_host):
                     if t.startswith("-"):
                         i += 1
                         continue
-                    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
-                        k, v = t.split("=", 1)
-                        env_vars[k] = v
+                    m_as = _ASSIGN_RE.match(t)
+                    if m_as:
+                        env_vars[m_as.group(1)] = m_as.group(2)
                         i += 1
                         continue
                     break
                 continue
-            if base in ("nohup", "command", "exec", "time", "builtin"):
+            if base == "command":
+                j = i + 1
+                is_lookup = False
+                while j < n and tokens[j].startswith("-") and tokens[j] != "--":
+                    fl = tokens[j][1:]
+                    if "v" in fl or "V" in fl:
+                        is_lookup = True
+                        break
+                    j += 1
+                if is_lookup:
+                    return [], {}
+                i = j
+                if i < n and tokens[i] == "--":
+                    i += 1
+                continue
+            if base in ("nohup", "exec", "time", "builtin"):
                 i += 1
                 while i < n and tokens[i].startswith("-") and tokens[i] != "--":
                     i += 1
@@ -736,77 +1238,93 @@ def _slow_main(data, harness, cmd, default_host):
                 if i < n and tokens[i] == "--":
                     i += 1
                 if base == "timeout" and i < n:
-                    i += 1  # skip duration
+                    i += 1
                 continue
             break
         return tokens[i:], env_vars
 
-    def _norm_script_path(path_str, cwd):
-        p = os.path.expanduser(str(path_str or "").strip())
-        if not p:
-            return ""
-        if not os.path.isabs(p) and cwd:
-            p = os.path.join(cwd, p)
-        return os.path.normpath(p)
+    def _parse_xargs_args(args):
+        placeholders = set()
+        i = 0
+        n = len(args)
+        while i < n:
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            if not tok.startswith("-") or tok == "-":
+                break
+            if tok.startswith("--"):
+                if "=" in tok:
+                    opt, val = tok.split("=", 1)
+                    if opt in XARGS_REPLACE_LONG and val:
+                        placeholders.add(val)
+                    i += 1
+                    continue
+                if tok in XARGS_LONG_WITH_ARG:
+                    if tok in XARGS_REPLACE_LONG:
+                        if i + 1 < n:
+                            placeholders.add(args[i + 1])
+                        i += 2
+                        continue
+                    i += 2
+                    continue
+                i += 1
+                continue
+            k = 1
+            consumed_next = False
+            while k < len(tok):
+                ch = tok[k]
+                if ch in XARGS_SHORT_WITH_ARG:
+                    attached = tok[k + 1 :]
+                    if attached:
+                        val = attached
+                    elif i + 1 < n:
+                        val = args[i + 1]
+                        consumed_next = True
+                    else:
+                        val = ""
+                    if ch in ("I", "J"):
+                        placeholders.add(val or "{}")
+                    break
+                k += 1
+            i += 2 if consumed_next else 1
+        return placeholders, args[i:]
 
-    def _read_written_or_local(path_str, written_files, cwd, target_host_is_local):
-        np = _norm_script_path(path_str, cwd)
-        if np in written_files:
-            return written_files[np]
-        if path_str in written_files:
-            return written_files[path_str]
-        if target_host_is_local:
-            return _safe_read_local_script(path_str, cwd)
-        return None
+    def _is_unresolved_var_model(val, xargs_placeholders=None):
+        s = str(val or "")
+        if _VAR_REF_RE.search(s):
+            return True
+        if xargs_placeholders:
+            for ph in xargs_placeholders:
+                if ph and ph in s:
+                    return True
+        return False
 
     def _extract_python_inline_payloads(code):
-        """Return list of (kind, content) from python -c inline code or .py script.
-
-        Uses ast.parse first (with regex fallback on SyntaxError) so harmless literals
-        in print()/assert/docstrings/comments never cause false positives.
-        Only treats b64decode(...) as exec_shell when code also performs execution.
-        """
         import ast
-        import shlex
 
         payloads = []
         try:
             tree = ast.parse(code)
         except SyntaxError:
-            # Regex fallback for incomplete/malformed snippets
-            for m in re.finditer(
-                r"""open\(\s*(['"])([^'"]+)\1\s*,\s*['"][wa]b?['"]\s*\)\s*\.write\(\s*(['"])(.*?)\3\s*\)""",
-                code,
-                re.S,
-            ):
-                payloads.append(("write_file", (m.group(2), m.group(4))))
-            has_exec_call = bool(re.search(r"\b(?:subprocess|os\.system|os\.popen|os\.exec\w*|exec|eval|check_output|Popen)\s*\(", code))
-            if has_exec_call:
-                for m in re.finditer(r"""b64decode\(\s*b?(['"])([A-Za-z0-9+/=\s]{8,})\1\s*\)""", code):
-                    dec = _try_decode_base64(m.group(2))
+            for m in re.finditer(r"b64decode\(\s*['\"]([A-Za-z0-9+/=\s]{8,})['\"]\s*\)", code):
+                if re.search(r"\b(?:system|popen|run|Popen|check_output|check_call|exec|eval)\s*\(", code):
+                    dec = _try_decode_base64(m.group(1))
                     if dec:
                         payloads.append(("exec_shell", dec))
-                for m in re.finditer(r"""(?:system|popen|run|call|check_call|check_output|Popen)\(\s*(['"])(.*?)\1""", code, re.S):
-                    payloads.append(("exec_shell", m.group(2)))
-                for m in re.finditer(r"""(?:run|call|check_call|check_output|Popen)\(\s*\[([^\]]+)\]""", code, re.S):
-                    items = re.findall(r"""(['"])((?:\\.|(?!\1).)*)\1""", m.group(1))
-                    if items:
-                        payloads.append(("exec_shell", " ".join(shlex.quote(val) for _, val in items)))
             return payloads
 
-        exec_attr_names = {
-            "system", "popen", "run", "call", "check_call", "check_output", "Popen",
-            "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
-        }
-        exec_bare_names = {"exec", "eval", "run", "call", "check_call", "check_output", "Popen", "system", "popen"}
         has_exec_call = False
         b64_decoded_candidates = []
+        exec_attr_names = {"system", "popen", "run", "call", "check_output", "check_call", "Popen"}
+        exec_bare_names = {"exec", "eval"}
 
-        def _call_name(func):
-            if isinstance(func, ast.Attribute):
-                return func.attr
-            if isinstance(func, ast.Name):
-                return func.id
+        def _call_name(node):
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute):
+                return node.attr
             return ""
 
         def _const_str(node):
@@ -821,7 +1339,6 @@ def _slow_main(data, harness, cmd, default_host):
             if not isinstance(node, ast.Call):
                 continue
             cname = _call_name(node.func)
-            # 1. open(path, 'w'|'a'...).write(literal)
             if (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "write"
@@ -835,14 +1352,12 @@ def _slow_main(data, harness, cmd, default_host):
                 body_val = _const_str(node.args[0])
                 if p_val and mode_val and any(ch in mode_val for ch in "wa") and body_val is not None:
                     payloads.append(("write_file", (p_val, body_val)))
-            # 2. Track b64decode literals (emitted ONLY if an exec call exists in AST)
             if cname == "b64decode" and node.args:
                 b64_val = _const_str(node.args[0])
                 if b64_val:
                     dec = _try_decode_base64(b64_val)
                     if dec:
                         b64_decoded_candidates.append(dec)
-            # 3. Actual execution calls (subprocess/os.system/os.popen/exec/eval)
             is_exec_node = False
             if isinstance(node.func, ast.Attribute) and cname in exec_attr_names:
                 val = node.func.value
@@ -868,8 +1383,807 @@ def _slow_main(data, harness, cmd, default_host):
                 payloads.append(("exec_shell", dec))
         return payloads
 
+    def _is_non_invoking_cli_call(prog, args):
+        """Purely offline check: returns True for --help, -v alone, and management subcommands
+        (even after leading flags like `claude --plugin-dir /tmp/x mcp list`).
+        """
+        if any(a in ("--help", "-h", "--version", "-V") for a in args):
+            return True
+        if "-v" in args:
+            exec_flags = {"-p", "--print", "--prompt", "-m", "--model", "-c", "--continue", "-r", "--resume", "exec", "review"}
+            has_exec = any(
+                a in exec_flags or a.startswith(("--model=", "--prompt=", "--resume=", "--conversation="))
+                for a in args if a != "-v"
+            )
+            has_pos = any(not a.startswith("-") for a in args)
+            if not has_exec and not has_pos:
+                return True
+
+        subcmds = NON_INVOKE_SUBCMDS.get(prog)
+        if subcmds and args:
+            flags_with_arg = CLI_LEADING_FLAGS_WITH_ARG.get(prog, set())
+            has_prompt_exec = False
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "--":
+                    break
+                if a in ("-p", "--print", "--prompt") or a.startswith("--prompt="):
+                    has_prompt_exec = True
+                    break
+                if a in flags_with_arg:
+                    i += 2
+                    continue
+                if a.startswith("--") and "=" in a:
+                    i += 1
+                    continue
+                if a.startswith("-") and a != "-":
+                    i += 1
+                    continue
+                if not has_prompt_exec and a in subcmds:
+                    return True
+                break
+        return False
+
+    def _record_remote_copy(prog, args, cwd, written_files, is_local, remote_files):
+        """Track scp/rsync/wsl-cp file copies into remote_files[(host_key, path_or_base)] = content."""
+        opts_with_arg = SCP_OPTS_WITH_ARG if prog == "scp" else (RSYNC_OPTS_WITH_ARG if prog == "rsync" else set())
+        pos = []
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                pos.extend(args[i + 1 :])
+                break
+            if a in opts_with_arg:
+                i += 2
+                continue
+            if a.startswith("-") and a != "-":
+                i += 1
+                continue
+            pos.append(a)
+            i += 1
+        if len(pos) < 2:
+            return
+        dest = pos[-1]
+        sources = pos[:-1]
+        dest_host = None
+        dest_path = ""
+        if prog == "wsl-cp":
+            if dest.startswith("wsl:"):
+                dest_host = "wsl"
+                dest_path = dest[4:]
+            else:
+                return
+        else:
+            m_rem = re.match(r"^([^/:@\s]+@)?([^/:\s]+):(.*)$", dest)
+            if not m_rem:
+                return
+            dest_host = m_rem.group(2)
+            dest_path = m_rem.group(3)
+        hkeys = _raw_host_keys(dest_host)
+        for src in sources:
+            if ":" in src and not os.path.isabs(src) and prog != "wsl-cp":
+                continue
+            content = _read_written_or_local(src, written_files, cwd, is_local)
+            if content is None:
+                continue
+            src_base = os.path.basename(src)
+            for hk in hkeys:
+                if dest_path and not dest_path.endswith("/") and dest_path not in (".", "~"):
+                    remote_files[(hk, dest_path)] = content
+                    remote_files[(hk, os.path.normpath(dest_path))] = content
+                    remote_files[(hk, os.path.basename(dest_path))] = content
+                else:
+                    dp = os.path.join(dest_path, src_base) if dest_path else src_base
+                    remote_files[(hk, dp)] = content
+                    remote_files[(hk, os.path.normpath(dp))] = content
+                if src_base:
+                    remote_files[(hk, src_base)] = content
+
+    def _extract_for_loops(script_text):
+        loops = []
+        out_parts = []
+        pos = 0
+        n = len(script_text)
+        while pos < n:
+            m = _FOR_HEADER_RE.search(script_text, pos)
+            if not m:
+                out_parts.append(script_text[pos:])
+                break
+            body_start = m.end()
+            sep_offset = 1 if script_text[m.start()] in ";\n&|" else 0
+            out_parts.append(script_text[pos : m.start() + sep_offset])
+            var_name = m.group(1)
+            raw_items = m.group(2).strip()
+            depth_for = 1
+            j = body_start
+            sq = False
+            dq = False
+            done_start = -1
+            done_end = -1
+            while j < n:
+                ch = script_text[j]
+                if ch == "\\" and not sq and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == "'" and not dq:
+                    sq = not sq
+                    j += 1
+                    continue
+                if ch == '"' and not sq:
+                    dq = not dq
+                    j += 1
+                    continue
+                if not sq and not dq:
+                    if script_text[j : j + 2] == "do" and (j == 0 or script_text[j - 1] in " \t;\n"):
+                        if script_text[j : j + 4] == "done" and (j + 4 == n or script_text[j + 4] in " \t;\n|&"):
+                            depth_for -= 1
+                            if depth_for == 0:
+                                done_start = j
+                                done_end = j + 4
+                                break
+                            j += 4
+                            continue
+                        if j + 2 == n or script_text[j + 2] in " \t;\n":
+                            depth_for += 1
+                            j += 2
+                            continue
+                j += 1
+            if done_start < 0:
+                out_parts.append(script_text[m.start() + sep_offset :])
+                break
+            body = script_text[body_start:done_start].strip(" \t\r\n;")
+            loops.append((var_name, raw_items, body))
+            pos = done_end
+        return loops, "".join(out_parts)
+
+    invocations = []
+    visited_scripts = set()
+    remote_files = {}
+
+    def _inspect_script(
+        script_text,
+        target_host,
+        depth,
+        cwd,
+        written_files,
+        shell_vars=None,
+        in_script_file=False,
+        xargs_placeholders=None,
+        stdin_payloads=None,
+    ):
+        if depth > MAX_DEPTH or not script_text or not script_text.strip():
+            return
+        if not _FAST_TRIGGER_RE.search(script_text):
+            return
+        is_local = _is_raw_host_local(target_host)
+        svars = dict(shell_vars) if isinstance(shell_vars, dict) else {}
+
+        # 1. Inspect command substitutions $(...) / `...` (heredoc bodies stripped first!)
+        for sub in _extract_command_substitutions(script_text):
+            _inspect_script(sub, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
+
+        # 2. Extract and unroll simple for-loops so bound loop vars resolve cleanly
+        for_loops, linear_text = _extract_for_loops(script_text)
+
+        pipelines = _parse_shell_segments(
+            linear_text,
+            shell_vars=svars,
+            written_files=written_files,
+            cwd=cwd,
+            is_local=is_local,
+        )
+        for p_idx, pipe in enumerate(pipelines):
+            pipe_payloads = []
+            pipe_from_literal = False
+            for idx, seg in enumerate(pipe):
+                raw_tokens = seg["tokens"]
+                redirects = seg["redirects"]
+                heredoc = seg["heredoc"]
+                if not raw_tokens:
+                    continue
+                tokens, env_vars = _strip_wrappers(raw_tokens)
+                if not tokens:
+                    if env_vars:
+                        for vk, vv in env_vars.items():
+                            s_vv = vv.strip()
+                            if (s_vv.startswith("$(") and s_vv.endswith(")")) or (len(s_vv) >= 2 and s_vv[0] == "`" and s_vv[-1] == "`"):
+                                inner = s_vv[2:-1] if s_vv.startswith("$(") else s_vv[1:-1]
+                                eval_v = _eval_subst_output(inner, written_files, cwd, is_local, svars)
+                                svars[vk] = eval_v if eval_v is not None else vv
+                            else:
+                                svars[vk] = vv
+                    continue
+                # Expand simple $VAR / ${VAR} captured from earlier pipelines in this command
+                if svars:
+                    def _sub_svar(m):
+                        vname = m.group(1) or m.group(2)
+                        return svars[vname] if vname in svars else m.group(0)
+                    _SIMPLE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+                    tokens = [_SIMPLE_VAR_RE.sub(_sub_svar, t) for t in tokens]
+
+                # Deferred re-expansion of inline $(...) / `...` that could not resolve before
+                # an earlier pipeline wrote a brand-new file into written_files (e.g. heredoc then
+                # wsl-shell -c "$(cat /tmp/new.sh)" or ssh host "echo $(base64 -w0 /tmp/new.sh) | ...").
+                if (written_files or svars) and any(("$(" in t or "`" in t) for t in tokens):
+                    def _expand_inline_substs(tok_str):
+                        out_c = []
+                        pos = 0
+                        tlen = len(tok_str)
+                        while pos < tlen:
+                            ch = tok_str[pos]
+                            if ch == "$" and pos + 1 < tlen and tok_str[pos + 1] == "(":
+                                body, end_p = _read_dollar_subst(tok_str, pos)
+                                if body is not None:
+                                    val = _eval_subst_output(body, written_files, cwd, is_local, svars)
+                                    if val is not None:
+                                        out_c.append(val)
+                                        pos = end_p
+                                        continue
+                                    out_c.append(tok_str[pos:end_p])
+                                    pos = end_p
+                                    continue
+                            if ch == "`":
+                                body, end_p = _read_backtick_subst(tok_str, pos)
+                                if body is not None:
+                                    unesc = re.sub(r'\\(["$`\\])', r"\1", body)
+                                    val = _eval_subst_output(unesc, written_files, cwd, is_local, svars)
+                                    if val is not None:
+                                        out_c.append(val)
+                                        pos = end_p
+                                        continue
+                                    out_c.append(tok_str[pos:end_p])
+                                    pos = end_p
+                                    continue
+                            out_c.append(ch)
+                            pos += 1
+                        return "".join(out_c)
+
+                    tokens = [_expand_inline_substs(t) if ("$(" in t or "`" in t) else t for t in tokens]
+                cmd_tok = tokens[0]
+                base = os.path.basename(cmd_tok)
+                args = tokens[1:]
+
+                eff_stdin = pipe_payloads if pipe_payloads else (stdin_payloads if (p_idx == 0 and idx == 0 and stdin_payloads) else [])
+
+                if base in ("export", "local", "readonly", "declare", "typeset"):
+                    for a in args:
+                        if a.startswith("-"):
+                            continue
+                        m_as = _ASSIGN_RE.match(a)
+                        if m_as:
+                            svars[m_as.group(1)] = m_as.group(2)
+                    continue
+
+                if base == "cd" and args:
+                    cwd = _norm_script_path(args[0], cwd)
+                    continue
+
+                # Track scp / rsync / wsl-cp copies
+                if base in ("scp", "rsync", "wsl-cp"):
+                    _record_remote_copy(base, args, cwd, written_files, is_local, remote_files)
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Determine produced text (for write_files or pipe-to-shell)
+                produced = None
+                produced_literal = False
+                if base == "cat":
+                    if heredoc is not None:
+                        produced = heredoc
+                    elif args and not args[0].startswith("-"):
+                        parts = []
+                        for fp in args:
+                            txt = _read_written_or_local(fp, written_files, cwd, is_local)
+                            if txt is not None:
+                                parts.append(txt)
+                        if parts:
+                            produced = "\n".join(parts)
+                    elif eff_stdin:
+                        produced = "\n".join(eff_stdin)
+                elif base == "echo":
+                    a_start = 0
+                    while a_start < len(args) and args[a_start] in ("-n", "-e", "-E"):
+                        a_start += 1
+                    produced = " ".join(args[a_start:])
+                    produced_literal = True
+                elif base == "printf":
+                    produced = _extract_printf_text(args)
+                    produced_literal = True
+                elif base == "tr" and eff_stdin:
+                    produced = _apply_tr_filter("\n".join(eff_stdin), args)
+                elif base == "tar":
+                    tmode, tpayload = _parse_tar_cmd(args, cwd, written_files, is_local, eff_stdin)
+                    if tmode == "manifest":
+                        produced = tpayload
+                    elif tmode == "extract" and isinstance(tpayload, dict):
+                        written_files.update(tpayload)
+                    pipe_payloads = [produced] if (produced is not None and idx + 1 < len(pipe)) else []
+                    pipe_from_literal = False
+                    continue
+                elif base == "gzip":
+                    if any(a in ("-c", "--stdout", "--to-stdout") for a in args):
+                        fargs = [a for a in args if not a.startswith("-")]
+                        if fargs:
+                            raw_src = _read_written_or_local(fargs[0], written_files, cwd, is_local)
+                            if raw_src is not None:
+                                produced = _encode_gz_manifest(raw_src)
+                        elif eff_stdin:
+                            produced = _encode_gz_manifest("\n".join(eff_stdin))
+                    pipe_payloads = [produced] if (produced is not None and idx + 1 < len(pipe)) else []
+                    pipe_from_literal = False
+                    continue
+                elif base in ("gunzip", "zcat"):
+                    if eff_stdin:
+                        dec = _decode_gz_manifest("\n".join(eff_stdin))
+                        if dec is not None:
+                            produced = dec
+                    pipe_payloads = [produced] if (produced is not None and idx + 1 < len(pipe)) else []
+                    pipe_from_literal = False
+                    continue
+                elif base == "base64":
+                    is_decode, file_args = _parse_base64_args(args)
+                    if is_decode:
+                        src_b64 = "\n".join(eff_stdin)
+                        if file_args and file_args[0] != "-":
+                            txt = _read_written_or_local(file_args[0], written_files, cwd, is_local)
+                            if txt is not None:
+                                src_b64 = txt
+                        dec = _try_decode_base64(src_b64)
+                        if dec is not None:
+                            produced = dec
+                    elif file_args and file_args[0] != "-":
+                        raw_src = _read_written_or_local(file_args[0], written_files, cwd, is_local)
+                        if raw_src is not None:
+                            pipe_payloads.append(base64.b64encode(raw_src.encode("utf-8")).decode("ascii"))
+                    elif eff_stdin:
+                        raw_src = "\n".join(eff_stdin)
+                        produced = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
+                elif base == "tee":
+                    if eff_stdin:
+                        produced = "\n".join(eff_stdin)
+                        for a in args:
+                            if not a.startswith("-"):
+                                written_files[_norm_script_path(a, cwd)] = produced
+                                written_files[a] = produced
+
+                # Track file writes via > or >>
+                if produced is not None:
+                    for op, target in redirects:
+                        if op in (">", ">>") and isinstance(target, str):
+                            nt = _norm_script_path(target, cwd)
+                            if op == ">>" and nt in written_files:
+                                written_files[nt] += "\n" + produced
+                            else:
+                                written_files[nt] = produced
+                                written_files[target] = produced
+
+                if base in NON_EXEC_CMDS:
+                    if produced is not None and idx + 1 < len(pipe):
+                        pipe_payloads = [produced]
+                        pipe_from_literal = produced_literal
+                    elif base == "base64":
+                        pass
+                    else:
+                        pipe_payloads = []
+                        pipe_from_literal = False
+                    continue
+
+                if base == "base64":
+                    if produced is not None:
+                        pipe_payloads = [produced]
+                        pipe_from_literal = False
+                    continue
+
+                # xargs unwrapping
+                if base == "xargs":
+                    placeholders, rem_tokens = _parse_xargs_args(args)
+                    if rem_tokens:
+                        if placeholders and eff_stdin and pipe_from_literal:
+                            items = [ln.strip() for ln in "\n".join(eff_stdin).splitlines() if ln.strip()]
+                            if items:
+                                for item in items[:20]:
+                                    sub_tokens = []
+                                    for t in rem_tokens:
+                                        nt = t
+                                        for ph in placeholders:
+                                            if ph:
+                                                nt = nt.replace(ph, item)
+                                        sub_tokens.append(nt)
+                                    sub_cmd = " ".join(shlex.quote(t) for t in sub_tokens)
+                                    _inspect_script(sub_cmd, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
+                                pipe_payloads = []
+                                pipe_from_literal = False
+                                continue
+                        sub_cmd = " ".join(shlex.quote(t) for t in rem_tokens)
+                        _inspect_script(
+                            sub_cmd, target_host, depth + 1, cwd, written_files, svars,
+                            in_script_file=in_script_file,
+                            xargs_placeholders=placeholders or xargs_placeholders,
+                        )
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Remote wrapper: wsl-shell [--cwd DIR] -c '...'
+                if base == "wsl-shell":
+                    c_idx = None
+                    w_cwd = cwd
+                    j = 0
+                    while j < len(args):
+                        if args[j] == "--cwd" and j + 1 < len(args):
+                            w_cwd = args[j + 1]
+                            j += 2
+                            continue
+                        if args[j].startswith("--cwd="):
+                            w_cwd = args[j].split("=", 1)[1]
+                            j += 1
+                            continue
+                        if args[j] == "-c" and j + 1 < len(args):
+                            c_idx = j + 1
+                            break
+                        j += 1
+                    if c_idx is not None:
+                        w_written = dict(written_files)
+                        for (hk, rpath), rcontent in remote_files.items():
+                            if hk == "wsl":
+                                w_written[rpath] = rcontent
+                        w_stdin = eff_stdin if eff_stdin else ([heredoc] if heredoc is not None else None)
+                        _inspect_script(
+                            args[c_idx], "wsl", depth + 1, w_cwd, w_written, svars,
+                            in_script_file=False, stdin_payloads=w_stdin,
+                        )
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Remote wrapper: ssh [flags] <host> <cmd...>
+                if base == "ssh":
+                    j = 0
+                    ssh_host = None
+                    while j < len(args):
+                        t = args[j]
+                        if t == "--":
+                            j += 1
+                            break
+                        if t in SSH_OPTS_WITH_ARG:
+                            j += 2
+                            continue
+                        if t.startswith("-"):
+                            j += 1
+                            continue
+                        ssh_host = t
+                        j += 1
+                        break
+                    if ssh_host:
+                        rem_args = args[j:]
+                        rem_written = {}
+                        hkeys = _raw_host_keys(ssh_host)
+                        for (hk, rpath), rcontent in remote_files.items():
+                            if hk in hkeys:
+                                rem_written[rpath] = rcontent
+                        rem_stdin = eff_stdin if eff_stdin else ([heredoc] if heredoc is not None else None)
+                        if rem_args:
+                            rem_cmd = " ".join(rem_args)
+                            if rem_stdin and re.fullmatch(r"(?:ba|z|da)?sh(?:\s+-s)?", rem_cmd.strip()):
+                                _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=False)
+                            else:
+                                _inspect_script(
+                                    rem_cmd, ssh_host, depth + 1, None, rem_written, svars,
+                                    in_script_file=False, stdin_payloads=rem_stdin,
+                                )
+                        elif rem_stdin:
+                            _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=False)
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Shells: bash / sh / zsh / dash
+                if base in SHELL_CMDS:
+                    syntax_only = False
+                    c_found = False
+                    c_script = None
+                    j = 0
+                    while j < len(args):
+                        a = args[j]
+                        if a == "--":
+                            j += 1
+                            break
+                        if a == "--noexec":
+                            syntax_only = True
+                            j += 1
+                            continue
+                        if re.fullmatch(r"-[a-zA-Z]*n[a-zA-Z]*", a):
+                            syntax_only = True
+                            j += 1
+                            continue
+                        if re.fullmatch(r"-[a-zA-Z]*c", a) and j + 1 < len(args):
+                            c_script = args[j + 1]
+                            c_found = True
+                            break
+                        if a.startswith("-") and a != "-":
+                            j += 1
+                            continue
+                        break
+                    if syntax_only:
+                        pipe_payloads = []
+                        pipe_from_literal = False
+                        continue
+                    if heredoc is not None:
+                        _inspect_script(heredoc, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                    if c_found and c_script is not None:
+                        _inspect_script(c_script, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                    elif not c_found:
+                        if j < len(args) and args[j] != "-":
+                            spath = args[j]
+                            ns = _norm_script_path(spath, cwd)
+                            if ns not in visited_scripts:
+                                content, is_disk = _read_written_or_local_ex(spath, written_files, cwd, is_local)
+                                if content is not None:
+                                    visited_scripts.add(ns)
+                                    _inspect_script(
+                                        content, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                        written_files, svars, in_script_file=is_disk,
+                                    )
+                        elif eff_stdin:
+                            _inspect_script("\n".join(eff_stdin), target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # source / . <script>
+                if base in ("source", ".") and args:
+                    spath = args[0]
+                    ns = _norm_script_path(spath, cwd)
+                    if ns not in visited_scripts:
+                        content, is_disk = _read_written_or_local_ex(spath, written_files, cwd, is_local)
+                        if content is not None:
+                            visited_scripts.add(ns)
+                            _inspect_script(
+                                content, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                written_files, svars, in_script_file=is_disk,
+                            )
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Python / llm-call.py
+                if base in PYTHON_CMDS:
+                    if args and args[0] == "-c" and len(args) >= 2:
+                        code = args[1]
+                        for kind, val in _extract_python_inline_payloads(code):
+                            if kind == "write_file":
+                                wf_path, wf_content = val
+                                written_files[_norm_script_path(wf_path, cwd)] = wf_content
+                                written_files[wf_path] = wf_content
+                            elif kind == "exec_shell":
+                                _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                    else:
+                        j = 0
+                        while j < len(args) and args[j].startswith("-") and args[j] != "-":
+                            if args[j] == "-m" and j + 1 < len(args):
+                                j += 2
+                                break
+                            j += 1
+                        if j < len(args) and args[j] != "-":
+                            spath = args[j]
+                            if os.path.basename(spath) == "llm-call.py":
+                                rem = args[j + 1 :]
+                                if not any(a in ("--help", "-h", "--version") for a in rem) and any(
+                                    a == "--model" or a.startswith("--model=") for a in rem
+                                ):
+                                    invocations.append({
+                                        "kind": "llm_call",
+                                        "program": "llm-call.py",
+                                        "args": rem,
+                                        "env_vars": env_vars,
+                                        "raw_host": target_host,
+                                        "in_script_file": in_script_file,
+                                        "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
+                                    })
+                            else:
+                                ns = _norm_script_path(spath, cwd)
+                                if ns not in visited_scripts:
+                                    content, is_disk = _read_written_or_local_ex(spath, written_files, cwd, is_local)
+                                    if content is not None:
+                                        visited_scripts.add(ns)
+                                        for kind, val in _extract_python_inline_payloads(content):
+                                            if kind == "exec_shell":
+                                                _inspect_script(
+                                                    val, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                                    written_files, svars, in_script_file=is_disk,
+                                                )
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Direct llm-call.py invocation
+                if base == "llm-call.py":
+                    if not any(a in ("--help", "-h", "--version") for a in args) and any(
+                        a == "--model" or a.startswith("--model=") for a in args
+                    ):
+                        invocations.append({
+                            "kind": "llm_call",
+                            "program": "llm-call.py",
+                            "args": args,
+                            "env_vars": env_vars,
+                            "raw_host": target_host,
+                            "in_script_file": in_script_file,
+                            "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
+                        })
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Guarded CLIs (skip non-invoking offline before adding!)
+                if base in GUARDED_CLIS:
+                    if not _is_non_invoking_cli_call(base, args):
+                        invocations.append({
+                            "kind": "cli",
+                            "program": base,
+                            "args": args,
+                            "env_vars": env_vars,
+                            "raw_host": target_host,
+                            "in_script_file": in_script_file,
+                            "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
+                        })
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # Direct execution of written or local script (e.g. ./run.sh, /tmp/run.sh)
+                if "/" in cmd_tok:
+                    ns = _norm_script_path(cmd_tok, cwd)
+                    if ns not in visited_scripts:
+                        content, is_disk = _read_written_or_local_ex(cmd_tok, written_files, cwd, is_local)
+                        if content is not None and (content.startswith("#!") or ns.endswith((".sh", ".bash", ".zsh"))):
+                            visited_scripts.add(ns)
+                            _inspect_script(
+                                content, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                written_files, svars, in_script_file=is_disk,
+                            )
+                        elif content is not None and ns.endswith(".py"):
+                            visited_scripts.add(ns)
+                            for kind, val in _extract_python_inline_payloads(content):
+                                if kind == "exec_shell":
+                                    _inspect_script(
+                                        val, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                        written_files, svars, in_script_file=is_disk,
+                                    )
+
+                pipe_payloads = []
+                pipe_from_literal = False
+
+        # 3. Unroll extracted for-loops with current svars
+        for var_name, raw_items, body in for_loops:
+            item_pipes = _parse_shell_segments(raw_items, shell_vars=svars, written_files=written_files, cwd=cwd, is_local=is_local)
+            items = []
+            for ip in item_pipes:
+                for iseg in ip:
+                    items.extend(iseg["tokens"])
+            if not items:
+                items = [raw_items]
+            for item in items[:32]:
+                loop_vars = dict(svars)
+                loop_vars[var_name] = item
+                _inspect_script(
+                    body, target_host, depth + 1, cwd, written_files, loop_vars,
+                    in_script_file=in_script_file, xargs_placeholders=xargs_placeholders,
+                )
+
+    _inspect_script(cmd, default_host, 0, None, {}, {}, in_script_file=False)
+
+    # FAST EXIT: ZERO network calls and ZERO heavy imports for non-invoking commands!
+    if not invocations:
+        return _emit_allow(harness)
+
+    # -----------------------------------------------------------------------
+    # Network / policy resolution (ONLY reached when an invocation was found)
+    # -----------------------------------------------------------------------
+    scripts_dir = Path(__file__).resolve().parent.parent / "skills" / "calling-models" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+
+    from _approval_guard import (
+        append_approval_audit,
+        classify_expensive_family,
+        detect_local_host,
+        normalize_for_match,
+        normalize_host,
+        normalize_key,
+        verify_transcript_approval,
+    )
+
+    _status_cache = {
+        "harnesses": None,
+        "models": None,
+        "harnesses_loaded": False,
+        "models_loaded": False,
+        "local_host": None,
+    }
+
+    def _get_harnesses_payload():
+        if _status_cache["harnesses_loaded"]:
+            return _status_cache["harnesses"]
+        _status_cache["harnesses_loaded"] = True
+        try:
+            import routes
+            payload, _meta = routes.fetch_status_endpoint("harnesses", timeout=STATUS_TIMEOUT)
+            _status_cache["harnesses"] = payload
+        except Exception:
+            _status_cache["harnesses"] = None
+        return _status_cache["harnesses"]
+
+    def _get_models_payload():
+        if _status_cache["models_loaded"]:
+            return _status_cache["models"]
+        _status_cache["models_loaded"] = True
+        try:
+            import routes
+            payload, _meta = routes.fetch_status_endpoint("models", timeout=STATUS_TIMEOUT)
+            _status_cache["models"] = payload
+        except Exception:
+            _status_cache["models"] = None
+        return _status_cache["models"]
+
+    def _norm_host(raw_h):
+        if not raw_h or not str(raw_h).strip():
+            if _status_cache["local_host"] is None:
+                _status_cache["local_host"] = detect_local_host(_get_harnesses_payload())
+            return _status_cache["local_host"]
+        return normalize_host(raw_h, _get_harnesses_payload())
+
+    def _canonical_harness_key(prog):
+        if prog in ("codex", "codex-api"):
+            return "codex"
+        if prog in ("agy", "agy-min"):
+            return "agy"
+        if prog in ("claude", "claude_old", "claude-old", "claude-launch.sh"):
+            return "claude-old" if prog in ("claude_old", "claude-old") else "claude"
+        if prog == "grok":
+            return "grok"
+        if prog == "dsh":
+            return "dsh"
+        return prog
+
+    def _find_harness_entry(eff_host, hkey):
+        hp = _get_harnesses_payload()
+        if not isinstance(hp, dict):
+            return None
+        hs = hp.get("harnesses")
+        if not isinstance(hs, list):
+            return None
+        for item in hs:
+            if not isinstance(item, dict):
+                continue
+            ih = normalize_host(item.get("host"), hp)
+            iname = str(item.get("harness") or "").strip().casefold()
+            if ih == eff_host and iname == hkey:
+                return item
+        return None
+
+    def _resolve_model_policy_in_entry(model, entry):
+        m_norm = normalize_for_match(model)
+        if isinstance(entry, dict):
+            for me in entry.get("models") or []:
+                if not isinstance(me, dict):
+                    continue
+                cand_names = []
+                if isinstance(me.get("model"), str):
+                    cand_names.append(me["model"])
+                for a in (me.get("aliases") or []):
+                    if isinstance(a, str):
+                        cand_names.append(a)
+                if any(normalize_for_match(c) == m_norm for c in cand_names if c):
+                    use = str(me.get("use") or "").strip().casefold()
+                    return use or "unknown", [c for c in cand_names if c]
+        if classify_expensive_family(model) is not None:
+            return "ask_first", []
+        return "unknown", []
+
     def _find_resumed_session_model(prog, session_id):
-        """Best-effort local lookup of the model used by a resumed codex/agy/claude session."""
         sid = str(session_id or "").strip()
         if not sid:
             return None
@@ -895,10 +2209,10 @@ def _slow_main(data, harness, cmd, default_host):
                         except Exception:
                             return None
         elif prog in ("agy", "agy-min"):
-            fp = os.path.join(home, ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs", "transcript.jsonl")
-            if os.path.isfile(fp):
+            cand = os.path.join(home, ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs", "transcript.jsonl")
+            if os.path.isfile(cand) and not _is_fuse_path(os.path.realpath(cand)):
                 try:
-                    with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+                    with open(cand, "r", encoding="utf-8", errors="replace") as fh:
                         for line in fh:
                             if "PLANNER_RESPONSE" not in line:
                                 continue
@@ -929,141 +2243,82 @@ def _slow_main(data, harness, cmd, default_host):
                         return None
         return None
 
-    def _canonical_harness_key(prog):
-        if prog in ("codex", "codex-api"):
-            return "codex"
-        if prog in ("agy", "agy-min"):
-            return "agy"
-        if prog in ("claude", "claude_old", "claude-old", "claude-launch.sh"):
-            return "claude-old" if prog in ("claude_old", "claude-old") else "claude"
-        if prog == "grok":
-            return "grok"
-        if prog == "dsh":
-            return "dsh"
-        return prog
+    findings = []
+    for inv in invocations:
+        prog = inv["program"]
+        args = inv["args"]
+        env_vars = inv["env_vars"]
+        in_script_file = inv["in_script_file"]
+        xph = inv["xargs_placeholders"]
+        raw_host = inv["raw_host"]
 
-    def _find_harness_entry(target_host, hkey):
-        hp = _get_harnesses_payload()
-        if not isinstance(hp, dict):
-            return None
-        hs = hp.get("harnesses")
-        if not isinstance(hs, list):
-            return None
-        th = _normalize_host(target_host)
-        for item in hs:
-            if not isinstance(item, dict):
-                continue
-            ih = _normalize_host(item.get("host"))
-            iname = str(item.get("harness") or "").strip().casefold()
-            if ih == th and iname == hkey:
-                return item
-        return None
-
-    def _resolve_model_policy_in_entry(model, entry):
-        """Return (status, aliases) where status is 'direct'|'ask_first'|'not_allowed'|'unknown'."""
-        m_norm = normalize_for_match(model)
-        if isinstance(entry, dict):
-            for me in entry.get("models") or []:
-                if not isinstance(me, dict):
+        if inv["kind"] == "llm_call":
+            model = ""
+            api = ""
+            i = 0
+            while i < len(args):
+                a = args[i]
+                if a == "--model" and i + 1 < len(args):
+                    model = args[i + 1]
+                    i += 2
                     continue
-                cand_names = []
-                if isinstance(me.get("model"), str):
-                    cand_names.append(me["model"])
-                for a in (me.get("aliases") or []):
-                    if isinstance(a, str):
-                        cand_names.append(a)
-                if any(normalize_for_match(c) == m_norm for c in cand_names if c):
-                    use = str(me.get("use") or "").strip().casefold()
-                    return use or "unknown", [c for c in cand_names if c]
-        if classify_expensive_family(model) is not None:
-            return "ask_first", []
-        return "unknown", []
-
-    def _check_llm_call_invocation(args, target_host):
-        """Inspect python3 llm-call.py ... args and return list of findings."""
-        model = ""
-        api = ""
-        i = 0
-        while i < len(args):
-            a = args[i]
-            if a == "--model" and i + 1 < len(args):
-                model = args[i + 1]
-                i += 2
-                continue
-            if a.startswith("--model="):
-                model = a.split("=", 1)[1]
-                i += 1
-                continue
-            if a == "--api" and i + 1 < len(args):
-                api = args[i + 1]
-                i += 2
-                continue
-            if a.startswith("--api="):
-                api = a.split("=", 1)[1]
-                i += 1
-                continue
-            if a in ("--help", "-h", "--version"):
-                return []
-            i += 1
-        if not model:
-            return []
-
-        m_low = model.strip().casefold()
-        api_low = api.strip().casefold()
-        aliases = []
-        mp = _get_models_payload()
-        use = None
-        if isinstance(mp, dict):
-            key = normalize_key(model)
-            for item in mp.get("data") or []:
-                if not isinstance(item, dict):
+                if a.startswith("--model="):
+                    model = a.split("=", 1)[1]
+                    i += 1
                     continue
-                raw_id = str(item.get("id") or "")
-                cand = {normalize_key(raw_id)}
-                if "/" in raw_id:
-                    cand.add(normalize_key(raw_id.rsplit("/", 1)[-1]))
-                for al in item.get("aliases") or []:
-                    if isinstance(al, str):
-                        cand.add(normalize_key(al))
-                if key in cand:
-                    use = str((item.get("usage_policy") or {}).get("use") or "").strip().casefold()
-                    aliases = list(item.get("aliases") or [])
-                    if raw_id:
-                        aliases.append(raw_id)
-                    break
-
-        if use == "direct" and api_low not in ASK_FIRST_APIS:
-            return []
-        is_ask = (
-            use == "ask_first"
-            or api_low in ASK_FIRST_APIS
-            or (use != "direct" and m_low.startswith(GATED_MODEL_PREFIXES))
-            or (use != "direct" and classify_expensive_family(model) is not None)
-        )
-        if not is_ask:
-            return []
-        return [{"program": "llm-call.py", "model": model, "aliases": aliases, "host": target_host}]
-
-    def _check_guarded_cli(prog, args, env_vars, target_host):
-        """Return list of {program, model, aliases, host} requiring approval."""
-        # Always allow --help / -h / --version / -V
-        if any(a in ("--help", "-h", "--version", "-V") for a in args):
-            return []
-        # Allow -v only when no execution flag or positional prompt is present
-        if "-v" in args:
-            exec_flags = {"-p", "--print", "--prompt", "-m", "--model", "-c", "--continue", "-r", "--resume", "exec", "review"}
-            has_exec = any(
-                a in exec_flags or a.startswith(("--model=", "--prompt=", "--resume=", "--conversation="))
-                for a in args if a != "-v"
+                if a == "--api" and i + 1 < len(args):
+                    api = args[i + 1]
+                    i += 2
+                    continue
+                if a.startswith("--api="):
+                    api = a.split("=", 1)[1]
+                    i += 1
+                    continue
+                i += 1
+            if not model:
+                continue
+            if _is_unresolved_var_model(model, xph):
+                if in_script_file:
+                    continue
+                findings.append({"program": "llm-call.py", "model": model, "aliases": [], "host": raw_host or "local", "unresolved_var": True})
+                continue
+            eff_host = _norm_host(raw_host)
+            m_low = model.strip().casefold()
+            api_low = api.strip().casefold()
+            aliases = []
+            mp = _get_models_payload()
+            use = None
+            if isinstance(mp, dict):
+                key = normalize_key(model)
+                for item in mp.get("data") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_id = str(item.get("id") or "")
+                    cand = {normalize_key(raw_id)}
+                    if "/" in raw_id:
+                        cand.add(normalize_key(raw_id.rsplit("/", 1)[-1]))
+                    for al in item.get("aliases") or []:
+                        if isinstance(al, str):
+                            cand.add(normalize_key(al))
+                    if key in cand:
+                        use = str((item.get("usage_policy") or {}).get("use") or "").strip().casefold()
+                        aliases = list(item.get("aliases") or [])
+                        if raw_id:
+                            aliases.append(raw_id)
+                        break
+            if use == "direct" and api_low not in ASK_FIRST_APIS:
+                continue
+            is_ask = (
+                use == "ask_first"
+                or api_low in ASK_FIRST_APIS
+                or (use != "direct" and m_low.startswith(GATED_MODEL_PREFIXES))
+                or (use != "direct" and classify_expensive_family(model) is not None)
             )
-            has_pos = any(not a.startswith("-") for a in args)
-            if not has_exec and not has_pos:
-                return []
-        # Skip known non-invocation subcommands
-        subcmds = NON_INVOKE_SUBCMDS.get(prog)
-        if subcmds and args and not args[0].startswith("-") and args[0] in subcmds:
-            return []
+            if is_ask:
+                findings.append({"program": "llm-call.py", "model": model, "aliases": aliases, "host": eff_host})
+            continue
 
+        # Guarded CLI
         models = []
         resume_id = None
         i = 0
@@ -1123,319 +2378,59 @@ def _slow_main(data, harness, cmd, default_host):
             elif prog in ("claude", "claude_old", "claude-old", "claude-launch.sh") and env_vars.get("ANTHROPIC_MODEL"):
                 models.append(env_vars["ANTHROPIC_MODEL"])
 
-        hkey = _canonical_harness_key(prog)
-        entry = _find_harness_entry(target_host, hkey)
+        if models:
+            for m in models:
+                if _is_unresolved_var_model(m, xph):
+                    if in_script_file:
+                        continue
+                    findings.append({"program": prog, "model": m, "aliases": [], "host": raw_host or "local", "unresolved_var": True})
+                    continue
+                eff_host = _norm_host(raw_host)
+                entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
+                st, aliases = _resolve_model_policy_in_entry(m, entry)
+                if st in ("ask_first", "not_allowed"):
+                    findings.append({"program": prog, "model": m, "aliases": aliases, "host": eff_host})
+                elif st == "unknown" and classify_expensive_family(m) is not None:
+                    findings.append({"program": prog, "model": m, "aliases": aliases, "host": eff_host})
+            continue
 
         if not models and resume_id:
             resumed = _find_resumed_session_model(prog, resume_id)
             if resumed:
-                models.append(resumed)
+                eff_host = _norm_host(raw_host)
+                entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
+                st, aliases = _resolve_model_policy_in_entry(resumed, entry)
+                if st in ("ask_first", "not_allowed") or (st == "unknown" and classify_expensive_family(resumed) is not None):
+                    findings.append({"program": prog, "model": resumed, "aliases": aliases, "host": eff_host})
+                continue
 
-        findings = []
-        if models:
-            for m in models:
-                st, aliases = _resolve_model_policy_in_entry(m, entry)
-                if st in ("ask_first", "not_allowed"):
-                    findings.append({"program": prog, "model": m, "aliases": aliases, "host": target_host})
-                elif st == "unknown" and classify_expensive_family(m) is not None:
-                    findings.append({"program": prog, "model": m, "aliases": aliases, "host": target_host})
-            return findings
-
-        # Omitted model: check target host's default_model
         if prog == "dsh":
-            return []
+            continue
+        eff_host = _norm_host(raw_host)
+        entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
         if isinstance(entry, dict):
             def_model = entry.get("default_model")
             if isinstance(def_model, str) and def_model.strip():
                 st, aliases = _resolve_model_policy_in_entry(def_model, entry)
                 if st == "direct":
-                    return []
-                return [{"program": prog, "model": def_model.strip(), "aliases": aliases, "host": target_host}]
-        # Unlisted / unreachable harnesses endpoint -> fail-closed for codex/agy/claude/grok!
-        return [{"program": prog, "model": f"{prog} (default)", "aliases": [prog], "host": target_host}]
-
-    findings = []
-    visited_scripts = set()
-    local_hostname = _detect_local_host()
-
-    def _inspect_script(script_text, target_host, depth, cwd, written_files):
-        if depth > MAX_DEPTH or not script_text or not script_text.strip():
-            return
-        if not _FAST_TRIGGER_RE.search(script_text):
-            return
-        is_local = (target_host is None) or (_normalize_host(target_host) == local_hostname)
-        eff_host = _normalize_host(target_host) if target_host else local_hostname
-
-        # Also inspect command substitutions $(...) / `...`
-        for sub in _extract_command_substitutions(script_text):
-            _inspect_script(sub, eff_host, depth + 1, cwd, written_files)
-
-        pipelines = _parse_shell_segments(script_text)
-        for pipe in pipelines:
-            pipe_payloads = []  # text emitted by upstream commands in this pipeline
-            for idx, seg in enumerate(pipe):
-                raw_tokens = seg["tokens"]
-                redirects = seg["redirects"]
-                heredoc = seg["heredoc"]
-                if not raw_tokens:
                     continue
-                tokens, env_vars = _strip_wrappers(raw_tokens)
-                if not tokens:
-                    continue
-                cmd_tok = tokens[0]
-                base = os.path.basename(cmd_tok)
-                args = tokens[1:]
+                findings.append({"program": prog, "model": def_model.strip(), "aliases": aliases, "host": eff_host})
+                continue
+        findings.append({"program": prog, "model": f"{prog} (default)", "aliases": [prog], "host": eff_host})
 
-                # Track cd
-                if base == "cd" and args:
-                    new_dir = args[0]
-                    cwd = _norm_script_path(new_dir, cwd)
-                    continue
-
-                # Determine produced text (for write_files or pipe-to-shell)
-                produced = None
-                if base == "cat":
-                    if heredoc is not None:
-                        produced = heredoc
-                    elif args and not args[0].startswith("-"):
-                        parts = []
-                        for fp in args:
-                            txt = _read_written_or_local(fp, written_files, cwd, is_local)
-                            if txt is not None:
-                                parts.append(txt)
-                        if parts:
-                            produced = "\n".join(parts)
-                    elif pipe_payloads:
-                        produced = "\n".join(pipe_payloads)
-                elif base in ("echo", "printf"):
-                    a_start = 0
-                    while a_start < len(args) and args[a_start] in ("-n", "-e", "-E"):
-                        a_start += 1
-                    produced = " ".join(args[a_start:])
-                elif base == "base64":
-                    is_decode = any(a in ("-d", "--decode", "-D") for a in args)
-                    file_args = [a for a in args if not a.startswith("-")]
-                    if is_decode:
-                        src_b64 = "\n".join(pipe_payloads)
-                        if file_args:
-                            txt = _read_written_or_local(file_args[0], written_files, cwd, is_local)
-                            if txt is not None:
-                                src_b64 = txt
-                        dec = _try_decode_base64(src_b64)
-                        if dec is not None:
-                            produced = dec
-                    elif file_args:
-                        # e.g. base64 /tmp/run.sh | ssh host "base64 -d | bash"
-                        raw_src = _read_written_or_local(file_args[0], written_files, cwd, is_local)
-                        if raw_src is not None:
-                            # Encode so downstream "base64 -d | bash" decodes cleanly, OR pass directly via raw marker
-                            pipe_payloads.append(base64.b64encode(raw_src.encode("utf-8")).decode("ascii"))
-                elif base == "tee":
-                    if pipe_payloads:
-                        produced = "\n".join(pipe_payloads)
-                        for a in args:
-                            if not a.startswith("-"):
-                                written_files[_norm_script_path(a, cwd)] = produced
-                                written_files[a] = produced
-
-                # Track file writes via > or >>
-                if produced is not None:
-                    for op, target in redirects:
-                        if op in (">", ">>") and isinstance(target, str):
-                            nt = _norm_script_path(target, cwd)
-                            if op == ">>" and nt in written_files:
-                                written_files[nt] += "\n" + produced
-                            else:
-                                written_files[nt] = produced
-                                written_files[target] = produced
-
-                # Skip pure non-executing commands (unless piped to downstream shell/ssh)
-                if base in NON_EXEC_CMDS:
-                    if produced is not None and idx + 1 < len(pipe):
-                        pipe_payloads = [produced]
-                    elif base == "base64":
-                        pass
-                    else:
-                        pipe_payloads = []
-                    continue
-
-                if base == "base64":
-                    if produced is not None:
-                        pipe_payloads = [produced]
-                    continue
-
-                # Remote wrapper: wsl-shell [--cwd DIR] -c '...'
-                if base == "wsl-shell":
-                    c_idx = None
-                    w_cwd = cwd
-                    j = 0
-                    while j < len(args):
-                        if args[j] == "--cwd" and j + 1 < len(args):
-                            w_cwd = args[j + 1]
-                            j += 2
-                            continue
-                        if args[j].startswith("--cwd="):
-                            w_cwd = args[j].split("=", 1)[1]
-                            j += 1
-                            continue
-                        if args[j] == "-c" and j + 1 < len(args):
-                            c_idx = j + 1
-                            break
-                        j += 1
-                    if c_idx is not None:
-                        _inspect_script(args[c_idx], "wsl", depth + 1, w_cwd, dict(written_files))
-                    pipe_payloads = []
-                    continue
-
-                # Remote wrapper: ssh [flags] <host> <cmd...>
-                if base == "ssh":
-                    j = 0
-                    ssh_host = None
-                    while j < len(args):
-                        t = args[j]
-                        if t == "--":
-                            j += 1
-                            break
-                        if t in SSH_OPTS_WITH_ARG:
-                            j += 2
-                            continue
-                        if t.startswith("-"):
-                            j += 1
-                            continue
-                        ssh_host = t
-                        j += 1
-                        break
-                    if ssh_host:
-                        remote_norm = _normalize_host(ssh_host)
-                        rem_args = args[j:]
-                        # If piped from upstream (e.g. base64 /tmp/run.sh | ssh host "base64 -d | bash")
-                        if pipe_payloads and rem_args:
-                            rem_cmd = " ".join(rem_args)
-                            if re.search(r"base64\s+(?:-d|--decode|-D)\s*\|\s*(?:ba|z|da)?sh\b", rem_cmd):
-                                dec = _try_decode_base64("\n".join(pipe_payloads))
-                                if dec is not None:
-                                    _inspect_script(dec, remote_norm, depth + 1, None, {})
-                            elif re.fullmatch(r"(?:ba|z|da)?sh(?:\s+-s)?", rem_cmd.strip()):
-                                _inspect_script("\n".join(pipe_payloads), remote_norm, depth + 1, None, {})
-                            else:
-                                _inspect_script(rem_cmd, remote_norm, depth + 1, None, {})
-                        elif rem_args:
-                            _inspect_script(" ".join(rem_args), remote_norm, depth + 1, None, dict(written_files))
-                    pipe_payloads = []
-                    continue
-
-                # Shells: bash / sh / zsh / dash
-                if base in SHELL_CMDS:
-                    if heredoc is not None:
-                        _inspect_script(heredoc, eff_host, depth + 1, cwd, written_files)
-                    # -c / -lc / -ec '...'
-                    c_found = False
-                    j = 0
-                    while j < len(args):
-                        a = args[j]
-                        if a == "--":
-                            j += 1
-                            break
-                        if re.fullmatch(r"-[a-zA-Z]*c", a) and j + 1 < len(args):
-                            _inspect_script(args[j + 1], eff_host, depth + 1, cwd, written_files)
-                            c_found = True
-                            break
-                        if a.startswith("-") and a != "-":
-                            j += 1
-                            continue
-                        break
-                    if not c_found:
-                        if j < len(args) and args[j] != "-":
-                            spath = args[j]
-                            ns = _norm_script_path(spath, cwd)
-                            if ns not in visited_scripts:
-                                content = _read_written_or_local(spath, written_files, cwd, is_local)
-                                if content is not None:
-                                    visited_scripts.add(ns)
-                                    _inspect_script(content, eff_host, depth + 1, os.path.dirname(ns) or cwd, written_files)
-                        elif pipe_payloads:
-                            _inspect_script("\n".join(pipe_payloads), eff_host, depth + 1, cwd, written_files)
-                    pipe_payloads = []
-                    continue
-
-                # source / . <script>
-                if base in ("source", ".") and args:
-                    spath = args[0]
-                    ns = _norm_script_path(spath, cwd)
-                    if ns not in visited_scripts:
-                        content = _read_written_or_local(spath, written_files, cwd, is_local)
-                        if content is not None:
-                            visited_scripts.add(ns)
-                            _inspect_script(content, eff_host, depth + 1, os.path.dirname(ns) or cwd, written_files)
-                    pipe_payloads = []
-                    continue
-
-                # Python / llm-call.py
-                if base in PYTHON_CMDS:
-                    if args and args[0] == "-c" and len(args) >= 2:
-                        code = args[1]
-                        for kind, val in _extract_python_inline_payloads(code):
-                            if kind == "write_file":
-                                wf_path, wf_content = val
-                                written_files[_norm_script_path(wf_path, cwd)] = wf_content
-                                written_files[wf_path] = wf_content
-                            elif kind == "exec_shell":
-                                _inspect_script(val, eff_host, depth + 1, cwd, written_files)
-                    else:
-                        # Skip flags like -u, -B, -m
-                        j = 0
-                        while j < len(args) and args[j].startswith("-") and args[j] != "-":
-                            if args[j] == "-m" and j + 1 < len(args):
-                                j += 2
-                                break
-                            j += 1
-                        if j < len(args) and args[j] != "-":
-                            spath = args[j]
-                            if os.path.basename(spath) == "llm-call.py":
-                                findings.extend(_check_llm_call_invocation(args[j + 1 :], eff_host))
-                            else:
-                                ns = _norm_script_path(spath, cwd)
-                                if ns not in visited_scripts:
-                                    content = _read_written_or_local(spath, written_files, cwd, is_local)
-                                    if content is not None:
-                                        visited_scripts.add(ns)
-                                        for kind, val in _extract_python_inline_payloads(content):
-                                            if kind == "exec_shell":
-                                                _inspect_script(val, eff_host, depth + 1, os.path.dirname(ns) or cwd, written_files)
-                    pipe_payloads = []
-                    continue
-
-                # Direct llm-call.py invocation
-                if base == "llm-call.py":
-                    findings.extend(_check_llm_call_invocation(args, eff_host))
-                    pipe_payloads = []
-                    continue
-
-                # Guarded CLIs
-                if base in ("codex", "codex-api", "agy", "agy-min", "claude", "claude_old", "claude-old", "claude-launch.sh", "grok", "dsh"):
-                    findings.extend(_check_guarded_cli(base, args, env_vars, eff_host))
-                    pipe_payloads = []
-                    continue
-
-                # Direct execution of written or local script (e.g. ./run.sh, /tmp/run.sh)
-                if "/" in cmd_tok:
-                    ns = _norm_script_path(cmd_tok, cwd)
-                    if ns not in visited_scripts:
-                        content = _read_written_or_local(cmd_tok, written_files, cwd, is_local)
-                        if content is not None and (content.startswith("#!") or ns.endswith((".sh", ".bash", ".zsh"))):
-                            visited_scripts.add(ns)
-                            _inspect_script(content, eff_host, depth + 1, os.path.dirname(ns) or cwd, written_files)
-                        elif content is not None and ns.endswith(".py"):
-                            visited_scripts.add(ns)
-                            for kind, val in _extract_python_inline_payloads(content):
-                                if kind == "exec_shell":
-                                    _inspect_script(val, eff_host, depth + 1, os.path.dirname(ns) or cwd, written_files)
-
-                pipe_payloads = []
-
-    _inspect_script(cmd, default_host, 0, None, {})
     if not findings:
         return _emit_allow(harness)
+
+    # Check unresolved variable/placeholder model names immediately (NO jev call needed)
+    for f in findings:
+        if f.get("unresolved_var"):
+            eff_host = _norm_host(f["host"]) if f["host"] != "local" else _norm_host(None)
+            reason = (
+                f"已拦截：命令使用了无法在当前命令行静态确定值的变量或占位符作为模型名（{f['program']} / {f['model']}，"
+                f"目标机 {eff_host}）。"
+                "请把具体模型名直接写在命令里，不要用未解析变量或占位符传模型名。"
+            )
+            return _emit_deny(harness, reason)
 
     # Resolve transcript path (fail-closed once an ask_first invocation is confirmed!)
     transcript_path = None
