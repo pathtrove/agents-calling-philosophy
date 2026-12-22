@@ -193,6 +193,222 @@ def check_targets_schema(targets_data, route_rows, agents_query):
     return issues
 
 
+CODEX_CMD_RE = re.compile(r"(?<![\w-])codex(?![\w-])(?:\s+exec)?(?=\s|$)")
+MODEL_FLAG_RE = re.compile(r"(?:^|\s)(?:-m|--model)(?:\s+|=)\S+")
+
+
+def check_families_integrity(targets_data, agents_query):
+    """Validate optional top-level families disambiguation entries and collisions."""
+    issues = []
+    families = targets_data.get("families")
+    if families is None:
+        return issues
+    if not isinstance(families, dict):
+        return [_issue("families_integrity", "error", "targets.json:families", "families must be a JSON object")]
+
+    targets = [t for t in (targets_data.get("targets") or []) if isinstance(t, dict)]
+    target_ids = {t["id"] for t in targets if isinstance(t.get("id"), str) and t["id"].strip()}
+    single_owners = {}
+    for target in targets:
+        tid = target.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            continue
+        for key in [tid, *(target.get("aliases") or [])]:
+            if isinstance(key, str) and key.strip():
+                single_owners.setdefault(agents_query.normalize(key), tid)
+
+    family_owners = {}
+    for fkey, fobj in families.items():
+        loc = f"families.{fkey}"
+        if not isinstance(fkey, str) or not fkey.strip():
+            issues.append(_issue("families_integrity", "error", loc, "family key must be a non-empty string"))
+            continue
+        if not isinstance(fobj, dict):
+            issues.append(_issue("families_integrity", "error", loc, "family entry must be a JSON object"))
+            continue
+        candidates = fobj.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not all(isinstance(c, str) and c.strip() for c in candidates):
+            issues.append(_issue("families_integrity", "error", loc, "candidates must be a non-empty list of target ids"))
+        else:
+            seen_cands = set()
+            for cand in candidates:
+                if cand in seen_cands:
+                    issues.append(_issue("families_integrity", "error", loc, f"duplicate candidate id {cand!r}"))
+                seen_cands.add(cand)
+                if cand not in target_ids:
+                    issues.append(_issue("families_integrity", "error", loc, f"candidate id {cand!r} not found in targets"))
+
+        aliases = fobj.get("aliases")
+        if aliases is not None and (not isinstance(aliases, list) or not all(isinstance(a, str) and a.strip() for a in aliases)):
+            issues.append(_issue("families_integrity", "error", loc, "aliases must be a list of non-empty strings"))
+            aliases = []
+
+        seen_for_family = set()
+        for raw_key in [fkey, *(aliases or [])]:
+            norm = agents_query.normalize(raw_key)
+            if not norm or norm in seen_for_family:
+                continue
+            seen_for_family.add(norm)
+            if norm in single_owners:
+                issues.append(_issue(
+                    "families_integrity",
+                    "error",
+                    loc,
+                    f"normalized key/alias {norm!r} (from {raw_key!r}) collides with target {single_owners[norm]!r}",
+                ))
+            prev_fam = family_owners.get(norm)
+            if prev_fam is not None and prev_fam != fkey:
+                issues.append(_issue(
+                    "families_integrity",
+                    "error",
+                    loc,
+                    f"normalized key/alias {norm!r} (from {raw_key!r}) duplicates family {prev_fam!r}",
+                ))
+            else:
+                family_owners[norm] = fkey
+    return issues
+
+
+def check_entries_sync(local_dir, targets_data, route_rows, agents_query):
+    """Verify local/entries.md byte-equals render_entries_markdown(targets_data, route_rows)."""
+    entries_path = local_dir / "entries.md"
+    try:
+        actual = _read_text(entries_path, "entries.md")
+    except RuntimeError as exc:
+        return [_issue("entries_sync", "error", "entries.md", str(exc))]
+
+    expected = agents_query.render_entries_markdown(targets_data, route_rows)
+    if actual == expected:
+        return []
+    actual_lines = actual.splitlines()
+    expected_lines = expected.splitlines()
+    diff_line = 1
+    for i, (a_line, e_line) in enumerate(zip(actual_lines, expected_lines), 1):
+        if a_line != e_line:
+            diff_line = i
+            break
+    else:
+        diff_line = min(len(actual_lines), len(expected_lines)) + 1
+    return [_issue(
+        "entries_sync",
+        "error",
+        f"entries.md:L{diff_line}",
+        "local/entries.md differs from generated output of targets.json + api-routes.tsv; "
+        "run agents-query.py render-entries --write",
+    )]
+
+
+def check_codex_explicit_model(targets_data):
+    """Verify Codex launch commands in targets.json explicitly pass -m / --model."""
+    issues = []
+    for idx, target in enumerate(targets_data.get("targets") or []):
+        if not isinstance(target, dict):
+            continue
+        tid = target.get("id") or f"targets[{idx}]"
+        invoke = target.get("invoke")
+        client = target.get("client")
+        state = target.get("state")
+
+        if client == "codex" and state != "unavailable":
+            if not isinstance(invoke, str) or not invoke.strip():
+                issues.append(_issue(
+                    "codex_explicit_model",
+                    "error",
+                    tid,
+                    "codex target must define invoke containing explicit -m / --model",
+                ))
+                continue
+
+        if not isinstance(invoke, str) or not invoke.strip():
+            continue
+
+        clauses = re.split(r"[;\n；]+|\|\||&&", invoke)
+        for clause in clauses:
+            stripped = clause.strip()
+            if not stripped:
+                continue
+            if "codex-off" in stripped or "exec resume" in stripped:
+                continue
+            if CODEX_CMD_RE.search(stripped) and not MODEL_FLAG_RE.search(stripped):
+                issues.append(_issue(
+                    "codex_explicit_model",
+                    "error",
+                    tid,
+                    f"Codex launch command missing explicit -m/--model: {stripped}",
+                ))
+    return issues
+
+
+def check_route_state_consistency(targets_data, route_rows):
+    """Verify every available non-harness target references an available api-routes.tsv row."""
+    issues = []
+    routes_by_id = _routes_index(route_rows)
+    for idx, target in enumerate(targets_data.get("targets") or []):
+        if not isinstance(target, dict):
+            continue
+        if target.get("state") != "available" or target.get("kind") not in ("cpa-v1", "cpa-tool"):
+            continue
+        tid = target.get("id") or f"targets[{idx}]"
+        api_id = target.get("api_id")
+        route = routes_by_id.get(api_id)
+        if not route or len(route) < 7:
+            continue
+        route_state = route[6].strip()
+        if route_state != "available":
+            issues.append(_issue(
+                "route_state_consistency",
+                "error",
+                tid,
+                f"target is available but route {api_id!r} has state {route_state!r} in api-routes.tsv",
+            ))
+    return issues
+
+
+def check_ua_checks_sync(targets_data):
+    """Verify policy.ua_checks allowed_prefixes match available targets and no unavailable targets."""
+    issues = []
+    policy = targets_data.get("policy")
+    if not isinstance(policy, dict):
+        return issues
+    targets = [t for t in (targets_data.get("targets") or []) if isinstance(t, dict)]
+    for idx, ua_rule in enumerate(policy.get("ua_checks") or []):
+        if not isinstance(ua_rule, dict):
+            continue
+        api_id = ua_rule.get("api_id")
+        loc = f"policy.ua_checks[{idx}]:{api_id}"
+        allowed_prefixes = list(ua_rule.get("allowed_prefixes") or [])
+        api_targets = [t for t in targets if t.get("api_id") == api_id]
+        avail_models = [
+            (t.get("model") or t.get("id") or "")
+            for t in api_targets
+            if t.get("state") == "available"
+        ]
+        unavail_models = [
+            (t.get("model") or t.get("id") or "")
+            for t in api_targets
+            if t.get("state") == "unavailable"
+        ]
+        for prefix in allowed_prefixes:
+            if not isinstance(prefix, str) or not prefix.strip():
+                issues.append(_issue("ua_checks_sync", "error", loc, f"invalid allowed_prefix {prefix!r}"))
+                continue
+            if not any(mid.startswith(prefix) for mid in avail_models):
+                issues.append(_issue(
+                    "ua_checks_sync",
+                    "error",
+                    loc,
+                    f"allowed_prefix {prefix!r} matches no available {api_id!r} target in targets.json",
+                ))
+            for bad in sorted({mid for mid in unavail_models if mid.startswith(prefix)}):
+                issues.append(_issue(
+                    "ua_checks_sync",
+                    "error",
+                    loc,
+                    f"allowed_prefix {prefix!r} matches unavailable target {bad!r}",
+                ))
+    return issues
+
+
 def check_retired_ports(local_dir, targets_data):
     """Scan local/api-routes.tsv and local/*.md for active URL references to retired ports."""
     issues = []
@@ -492,9 +708,23 @@ def run_checks(local_dir, *, live=False, timeout=DEFAULT_TIMEOUT):
     if not routes_mod.usable(route_rows):
         raise RuntimeError(f"route registry is not usable: {local_path / 'api-routes.tsv'}")
 
-    checks_run = ["targets_schema", "retired_ports", "relative_links"]
+    checks_run = [
+        "targets_schema",
+        "families_integrity",
+        "entries_sync",
+        "codex_explicit_model",
+        "route_state_consistency",
+        "ua_checks_sync",
+        "retired_ports",
+        "relative_links",
+    ]
     issues = []
     issues.extend(check_targets_schema(targets_data, route_rows, agents_query))
+    issues.extend(check_families_integrity(targets_data, agents_query))
+    issues.extend(check_entries_sync(local_path, targets_data, route_rows, agents_query))
+    issues.extend(check_codex_explicit_model(targets_data))
+    issues.extend(check_route_state_consistency(targets_data, route_rows))
+    issues.extend(check_ua_checks_sync(targets_data))
     issues.extend(check_retired_ports(local_path, targets_data))
     issues.extend(check_relative_links(local_path))
 

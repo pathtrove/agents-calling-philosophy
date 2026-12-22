@@ -137,7 +137,7 @@ def make_targets_json():
                 {
                     "api_id": "v1-ua",
                     "user_agent": "test-ua/1.0",
-                    "allowed_prefixes": ["ag/gemini-4-hydrogen", "ag/gemini-3.8-flash"],
+                    "allowed_prefixes": ["ag/gemini-4-hydrogen"],
                     "forbidden_models": ["ag/gemini-4-carbon-high"],
                 }
             ],
@@ -206,6 +206,7 @@ def make_targets_json():
                 "kind": "harness",
                 "api_id": "host-managed",
                 "client": "codex",
+                "invoke": "codex exec -m test-model-a -",
                 "ask_first": False,
                 "state": "available",
             },
@@ -215,6 +216,7 @@ def make_targets_json():
                 "kind": "harness",
                 "api_id": "host-managed",
                 "client": "codex",
+                "invoke": "codex exec -m test-model-b -",
                 "ask_first": False,
                 "state": "available",
             },
@@ -263,13 +265,19 @@ class ResolveAndShowTests(unittest.TestCase):
     def test_show_gateway_and_targets(self):
         self.assertIn("gateway", agents_query.TABLES)
         self.assertIn("targets", agents_query.TABLES)
-        for name, expected in (("gateway", "# gateway doc\n"), ("targets", '{"schema_version": 1}\n')):
-            with mock.patch.object(agents_query, "read_table", return_value=(COMMIT, expected)) as rt:
-                code, out, err = self.run_cli("show", name)
-            self.assertEqual(code, 0)
-            self.assertEqual(out, expected)
-            self.assertIn(f"{COMMIT}/{agents_query.TABLES[name]}", err)
-            rt.assert_called_once_with(agents_query.TABLES[name])
+        with mock.patch.dict(os.environ, {"AGENTS_LOCAL_ROOT": ""}, clear=False):
+            for name, expected in (("gateway", "# gateway doc\n"), ("targets", '{"schema_version": 1}\n')):
+                with mock.patch.object(agents_query, "read_table", return_value=(COMMIT, expected)) as rt:
+                    code, out, err = self.run_cli("show", name)
+                self.assertEqual(code, 0)
+                self.assertEqual(out, expected)
+                self.assertIn(f"{COMMIT}/{agents_query.TABLES[name]}", err)
+                rt.assert_called_once_with(agents_query.TABLES[name])
+        # With AGENTS_LOCAL_ROOT set, show reads from local dir cleanly
+        code_l, out_l, err_l = self.run_cli("show", "targets")
+        self.assertEqual(code_l, 0, err_l)
+        self.assertIn("gemini4-carbon", out_l)
+        self.assertIn(str(self.local / "targets.json"), err_l)
 
     def test_resolve_local_alias_normalization_and_o2(self):
         code, out, err = self.run_cli("resolve", "  CPA Gemini-Carbon ", "--json", "--source", "local")
@@ -528,7 +536,11 @@ class CheckDriftTests(unittest.TestCase):
         clean_targets = make_targets_json()
         clean_targets["targets"] = [t for t in clean_targets["targets"] if t["id"] != "ambig-b"]
         (self.local / "targets.json").write_text(json.dumps(clean_targets), encoding="utf-8")
-        (self.local / "entries.md").write_text("# Entries\nSee [harnesses](harnesses.md#top) and [ext](https://example.com).\n", encoding="utf-8")
+        routes_mod = _load("routes_for_drift_setup", HERE / "routes.py")
+        rendered_entries = agents_query.render_entries_markdown(
+            clean_targets, routes_mod.parse(make_routes_tsv(self.origin))
+        )
+        (self.local / "entries.md").write_text(rendered_entries, encoding="utf-8")
         (self.local / "harnesses.md").write_text("# Harnesses\nNote: migrated from 19999 in Dec.\n", encoding="utf-8")
         self.env_patch = mock.patch.dict(
             os.environ,
@@ -561,7 +573,16 @@ class CheckDriftTests(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertTrue(report["ok"])
         self.assertEqual(report["issues"], [])
-        self.assertEqual(report["checks_run"], ["targets_schema", "retired_ports", "relative_links"])
+        self.assertEqual(report["checks_run"], [
+            "targets_schema",
+            "families_integrity",
+            "entries_sync",
+            "codex_explicit_model",
+            "route_state_consistency",
+            "ua_checks_sync",
+            "retired_ports",
+            "relative_links",
+        ])
 
     def test_offline_catches_schema_retired_port_url_and_dead_link(self):
         data = make_targets_json()
@@ -571,7 +592,12 @@ class CheckDriftTests(unittest.TestCase):
         data["targets"][0]["mode"] = "task"
         data["targets"][0]["effort"] = "xhigh"
         data["targets"][0]["default_effort"] = "xhigh"
+        routes_mod = _load("routes_for_mut1", HERE / "routes.py")
         (self.local / "targets.json").write_text(json.dumps(data), encoding="utf-8")
+        (self.local / "entries.md").write_text(
+            agents_query.render_entries_markdown(data, routes_mod.parse(make_routes_tsv(self.origin))),
+            encoding="utf-8",
+        )
         (self.local / "harnesses.md").write_text(
             "Active URL: http://127.0.0.1:19999/tool/gemini\nBroken [link](missing.md#sec)\n",
             encoding="utf-8",
@@ -598,7 +624,12 @@ class CheckDriftTests(unittest.TestCase):
         # then collide from target 1's aliases.
         data["targets"][0]["aliases"] = ["carbon"]
         data["targets"][1]["aliases"].append("Gemini4 Carbon")
+        routes_mod = _load("routes_for_mut2", HERE / "routes.py")
         (self.local / "targets.json").write_text(json.dumps(data), encoding="utf-8")
+        (self.local / "entries.md").write_text(
+            agents_query.render_entries_markdown(data, routes_mod.parse(make_routes_tsv(self.origin))),
+            encoding="utf-8",
+        )
         proc = self.run_drift()
         self.assertEqual(proc.returncode, 1)
         report = json.loads(proc.stdout)
@@ -614,7 +645,13 @@ class CheckDriftTests(unittest.TestCase):
         # Remove ambiguous duplicate aliases so offline schema is clean
         data = make_targets_json()
         data["targets"] = [t for t in data["targets"] if t["id"] != "ambig-b"]
+        routes_mod = _load("routes_for_live", HERE / "routes.py")
         (self.local / "targets.json").write_text(json.dumps(data), encoding="utf-8")
+        (self.local / "entries.md").write_text(
+            agents_query.render_entries_markdown(data, routes_mod.parse(make_routes_tsv(self.origin))),
+            encoding="utf-8",
+        )
+        self.mock.ua_models = ["ag/gemini-4-hydrogen-xhigh"]
 
         proc = self.run_drift("--live")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -818,6 +855,282 @@ class ToolCallGeminiTests(unittest.TestCase):
         self.assertEqual(res_both.returncode, 2)
         self.assertIn("not both", res_both.stderr)
 
+
+
+class SingleSourceAskAndDriftTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="al3-test-")
+        self.local = Path(self.tmp.name) / "local"
+        self.local.mkdir()
+        self.routes_tsv = (
+            "api_id\tbase_url\twire_protocol\tcredential_ref\tmodels_path\tauth_scheme\tstate\tnotes\n"
+            "tool\thttp://127.0.0.1:8317/tool\tcpa-tool\tTEST_KEY\t/\tbearer\tavailable\ttools\n"
+            "cpa-yf\thttp://127.0.0.1:8317/v1\tresponses\tTEST_KEY\t/models\tbearer\tavailable\tyf\n"
+            "cpa-ag\thttp://127.0.0.1:8317/v1\tresponses\tTEST_KEY\t/models\tbearer\tavailable\tag\n"
+            "cpa-down\thttp://127.0.0.1:8317/v1\tresponses\tTEST_KEY\t/models\tbearer\tunavailable\tdown\n"
+            "host-managed\t-\thost-managed\thost-managed\t-\t-\tunavailable\thost\n"
+        )
+        self.targets_data = {
+            "schema_version": 1,
+            "updated_at": "2026-12-22",
+            "policy": {
+                "retired_ports": [18930],
+                "ua_checks": [
+                    {
+                        "api_id": "cpa-ag",
+                        "user_agent": "antigravity/cli/1.4.7",
+                        "allowed_prefixes": ["ag/gemini-helium"],
+                        "forbidden_models": ["ag/gemini-4-hydrogen-xhigh"],
+                    }
+                ],
+            },
+            "families": {
+                "gemini": {
+                    "aliases": ["gemini"],
+                    "candidates": ["gemini4-carbon", "ag/gemini-helium"],
+                    "note": "Choose web vs native agy.",
+                }
+            },
+            "targets": [
+                {
+                    "id": "gemini4-carbon",
+                    "aliases": ["carbon", "gemini4-carbon"],
+                    "kind": "cpa-tool",
+                    "api_id": "tool",
+                    "tool": "gemini",
+                    "model": "gemini4-carbon",
+                    "machines": "WSL",
+                    "invoke": "cpa-gemini --model gemini4-carbon --mode ask -p \"hi\"",
+                    "ask_first": False,
+                    "state": "available",
+                    "verified_at": "2026-12-22",
+                    "notes": "Carbon web ask-only.",
+                },
+                {
+                    "id": "ag/gemini-helium",
+                    "aliases": ["ag/gemini-helium", "helium", "hel"],
+                    "kind": "cpa-v1",
+                    "api_id": "cpa-ag",
+                    "model": "ag/gemini-helium",
+                    "requires_user_agent": "antigravity/cli/",
+                    "client": "agy-min",
+                    "ask_first": False,
+                    "state": "available",
+                    "notes": "Native agy only.",
+                },
+                {
+                    "id": "ag/gemini-4-hydrogen-xhigh",
+                    "aliases": ["ag/gemini-4-hydrogen-xhigh"],
+                    "kind": "cpa-v1",
+                    "api_id": "cpa-ag",
+                    "model": "ag/gemini-4-hydrogen-xhigh",
+                    "requires_user_agent": "antigravity/cli/",
+                    "client": "agy-min",
+                    "ask_first": False,
+                    "state": "unavailable",
+                    "reason": "Retired in favor of helium.",
+                    "replacement": "ag/gemini-helium",
+                },
+                {
+                    "id": "vela",
+                    "aliases": ["vela"],
+                    "kind": "cpa-tool",
+                    "api_id": "tool",
+                    "tool": "vela",
+                    "ask_first": False,
+                    "state": "unavailable",
+                    "reason": "Decommissioned 2026-12-22.",
+                    "replacement": "jev",
+                    "notes": "Span extraction has no replacement.",
+                },
+                {
+                    "id": "jev",
+                    "aliases": ["jev", "d3-ultra"],
+                    "kind": "cpa-tool",
+                    "api_id": "tool",
+                    "tool": "jev",
+                    "model": "d3-ultra",
+                    "ask_first": False,
+                    "state": "available",
+                    "notes": "Free decision model.",
+                },
+                {
+                    "id": "yf/deepseek-flash",
+                    "aliases": ["yf/deepseek-flash"],
+                    "kind": "cpa-v1",
+                    "api_id": "cpa-yf",
+                    "model": "yf/deepseek-flash",
+                    "ask_first": False,
+                    "state": "available",
+                    "notes": "Direct use approved.",
+                },
+                {
+                    "id": "yf/glm-flash",
+                    "aliases": ["yf/glm-flash"],
+                    "kind": "cpa-v1",
+                    "api_id": "cpa-yf",
+                    "model": "yf/glm-flash",
+                    "ask_first": True,
+                    "ask_first_reason": "Paid yf/* requires approval.",
+                    "state": "available",
+                    "pending_note": "Check price.",
+                },
+                {
+                    "id": "codex",
+                    "aliases": ["codex"],
+                    "kind": "harness",
+                    "api_id": "host-managed",
+                    "client": "codex",
+                    "invoke": "codex -m <model>；codex-off exec resume <id> -",
+                    "ask_first": False,
+                    "state": "available",
+                },
+            ],
+        }
+        (self.local / "api-routes.tsv").write_text(self.routes_tsv, encoding="utf-8")
+        (self.local / "targets.json").write_text(json.dumps(self.targets_data, ensure_ascii=False), encoding="utf-8")
+        routes_mod = _load("routes_al3", HERE / "routes.py")
+        rendered = agents_query.render_entries_markdown(self.targets_data, routes_mod.parse(self.routes_tsv))
+        (self.local / "entries.md").write_text(rendered, encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *args):
+        env = dict(os.environ)
+        env["AGENTS_LOCAL_ROOT"] = str(self.local)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(AGENTS_QUERY), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+
+    def run_drift(self):
+        return subprocess.run(
+            [sys.executable, "-B", str(CHECK_DRIFT), "--local-dir", str(self.local), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+    def test_ask_honors_local_root_normalizes_quotes_and_shows_rich_fields(self):
+        code, out, err = self.run_cli("ask", "「carbon」")
+        self.assertEqual(code, 0, err)
+        self.assertIn("gemini4-carbon", out)
+        self.assertIn("可用 (available)", out)
+        self.assertIn("先问文浩？  否", out)
+        self.assertIn(str(self.local / "targets.json"), out)
+
+        code2, out2, err2 = self.run_cli("ask", "yf/glm-flash")
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("先问文浩？  是（Paid yf/* requires approval.）", out2)
+        self.assertIn("待核  Check price.", out2)
+
+    def test_ask_unavailable_reports_reason_and_replacement_never_available(self):
+        code, out, _ = self.run_cli("ask", "vela")
+        self.assertEqual(code, 0)
+        self.assertIn("已下线/不可用", out)
+        self.assertIn("Decommissioned 2026-12-22.", out)
+        self.assertIn("jev", out)
+        self.assertNotIn("可用 (available)", out)
+
+    def test_families_disambiguation_in_ask_and_resolve(self):
+        code_a, out_a, _ = self.run_cli("ask", "gemini")
+        self.assertEqual(code_a, 0)
+        self.assertIn("有多个候选，请按场景选择", out_a)
+        self.assertIn("gemini4-carbon", out_a)
+        self.assertIn("ag/gemini-helium", out_a)
+
+        code_r, out_r, err_r = self.run_cli("resolve", "gemini", "--json")
+        self.assertEqual(code_r, 1)
+        data = json.loads(out_r)
+        self.assertEqual(data["status"], "ambiguous")
+        self.assertEqual(data["family"], "gemini")
+        self.assertEqual(data["matches"], ["gemini4-carbon", "ag/gemini-helium"])
+        self.assertEqual(len(data["candidates"]), 2)
+        self.assertIn("gemini", err_r)
+
+    def test_fuzzy_suggestions_glob_and_punctuation_on_miss(self):
+        code, _, err = self.run_cli("ask", "yf/*")
+        self.assertEqual(code, 1)
+        self.assertIn("未精确登记", err)
+        self.assertIn("yf/deepseek-flash", err)
+        self.assertIn("yf/glm-flash", err)
+
+        code_r, out_r, _ = self.run_cli("resolve", "carbn", "--json")
+        self.assertEqual(code_r, 1)
+        data = json.loads(out_r)
+        self.assertEqual(data["status"], "not_found")
+        self.assertTrue(any(s["id"] == "gemini4-carbon" for s in data["suggestions"]))
+
+        code_p, _, err_p = self.run_cli("ask", "a，b")
+        self.assertEqual(code_p, 1)
+        self.assertIn("未精确登记：a，b", err_p)
+
+    def test_render_entries_cli_and_offline_drift_checks(self):
+        proc = self.run_drift()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+
+        # Hand-editing entries.md fails entries_sync
+        entries_file = self.local / "entries.md"
+        entries_file.write_text(entries_file.read_text(encoding="utf-8") + "hand edit\n", encoding="utf-8")
+        proc_sync = self.run_drift()
+        self.assertEqual(proc_sync.returncode, 1)
+        self.assertIn("entries_sync", {i["check"] for i in json.loads(proc_sync.stdout)["issues"]})
+
+        # render-entries --write restores byte-equality
+        rc, _, err = self.run_cli("render-entries", "--write")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(entries_file.read_text(encoding="utf-8").startswith("<!-- GENERATED FROM local/targets.json"))
+        self.assertEqual(self.run_drift().returncode, 0)
+
+        # Inject failures across families_integrity, codex_explicit_model, route_state_consistency, ua_checks_sync
+        bad = json.loads((self.local / "targets.json").read_text(encoding="utf-8"))
+        bad["families"]["badfam"] = {"aliases": ["carbon"], "candidates": ["missing-target"]}
+        bad["targets"].append({
+            "id": "bad-codex",
+            "aliases": ["bad-codex"],
+            "kind": "harness",
+            "api_id": "host-managed",
+            "client": "codex",
+            "invoke": "codex exec --skip-git-repo-check -",
+            "ask_first": False,
+            "state": "available",
+        })
+        bad["targets"].append({
+            "id": "bad-route",
+            "aliases": ["bad-route"],
+            "kind": "cpa-v1",
+            "api_id": "cpa-down",
+            "model": "x/y",
+            "ask_first": False,
+            "state": "available",
+        })
+        bad["policy"]["ua_checks"][0]["allowed_prefixes"] = ["ag/gemini-4-hydrogen", "ag/does-not-exist"]
+        (self.local / "targets.json").write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+        rc_w, _, err_w = self.run_cli("render-entries", "--write")
+        self.assertEqual(rc_w, 0, err_w)
+        proc_bad = self.run_drift()
+        self.assertEqual(proc_bad.returncode, 1)
+        checks = {i["check"] for i in json.loads(proc_bad.stdout)["issues"]}
+        self.assertTrue(
+            {"families_integrity", "codex_explicit_model", "route_state_consistency", "ua_checks_sync"}.issubset(checks),
+            checks,
+        )
+
+    def test_mcp_agents_ask_uses_local_targets(self):
+        mcp_mod = _load("agents_mcp_al3", HERE / "agents-mcp.py")
+        with mock.patch.dict(os.environ, {"AGENTS_LOCAL_ROOT": str(self.local)}, clear=False):
+            res_ok = mcp_mod.call_tool({"name": "agents_ask", "arguments": {"name": "gemini"}})
+            self.assertFalse(res_ok["result"].get("isError", False))
+            self.assertIn("有多个候选", res_ok["result"]["content"][0]["text"])
+            res_miss = mcp_mod.call_tool({"name": "agents_ask", "arguments": {"name": "carbn"}})
+            self.assertTrue(res_miss["result"]["isError"])
+            self.assertIn("gemini4-carbon", res_miss["result"]["content"][0]["text"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -2,6 +2,8 @@
 """Query the current model entry table in the private agents-local repository."""
 
 import argparse
+import difflib
+import fnmatch
 import importlib.util
 import json
 import locale
@@ -150,9 +152,15 @@ def read_table(path, deadline=None):
 _ORIG_READ_TABLE = read_table
 
 
+_QUOTE_CHARS = " \t\r\n「」『』\"'\u201c\u201d\u2018\u2019"
+
+
 def normalize(value):
     value = unicodedata.normalize("NFKC", value).casefold().strip()
-    return re.sub(r"[\s-]+", " ", value)
+    value = value.strip(_QUOTE_CHARS)
+    value = re.sub(r"[、,;；]+", ", ", value)
+    value = re.sub(r"\s*,\s*", ", ", value)
+    return re.sub(r"[\s-]+", " ", value).strip(" ,")
 
 
 def matching_entries(table, query):
@@ -562,38 +570,10 @@ def _verify_cpa_tool_live(resolved, timeout):
     return _compact_dict(live, keep_keys=("verified",))
 
 
-def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
-    """Resolve a target by id or alias and enrich it from api-routes.tsv."""
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise RuntimeError("--timeout must be a positive finite number")
-    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
-    query = normalize(name)
-    matches = []
-    for target in targets_data["targets"]:
-        if not isinstance(target, dict):
-            continue
-        candidates = set()
-        if isinstance(target.get("id"), str) and target["id"].strip():
-            candidates.add(normalize(target["id"]))
-        for alias in target.get("aliases") or []:
-            if isinstance(alias, str) and alias.strip():
-                candidates.add(normalize(alias))
-        if query in candidates:
-            matches.append(target)
-
-    if not matches:
-        return {"status": "not_found", "source": source_str}
-    if len(matches) > 1:
-        return {
-            "status": "ambiguous",
-            "matches": [m.get("id", "") for m in matches],
-            "source": source_str,
-        }
-
-    target = matches[0]
+def _enrich_target(target, routes_by_id, source_str=None):
     resolved = dict(target)
     resolved["ask_first"] = bool(target.get("ask_first", False))
-    route = _routes_index(route_rows).get(target.get("api_id"))
+    route = routes_by_id.get(target.get("api_id"))
     if route and len(route) >= 7:
         base_url = route[1].strip()
         wire = route[2].strip()
@@ -612,8 +592,388 @@ def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFA
             resolved["auth_scheme"] = auth_scheme
         if route_state and route_state != "-":
             resolved["route_state"] = route_state
+    if source_str is not None:
+        resolved["source"] = source_str
+    return _compact_dict(resolved)
 
-    resolved["source"] = source_str
+
+def _targets_by_id(targets_data):
+    out = {}
+    for target in targets_data.get("targets") or []:
+        if isinstance(target, dict) and isinstance(target.get("id"), str) and target["id"].strip():
+            out[target["id"]] = target
+    return out
+
+
+def _match_family(targets_data, query):
+    families = targets_data.get("families")
+    if not isinstance(families, dict) or not query:
+        return None
+    for fkey, fobj in families.items():
+        if not isinstance(fkey, str) or not isinstance(fobj, dict):
+            continue
+        keys = {normalize(fkey)}
+        for alias in fobj.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                keys.add(normalize(alias))
+        if query in keys:
+            return fkey, fobj
+    return None
+
+
+def _candidate_summary(target, routes_by_id):
+    enriched = _enrich_target(target, routes_by_id)
+    keep = (
+        "id",
+        "model",
+        "kind",
+        "client",
+        "state",
+        "ask_first",
+        "ask_first_reason",
+        "api_id",
+        "base_url",
+        "tool_base_url",
+        "invoke",
+        "machines",
+        "replacement",
+        "reason",
+        "notes",
+    )
+    return _compact_dict({k: enriched.get(k) for k in keep}, keep_keys=("id", "state", "ask_first"))
+
+
+def _short_note(text, limit=120):
+    if not isinstance(text, str):
+        return ""
+    clean = re.sub(r"\s+", " ", text).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _tokenize(text):
+    return {tok for tok in re.split(r"[\s/_.:,;()\[\]]+", text) if tok}
+
+
+def _fuzzy_suggestions(targets_data, raw_query, limit=5):
+    """Return up to `limit` closest target/family suggestions for a missed query."""
+    raw_clean = unicodedata.normalize("NFKC", raw_query or "").casefold().strip(_QUOTE_CHARS)
+    query = normalize(raw_query or "")
+    if not raw_clean and not query:
+        return []
+
+    is_glob = ("*" in raw_clean) or ("?" in raw_clean)
+    glob_norm = raw_clean.replace("，", ",").replace("、", ",")
+    glob_stem = re.sub(r"[*?]+", "", glob_norm).strip()
+    q_tokens = _tokenize(query)
+
+    entries = []
+    all_key_owners = {}
+    for target in targets_data.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        tid = target.get("id")
+        if not isinstance(tid, str) or not tid.strip():
+            continue
+        keys = set()
+        raw_keys = set()
+        for val in [tid, target.get("model"), *(target.get("aliases") or [])]:
+            if isinstance(val, str) and val.strip():
+                raw_keys.add(unicodedata.normalize("NFKC", val).casefold().strip(_QUOTE_CHARS))
+                keys.add(normalize(val))
+        item = {"id": tid, "kind": target.get("kind"), "state": target.get("state")}
+        if target.get("model"):
+            item["model"] = target["model"]
+        note = _short_note(target.get("notes") or target.get("reason") or "")
+        if note:
+            item["notes"] = note
+        entries.append((tid, item, keys, raw_keys))
+        for k in keys:
+            all_key_owners.setdefault(k, []).append(tid)
+
+    families = targets_data.get("families")
+    if isinstance(families, dict):
+        for fkey, fobj in families.items():
+            if not isinstance(fkey, str) or not isinstance(fobj, dict):
+                continue
+            fid = f"family:{fkey}"
+            keys = {normalize(fkey)}
+            raw_keys = {unicodedata.normalize("NFKC", fkey).casefold().strip(_QUOTE_CHARS)}
+            for alias in fobj.get("aliases") or []:
+                if isinstance(alias, str) and alias.strip():
+                    raw_keys.add(unicodedata.normalize("NFKC", alias).casefold().strip(_QUOTE_CHARS))
+                    keys.add(normalize(alias))
+            item = {"id": fid, "kind": "family", "state": "ambiguous"}
+            note = _short_note(fobj.get("note") or "")
+            if note:
+                item["notes"] = note
+            entries.append((fid, item, keys, raw_keys))
+            for k in keys:
+                all_key_owners.setdefault(k, []).append(fid)
+
+    close_keys = set(difflib.get_close_matches(query, list(all_key_owners), n=limit * 4, cutoff=0.55)) if query else set()
+    scored = []
+    for entry_id, item, keys, raw_keys in entries:
+        best = 0.0
+        if is_glob:
+            for rk in raw_keys:
+                if fnmatch.fnmatchcase(rk, glob_norm) or (glob_stem and rk.startswith(glob_stem)):
+                    best = max(best, 100.0 - len(rk) * 0.01)
+        if query:
+            for k in keys:
+                if k == query:
+                    best = max(best, 95.0)
+                elif len(query) >= 2 and k.startswith(query):
+                    best = max(best, 80.0 - len(k) * 0.01)
+                elif len(query) >= 2 and query in k:
+                    best = max(best, 65.0 - len(k) * 0.01)
+                elif len(k) >= 3 and k in query:
+                    best = max(best, 55.0 + len(k) * 0.1)
+        if q_tokens:
+            max_overlap = 0
+            for k in keys:
+                ov = len(q_tokens & _tokenize(k))
+                if ov > max_overlap:
+                    max_overlap = ov
+            if max_overlap:
+                best = max(best, 40.0 + max_overlap * 10.0)
+        if query:
+            for k in keys:
+                if k in close_keys:
+                    ratio = difflib.SequenceMatcher(None, query, k).ratio()
+                    best = max(best, 20.0 + ratio * 30.0)
+        if best > 0.0:
+            avail_bonus = 0.5 if item.get("state") == "available" else 0.0
+            scored.append((-(best + avail_bonus), entry_id, item))
+
+    scored.sort(key=lambda row: (row[0], row[1]))
+    return [_compact_dict(row[2], keep_keys=("id", "state")) for row in scored[:limit]]
+
+
+def _md_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, list):
+        text = "、".join(str(v) for v in value if v not in (None, ""))
+    else:
+        text = str(value)
+    text = re.sub(r"\r?\n+", " ", text).strip()
+    return text.replace("|", "\\|")
+
+
+def _fmt_aliases_cell(target):
+    aliases = [a for a in (target.get("aliases") or []) if isinstance(a, str) and a.strip()]
+    if not aliases:
+        return ""
+    return "、".join(f"`{_md_cell(a)}`" for a in aliases)
+
+
+def _fmt_entry_cell(target, routes_by_id):
+    api_id = target.get("api_id") or ""
+    route = routes_by_id.get(api_id)
+    parts = []
+    if api_id:
+        parts.append(f"`{_md_cell(api_id)}`")
+    if route and len(route) >= 7:
+        base_url = route[1].strip()
+        if base_url and base_url != "-":
+            if target.get("kind") == "cpa-tool" and target.get("tool"):
+                parts.append(f"`{base_url.rstrip('/')}/{target['tool']}`")
+            else:
+                parts.append(f"`{base_url}`")
+    if target.get("client"):
+        parts.append(f"client={_md_cell(target['client'])}")
+    return " ".join(parts)
+
+
+def _fmt_ask_cell(target):
+    if not target.get("ask_first"):
+        return "否"
+    reason = _md_cell(target.get("ask_first_reason") or "")
+    return f"是（{reason}）" if reason else "是"
+
+
+def render_entries_markdown(targets_data, route_rows):
+    """Deterministically render local/entries.md from targets.json + api-routes.tsv."""
+    routes_by_id = _routes_index(route_rows)
+    targets = [t for t in (targets_data.get("targets") or []) if isinstance(t, dict)]
+    available = sorted([t for t in targets if t.get("state") == "available"], key=lambda t: t.get("id", ""))
+    limited = sorted(
+        [t for t in targets if t.get("state") in ("restricted", "unverified")],
+        key=lambda t: t.get("id", ""),
+    )
+    unavailable = sorted([t for t in targets if t.get("state") == "unavailable"], key=lambda t: t.get("id", ""))
+
+    updated_at = targets_data.get("updated_at") or ""
+    lines = [
+        "<!-- GENERATED FROM local/targets.json + local/api-routes.tsv; DO NOT HAND-EDIT -->",
+        "",
+        "# 入口表",
+        "",
+        "本表由 `local/targets.json` + `local/api-routes.tsv` 自动生成（勿手改）。"
+        + (f"数据日期：`{updated_at}`。" if updated_at else "")
+        + "查询请用 `agents-query.py ask <名字>` 或 `agents-query.py resolve <名字> --json`；"
+        "修改 `targets.json` / `api-routes.tsv` 后运行 `agents-query.py render-entries --write` 并用 `check-drift.py` 核验。",
+        "",
+        "## 表一：可用入口",
+        "",
+        "| ID | 别名 | 模型 | 类型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 最近核验 | 备注 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for t in available:
+        row = [
+            f"`{_md_cell(t.get('id', ''))}`",
+            _fmt_aliases_cell(t),
+            f"`{_md_cell(t['model'])}`" if t.get("model") else "",
+            _md_cell(t.get("kind", "")),
+            _fmt_entry_cell(t, routes_by_id),
+            _md_cell(t.get("machines", "")),
+            _md_cell(t.get("invoke", "")),
+            _fmt_ask_cell(t),
+            _md_cell(t.get("verified_at", "")),
+            _md_cell(t.get("notes", "")),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+    lines.extend([
+        "",
+        "## 表二：受限或未验收入口",
+        "",
+        "| ID | 别名 | 状态 | 模型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 原因 / 替代 | 备注 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ])
+    for t in limited:
+        rr = []
+        if t.get("reason"):
+            rr.append(_md_cell(t["reason"]))
+        if t.get("replacement"):
+            rr.append(f"替代：`{_md_cell(t['replacement'])}`")
+        row = [
+            f"`{_md_cell(t.get('id', ''))}`",
+            _fmt_aliases_cell(t),
+            _md_cell(t.get("state", "")),
+            f"`{_md_cell(t['model'])}`" if t.get("model") else "",
+            _fmt_entry_cell(t, routes_by_id),
+            _md_cell(t.get("machines", "")),
+            _md_cell(t.get("invoke", "")),
+            _fmt_ask_cell(t),
+            "；".join(rr),
+            _md_cell(t.get("notes", "")),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+    lines.extend([
+        "",
+        "## 表三：已下线 / 不可用",
+        "",
+        "| ID | 别名 | 状态 | 原因 | 替代 | 备注 |",
+        "|---|---|---|---|---|---|",
+    ])
+    for t in unavailable:
+        row = [
+            f"`{_md_cell(t.get('id', ''))}`",
+            _fmt_aliases_cell(t),
+            _md_cell(t.get("state", "")),
+            _md_cell(t.get("reason", "")),
+            f"`{_md_cell(t['replacement'])}`" if t.get("replacement") else "",
+            _md_cell(t.get("notes", "")),
+        ]
+        lines.append("| " + " | ".join(row) + " |")
+
+    families = targets_data.get("families")
+    if isinstance(families, dict) and families:
+        lines.extend([
+            "",
+            "## 家族消歧",
+            "",
+            "| 家族名 | 别名 | 候选 ID | 说明 |",
+            "|---|---|---|---|",
+        ])
+        for fkey in sorted(families):
+            fobj = families[fkey]
+            if not isinstance(fobj, dict):
+                continue
+            faliases = "、".join(f"`{_md_cell(a)}`" for a in (fobj.get("aliases") or []) if isinstance(a, str) and a.strip())
+            cands = "、".join(f"`{_md_cell(c)}`" for c in (fobj.get("candidates") or []) if isinstance(c, str) and c.strip())
+            lines.append("| " + " | ".join([
+                f"`{_md_cell(fkey)}`",
+                faliases,
+                cands,
+                _md_cell(fobj.get("note", "")),
+            ]) + " |")
+
+    pending_items = []
+    for t in sorted(targets, key=lambda item: item.get("id", "")):
+        pn = t.get("pending_note")
+        if isinstance(pn, str) and pn.strip():
+            pending_items.append(f"- `{_md_cell(t.get('id', ''))}`：{_md_cell(pn)}")
+    for item in targets_data.get("pending_notes") or []:
+        if isinstance(item, str) and item.strip():
+            pending_items.append(f"- {_md_cell(item)}")
+    if pending_items:
+        lines.extend(["", "## 待核", ""])
+        lines.extend(pending_items)
+
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
+    """Resolve a target by id, alias, or family and enrich it from api-routes.tsv."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise RuntimeError("--timeout must be a positive finite number")
+    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
+    routes_by_id = _routes_index(route_rows)
+    query = normalize(name)
+
+    family_hit = _match_family(targets_data, query)
+    if family_hit is not None:
+        fkey, fobj = family_hit
+        by_id = _targets_by_id(targets_data)
+        cand_ids = [c for c in (fobj.get("candidates") or []) if isinstance(c, str) and c.strip()]
+        candidates = [_candidate_summary(by_id[c], routes_by_id) for c in cand_ids if c in by_id]
+        result = {
+            "status": "ambiguous",
+            "family": fkey,
+            "matches": cand_ids,
+            "source": source_str,
+        }
+        if fobj.get("note"):
+            result["note"] = fobj["note"]
+        if candidates:
+            result["candidates"] = candidates
+        return result
+
+    matches = []
+    for target in targets_data["targets"]:
+        if not isinstance(target, dict):
+            continue
+        candidates = set()
+        if isinstance(target.get("id"), str) and target["id"].strip():
+            candidates.add(normalize(target["id"]))
+        for alias in target.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                candidates.add(normalize(alias))
+        if query and query in candidates:
+            matches.append(target)
+
+    if not matches:
+        result = {"status": "not_found", "source": source_str}
+        suggestions = _fuzzy_suggestions(targets_data, name)
+        if suggestions:
+            result["suggestions"] = suggestions
+        return result
+    if len(matches) > 1:
+        return {
+            "status": "ambiguous",
+            "matches": [m.get("id", "") for m in matches],
+            "candidates": [_candidate_summary(m, routes_by_id) for m in matches],
+            "source": source_str,
+        }
+
+    resolved = _enrich_target(matches[0], routes_by_id, source_str)
     if live:
         live_info = _verify_cpa_tool_live(resolved, timeout)
         if live_info is not None:
@@ -632,6 +992,149 @@ def _format_resolved_text(resolved):
     return "\n".join(lines)
 
 
+_STATE_LABELS = {
+    "available": "可用 (available)",
+    "restricted": "受限 (restricted)",
+    "unverified": "未验收 (unverified)",
+    "unavailable": "已下线/不可用 (unavailable)",
+}
+
+
+def _format_candidate_block(cand):
+    parts = [f"- {cand.get('id', '')}  [{_STATE_LABELS.get(cand.get('state'), cand.get('state', ''))}]"]
+    meta = []
+    if cand.get("model"):
+        meta.append(f"模型={cand['model']}")
+    if cand.get("kind"):
+        meta.append(f"类型={cand['kind']}")
+    if cand.get("client"):
+        meta.append(f"客户端={cand['client']}")
+    if cand.get("api_id"):
+        ep = cand.get("tool_base_url") or cand.get("base_url") or ""
+        meta.append(f"通道={cand['api_id']}" + (f" ({ep})" if ep else ""))
+    if cand.get("machines"):
+        meta.append(f"机器={cand['machines']}")
+    if cand.get("ask_first"):
+        reason = cand.get("ask_first_reason")
+        meta.append("先问文浩=是" + (f"（{reason}）" if reason else ""))
+    else:
+        meta.append("先问文浩=否")
+    if meta:
+        parts.append("  " + " | ".join(meta))
+    if cand.get("invoke"):
+        parts.append(f"  怎么调: {cand['invoke']}")
+    if cand.get("replacement"):
+        parts.append(f"  替代: {cand['replacement']}")
+    if cand.get("notes"):
+        parts.append(f"  备注: {cand['notes']}")
+    elif cand.get("reason"):
+        parts.append(f"  原因: {cand['reason']}")
+    return "\n".join(parts)
+
+
+def _format_ask_result(name, result):
+    status = result.get("status")
+    source = result.get("source", "")
+    if status == "not_found":
+        lines = [f"未精确登记：{name}"]
+        suggestions = result.get("suggestions") or []
+        if suggestions:
+            lines.append("最接近的候选：")
+            for item in suggestions:
+                bits = [f"- {item.get('id', '')}"]
+                if item.get("model"):
+                    bits.append(f"model={item['model']}")
+                if item.get("state"):
+                    bits.append(f"state={item['state']}")
+                if item.get("notes"):
+                    bits.append(item["notes"])
+                lines.append("  ".join(bits))
+        else:
+            lines.append("（无相近候选；可查 agents-query.py show targets、agentbus_peers 或问文浩）")
+        if source:
+            lines.append(f"来源  {source}")
+        return "\n".join(lines), 1
+
+    if status == "ambiguous":
+        lines = ["有多个候选，请按场景选择："]
+        if result.get("family"):
+            lines.append(f"家族  {result['family']}")
+        if result.get("note"):
+            lines.append(f"说明  {result['note']}")
+        candidates = result.get("candidates") or []
+        if candidates:
+            for cand in candidates:
+                lines.append(_format_candidate_block(cand))
+        else:
+            for mid in result.get("matches") or []:
+                lines.append(f"- {mid}")
+        if source:
+            lines.append(f"来源  {source}")
+        return "\n".join(lines), 0
+
+    state = result.get("state")
+    if state == "unavailable":
+        lines = [
+            f"状态  {_STATE_LABELS['unavailable']}",
+            f"名称/ID  {result.get('id', '')}",
+        ]
+        if result.get("model"):
+            lines.append(f"模型  {result['model']}")
+        lines.append(f"原因  {result.get('reason') or '已下线/不可用'}")
+        if result.get("replacement"):
+            lines.append(f"替代  {result['replacement']}")
+        if result.get("notes"):
+            lines.append(f"备注  {result['notes']}")
+        if source:
+            lines.append(f"来源  {source}")
+        return "\n".join(lines), 0
+
+    lines = [
+        f"名称/ID  {result.get('id', '')}",
+        f"状态  {_STATE_LABELS.get(state, state)}",
+    ]
+    if result.get("aliases"):
+        lines.append(f"别名  {', '.join(result['aliases'])}")
+    if result.get("model"):
+        lines.append(f"模型  {result['model']}")
+    entry_parts = []
+    if result.get("api_id"):
+        entry_parts.append(result["api_id"])
+    ep = result.get("tool_base_url") or result.get("base_url")
+    if ep:
+        entry_parts.append(ep)
+    if result.get("wire_protocol"):
+        entry_parts.append(result["wire_protocol"])
+    if result.get("client"):
+        entry_parts.append(f"client={result['client']}")
+    if entry_parts:
+        lines.append(f"通道/入口  {' / '.join(entry_parts)}")
+    if result.get("machines"):
+        lines.append(f"机器  {result['machines']}")
+    if result.get("invoke"):
+        lines.append(f"怎么调  {result['invoke']}")
+    if result.get("ask_first"):
+        reason = result.get("ask_first_reason")
+        lines.append("先问文浩？  是" + (f"（{reason}）" if reason else ""))
+    else:
+        lines.append("先问文浩？  否")
+    if result.get("suggested_concurrency") is not None:
+        lines.append(f"建议并发  {result['suggested_concurrency']}")
+    if result.get("verified_at"):
+        lines.append(f"最近核验  {result['verified_at']}")
+    if result.get("reason"):
+        lines.append(f"原因  {result['reason']}")
+    if result.get("replacement"):
+        lines.append(f"替代  {result['replacement']}")
+    if result.get("notes"):
+        lines.append(f"备注  {result['notes']}")
+    if result.get("pending_note"):
+        lines.append(f"待核  {result['pending_note']}")
+    if source:
+        lines.append(f"来源  {source}")
+    return "\n".join(lines), 0
+
+
 def _run_resolve(args):
     result = resolve_target(
         args.name,
@@ -642,15 +1145,25 @@ def _run_resolve(args):
     )
     status = result.get("status")
     if status == "not_found":
-        print(f"未找到目标：{args.name}\n{result['source']}", file=sys.stderr)
+        msg_lines = [f"未找到目标：{args.name}"]
+        for item in result.get("suggestions") or []:
+            msg_lines.append(f"  相近候选: {item.get('id', '')} ({item.get('state', '')})")
+        msg_lines.append(result["source"])
+        print("\n".join(msg_lines), file=sys.stderr)
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
         return 1
     if status == "ambiguous":
-        print(
-            f"名称对应多个目标：{', '.join(result['matches'])}\n{result['source']}",
-            file=sys.stderr,
-        )
+        head = f"名称对应多个目标：{', '.join(result['matches'])}"
+        if result.get("family"):
+            head = f"名称命中家族 {result['family']}：{', '.join(result['matches'])}"
+        lines = [head]
+        if result.get("note"):
+            lines.append(f"说明：{result['note']}")
+        for cand in result.get("candidates") or []:
+            lines.append(f"  - {cand.get('id', '')}: state={cand.get('state', '')}, model={cand.get('model', '')}")
+        lines.append(result["source"])
+        print("\n".join(lines), file=sys.stderr)
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
         return 1
@@ -675,13 +1188,58 @@ def _run_resolve(args):
     return 0
 
 
+def _run_render_entries(args):
+    routes_mod = _load_routes_module()
+    local_root = args.local_dir
+    if args.write and local_root is None:
+        override = routes_mod.local_override_dir()
+        if override is None:
+            raise RuntimeError("--write requires --local-dir or AGENTS_LOCAL_ROOT")
+        local_root = override
+    if local_root is not None:
+        targets_data, route_rows, _ = load_targets_data(source="local", local_root=local_root)
+    else:
+        targets_data, route_rows, _ = load_targets_data(source=None)
+    rendered = render_entries_markdown(targets_data, route_rows)
+    if args.write:
+        target_path = Path(local_root) / "entries.md"
+        fd, tmp_name = tempfile.mkstemp(prefix=".entries_", suffix=".tmp", dir=str(target_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(rendered)
+            os.replace(tmp_name, target_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        print(f"wrote {target_path}", file=sys.stderr)
+    else:
+        print(rendered, end="")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    ask = commands.add_parser("ask", help="look up a registered name or alias")
+    ask = commands.add_parser("ask", help="look up a registered name, alias, or family from targets.json")
     ask.add_argument("name")
+    ask.add_argument(
+        "--source",
+        choices=("remote", "local"),
+        default=None,
+        help="where to read targets.json and api-routes.tsv (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
+    )
+    ask.add_argument("--refresh", action="store_true", help="bypass the 300s remote cache")
     show = commands.add_parser("show", help="read a reference table")
     show.add_argument("table", choices=TABLES)
+    show.add_argument(
+        "--source",
+        choices=("remote", "local"),
+        default=None,
+        help="where to read the table (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
+    )
     resolve = commands.add_parser("resolve", help="resolve a target from targets.json and api-routes.tsv")
     resolve.add_argument("name")
     resolve.add_argument("--json", action="store_true", help="emit compact JSON to stdout")
@@ -703,47 +1261,37 @@ def main():
         default=DEFAULT_LIVE_TIMEOUT,
         help=f"HTTP timeout in seconds for --live (default: {DEFAULT_LIVE_TIMEOUT})",
     )
+    render = commands.add_parser("render-entries", help="render local/entries.md from targets.json and api-routes.tsv")
+    render.add_argument("--local-dir", default=None, help="directory containing targets.json and api-routes.tsv")
+    render.add_argument("--write", action="store_true", help="atomically write <local-dir>/entries.md")
     args = parser.parse_args()
 
     try:
         if args.command == "resolve":
             return _run_resolve(args)
+        if args.command == "render-entries":
+            return _run_render_entries(args)
+        if args.command == "ask":
+            result = resolve_target(args.name, source=args.source, refresh=args.refresh)
+            text, rc = _format_ask_result(args.name, result)
+            print(text, file=(sys.stdout if rc == 0 else sys.stderr))
+            return rc
 
-        path = TABLES["entries" if args.command == "ask" else args.table]
-        commit, table = read_table(path)
-        source = f"{SOURCE}/{commit}/{path}"
-        if args.command == "show":
-            print(source, file=sys.stderr)
+        path = TABLES[args.table]
+        routes_mod = _load_routes_module()
+        override = routes_mod.local_override_dir()
+        use_local = args.source == "local" or (args.source is None and override is not None)
+        if use_local:
+            local_dir = Path(override) if override is not None else Path(routes_mod.local_dir(str(Path(__file__).resolve().parent.parent)))
+            file_path = local_dir / Path(path).name
+            table = _read_local_file(file_path, Path(path).name)
+            print(str(file_path), file=sys.stderr)
             print(table, end="")
             return 0
-
-        query = normalize(args.name)
-        try:
-            matches = list(matching_entries(table, query))
-        except RuntimeError as error:
-            raise RuntimeError(f"{error}\n{source}") from None
-        pending = list(matching_pending_notes(table, query))
-        if not matches:
-            if pending:
-                for number, detail in pending:
-                    print(f"待核  {detail}\n{source}#L{number}", file=sys.stderr)
-            else:
-                print(f"入口表未登记该名称。\n{source}", file=sys.stderr)
-            return 1
-        if len(matches) > 1:
-            print("该名称对应多条入口。请用其中更具体的登记名查询。", file=sys.stderr)
-            for number, _, entry in matches:
-                print(f"{entry['说法']}  {source}#L{number}", file=sys.stderr)
-            return 1
-
-        number, heading, entry = matches[0]
-        print(f"状态  {heading}")
-        for key, value in entry.items():
-            if key != "说法" and value:
-                print(f"{key}  {value}")
-        print(f"来源  {source}#L{number}")
-        for number, detail in pending:
-            print(f"待核  {detail}\n{source}#L{number}")
+        commit, table = read_table(path)
+        source = f"{SOURCE}/{commit}/{path}"
+        print(source, file=sys.stderr)
+        print(table, end="")
         return 0
     except FileNotFoundError:
         print("当前环境找不到 Git，无法查询入口表。", file=sys.stderr)
