@@ -1604,6 +1604,84 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
         self.assertIn("使用缓存于", p_cached.stderr)
 
+    def test_user_approval_must_name_target_model(self):
+        expected_msg = (
+            "这句话没有点名 suige/gpt-6.3-astra（型号名、系列名或登记别名），不算同意；"
+            "请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。"
+        )
+        # 1. Generic approval without model name -> rejected, zero chat HTTP requests
+        for generic in (
+            "想找个更厉害的模型",
+            "我同意",
+            "用 suige 跑一下",
+            "用 gpt 复核",
+            "astronomy",
+        ):
+            p = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", generic)
+            self.assertEqual(p.returncode, 2, f"expected exit 2 for {generic!r}: {p.stderr}")
+            self.assertIn(expected_msg, p.stderr)
+            self.assertIn("--user-approval", p.stderr)
+            self.assertNotIn("ask_first 已放行", p.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        # 2. Approval naming another model (opus) while calling astra -> rejected, zero chat HTTP requests
+        p_wrong = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "同意用 opus 复核")
+        self.assertEqual(p_wrong.returncode, 2, p_wrong.stderr)
+        self.assertIn(expected_msg, p_wrong.stderr)
+        self.assertNotIn("ask_first 已放行", p_wrong.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        # 3. Approval naming astra (ASCII adjacent to Chinese, uppercase, separator variant, full ID) -> allowed
+        for good in (
+            "同意用astra",
+            "能不能用astra？",
+            "用 ASTRA",
+            "用 gpt 6.3 astra 复核",
+            "用 suige/gpt-6.3-astra",
+            "问：能不能用 astra？答：同意",
+        ):
+            p_ok = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", good, "--dry-run")
+            self.assertEqual(p_ok.returncode, 0, f"expected exit 0 for {good!r}: {p_ok.stderr}")
+            self.assertIn("ask_first 已放行", p_ok.stderr)
+
+        # 4. Family extraction still works even when model entry has empty aliases (e.g., yf/claude-opus-4-6)
+        payload = _sample_models_payload()
+        for item in payload["data"]:
+            if item["id"] == "yf/claude-opus-4-6":
+                item["aliases"] = []
+        payload["data"].append({
+            "id": "gemini4-carbon-ask",
+            "aliases": ["碳", "gemini", "gemini web"],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "ok",
+            "usage_policy": {"billing": "paid", "use": "ask_first"},
+            "endpoints": ["chat"],
+        })
+        self.mock.models_payload = payload
+
+        for bad_opus in ("octopus", "用 opuscule"):
+            p_opus_bad = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", bad_opus)
+            self.assertEqual(p_opus_bad.returncode, 2, f"expected exit 2 for {bad_opus!r}: {p_opus_bad.stderr}")
+            self.assertNotIn("ask_first 已放行", p_opus_bad.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        for good_opus in ("同意用opus", "用 opus4.6"):
+            p_opus_ok = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", good_opus, "--dry-run")
+            self.assertEqual(p_opus_ok.returncode, 0, f"expected exit 0 for {good_opus!r}: {p_opus_ok.stderr}")
+            self.assertIn("ask_first 已放行", p_opus_ok.stderr)
+
+        # Non-ASCII alias works via substring match, while generic alias "gemini"/"gemini web" is filtered out
+        for bad_gem in ("用 gemini", "用 gemini web"):
+            p_gem_bad = self.run_llm("--model", "gemini4-carbon-ask", "--user-approval", bad_gem)
+            self.assertEqual(p_gem_bad.returncode, 2, f"expected exit 2 for {bad_gem!r}: {p_gem_bad.stderr}")
+            self.assertNotIn("ask_first 已放行", p_gem_bad.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        p_gem_ok = self.run_llm("--model", "gemini4-carbon-ask", "--user-approval", "同意用碳复核", "--dry-run")
+        self.assertEqual(p_gem_ok.returncode, 0, p_gem_ok.stderr)
+        self.assertIn("ask_first 已放行", p_gem_ok.stderr)
+
     def test_all_failed_emits_stop_ask_hint(self):
         p = self.run_llm("--model", "boyue/gpt-6-luna", "--attempts", "1")
         self.assertEqual(p.returncode, 1)
@@ -1653,6 +1731,21 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
                 with self.subTest(tool=tool, model=model):
                     proc = self.run_hook({"tool_name": tool, "tool_input": {"model": model}, "transcript_path": tp})
                     self.assert_denied(proc, model)
+
+    def test_generic_approval_or_other_model_named_stays_denied(self):
+        for text in ("想找个更厉害的模型", "我同意"):
+            tp = self.make_transcript([
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": text}},
+            ])
+            with self.subTest(text=text):
+                self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp}), "astra")
+                self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}), "opus")
+
+        tp_other = self.make_transcript([
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus 复核"}},
+        ])
+        self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_other}))
+        self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp_other}), "astra")
 
     def test_user_explicitly_named_opus_allowed(self):
         tp = self.make_transcript([

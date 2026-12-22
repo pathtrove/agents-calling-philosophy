@@ -12,7 +12,7 @@
 - 发请求前会对照实时或缓存的 `GET <CPA_BASE>/tools-status/models` 执行门禁（退出码 2）：
   - `ag/*` / `cpa-ag` 或 `usage_policy.use == "not_allowed"`：硬禁（附 `--user-approval` 也拒绝）。
   - 命中 `retired[]`：硬禁并报替代项（禁止静默替换）。
-  - `usage_policy.use == "ask_first"`、未单列的受控前缀（`yf/*`、`wb/*`、`suige/*`、`fh/*`、`zzz/*`、`auto-interactive/*`、`auto-batch/*`）、或未写全通道/模型 ID 的高价裸名（`opus`、`sonnet`、`fable`、`astra`、`luna`、`sol` 等）：必须附 `--user-approval "<用户原话>"` 才放行。
+  - `usage_policy.use == "ask_first"`、未单列的受控前缀（`yf/*`、`wb/*`、`suige/*`、`fh/*`、`zzz/*`、`auto-interactive/*`、`auto-batch/*`）、或未写全通道/模型 ID 的高价裸名（`opus`、`sonnet`、`fable`、`astra`、`luna`、`sol` 等）：必须附 `--user-approval "<用户原话>"` 才放行，且原话须点名目标模型（型号名、系列名或登记别名，不含仅通道前缀或 `claude`/`gpt`/`gemini`/`flash` 等泛称）；若用户只答“同意”，请把点名型号的提问与回答一并传入。
   - 若实时 `/tools-status/models` 与本地缓存**均不可用**，对上述受控前缀、受控通道与高价裸名执行 **fail-closed** 拦截。
 - 对 127.0.0.1、localhost、::1 的请求不走环境代理。
 

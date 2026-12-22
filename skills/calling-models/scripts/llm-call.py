@@ -172,6 +172,21 @@ _BARE_HIGH_COST_RE = re.compile(
 _STOP_ASK_FAIL_HINT = (
     '提示：当前免问通道调用失败；若其余免问通道也均不通，请直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要继续轮番空试。'
 )
+_CHANNEL_PREFIX_NAMES = {
+    p.rstrip('/') for p in _GATED_MODEL_PREFIXES
+} | {'boyue', 'pj-lab', 'pjlab', 'auto-free', 'ag'}
+_GENERIC_MODEL_TOKENS = _CHANNEL_PREFIX_NAMES | {
+    'claude', 'gpt', 'gemini', 'flash', 'pro', 'ultra', 'auto', 'web',
+    'gemini web', 'gemini-web', '网页 gemini',
+    'chat', 'model', 'default', 'fast', 'mini', 'lite', 'nano', 'next',
+    'low', 'medium', 'high', 'xhigh', 'max', 'tiered',
+}
+_KNOWN_FAMILY_TOKENS = (
+    'opus', 'sonnet', 'fable', 'haiku',
+    'astra', 'luna', 'sol',
+    'neon', 'carbon', 'helium', 'hydrogen', 'argon',
+    'deepseek', 'glm', 'grok', 'kimi', 'qwen',
+)
 
 
 def _effective_local_dir(explicit_dir=None):
@@ -197,14 +212,80 @@ def _retired_msg(entry):
     return '已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。'
 
 
-def _block_ask_first(model, channel_label, reason, user_approval):
+def _is_generic_approval_token(token):
+    norm = _normalize_key(token)
+    if not norm or norm in _GENERIC_MODEL_TOKENS:
+        return True
+    if re.fullmatch(r'[\x00-\x7f]+', norm) and len(norm) < 2:
+        return True
+    return False
+
+
+def _model_approval_candidates(model, aliases=None):
+    cands = set()
+    m = (model or '').strip()
+    if not m:
+        return cands
+    m_norm = _normalize_key(m)
+    if m_norm:
+        cands.add(m_norm)
+    stripped = m.rsplit('/', 1)[-1].strip()
+    stripped_norm = _normalize_key(stripped)
+    if stripped_norm and not _is_generic_approval_token(stripped_norm):
+        cands.add(stripped_norm)
+    for fam in _KNOWN_FAMILY_TOKENS:
+        if re.search(rf'(?<![a-z0-9]){re.escape(fam)}(?![a-z])', stripped_norm, re.I | re.ASCII):
+            cands.add(fam)
+    for alias in (aliases if isinstance(aliases, list) else []):
+        if not isinstance(alias, str):
+            continue
+        a_norm = _normalize_key(alias)
+        if not _is_generic_approval_token(a_norm):
+            cands.add(a_norm)
+        if '/' in alias:
+            a_stripped = _normalize_key(alias.rsplit('/', 1)[-1])
+            if not _is_generic_approval_token(a_stripped):
+                cands.add(a_stripped)
+    return cands
+
+
+def _approval_names_model(approval, model, aliases=None):
+    text = _normalize_key(approval)
+    if not text:
+        return False
+    for tok in _model_approval_candidates(model, aliases=aliases):
+        if re.fullmatch(r'[\x00-\x7f]+', tok):
+            parts = [re.escape(p) for p in re.split(r'[\s_-]+', tok) if p]
+            if not parts:
+                continue
+            trail = r'(?![a-z])' if tok[-1].isalpha() else r'(?![a-z0-9])'
+            pat = r'(?<![a-z0-9])' + r'[\s_-]+'.join(parts) + trail
+            if re.search(pat, text, re.I | re.ASCII):
+                return True
+        else:
+            if tok in text:
+                return True
+    return False
+
+
+def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
     approval = (user_approval or '').strip()
     if len(approval) < 2:
         print(
             '[已拦截] 模型 %s（通道 %s）须先征得用户同意或由用户点名（原因：%s）。'
             '请先停下来向用户说明情况并询问是否同意，不要继续轮番试其他通道；'
-            '用户同意或点名后请附 --user-approval "<用户原话>" 重新执行。'
+            '用户同意或点名后请附 --user-approval "<用户原话>" 重新执行'
+            '（须包含该型号的型号名、系列名或登记别名；若用户只答“同意”，请把点名型号的提问和回答一起传入）。'
             % (model, channel_label, reason),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not _approval_names_model(approval, model, aliases=aliases):
+        print(
+            '[已拦截] 这句话没有点名 %s（型号名、系列名或登记别名），不算同意；'
+            '请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。'
+            '（若用户是在回答一个点明了该型号的问题，如“能不能用该型号？”→“同意”，请把提问和回答一起放进 --user-approval。）'
+            % model,
             file=sys.stderr,
         )
         sys.exit(2)
@@ -323,16 +404,19 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
                     file=sys.stderr,
                 )
                 sys.exit(2)
+            matched_aliases = list(matched.get('aliases') or []) if isinstance(matched.get('aliases'), list) else []
+            if isinstance(matched.get('id'), str) and matched['id'].strip():
+                matched_aliases.append(matched['id'].strip())
             if use == 'ask_first':
                 reason = matched.get('note') or '/tools-status/models 标记 usage_policy.use=ask_first'
-                _block_ask_first(m, channel_label, reason, user_approval)
+                _block_ask_first(m, channel_label, reason, user_approval, aliases=matched_aliases)
                 return
             if use == 'direct':
                 if is_bare_high and _normalize_key(matched.get('id') or '') != key:
-                    _block_ask_first(m, channel_label, '未写全通道/模型 ID 的高价裸名，须先征得用户同意', user_approval)
+                    _block_ask_first(m, channel_label, '未写全通道/模型 ID 的高价裸名，须先征得用户同意', user_approval, aliases=matched_aliases)
                     return
                 if api_low in _ASK_FIRST_APIS:
-                    _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
+                    _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval, aliases=matched_aliases)
                     return
                 return
 
@@ -675,7 +759,7 @@ def main():
     p.add_argument('--stop-after-failures', type=int, default=10,
                    help='stop starting new requests after this many consecutive failed items (default 10)')
     p.add_argument('--user-approval', default=None,
-                   help='verbatim user quote naming or approving an ask_first model')
+                   help='verbatim user quote naming the ask_first model (model id, stripped name, family, or registered alias); if the user only replied "同意", pass both the question and answer together')
     p.add_argument('--local-dir', default=None,
                    help='optional override directory containing api-routes.tsv (or set AGENTS_LOCAL_ROOT)')
     p.add_argument('--dry-run', action='store_true', help='print the first request body and counts; no calls')
