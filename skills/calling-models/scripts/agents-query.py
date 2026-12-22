@@ -934,11 +934,234 @@ def render_entries_markdown(targets_data, route_rows):
 
     return "\n".join(lines).rstrip("\n") + "\n"
 
-def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
-    """Resolve a target by id, alias, or family and enrich it from api-routes.tsv."""
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise RuntimeError("--timeout must be a positive finite number")
-    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
+_FALLBACK_STOP_ASK_LINE = "兜底：若上述免问通道均不通，直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要轮番空试。"
+_LIVE_STATUS_URL = "http://127.0.0.1:8317/tools-status/models"
+
+_PURPOSE_PATTERNS = (
+    ("overview", re.compile(r"(哪些能用|什么能用|模型列表|可用模型|入口表|清单|\bgateway\b|\bavailable\b|\blist\b)", re.I)),
+    ("strong_review", re.compile(r"(强模型|比.*强|更强|复核|审查|深.{0,2}推理|深度分析|\breview\b|\bstrong\b)", re.I)),
+    ("vision", re.compile(r"(看图|识图|读图|图片|视觉|多模态|\bvision\b|\bimage\b)", re.I)),
+    ("judge", re.compile(r"(批量判定|判定|分类|打分|筛查|\bjudge\b|\bnoul\b|\bchoice\b|\bscore\b)", re.I)),
+    ("pdf_parse", re.compile(r"(pdf|论文解析|文档解析|解析|\bparse\b)", re.I)),
+    ("coding_cheap", re.compile(r"(写代码|看代码|代码|便宜|廉价|杂事|低成本|免费|省钱|\bcheap\b|\bfree\b|\bcoding\b)", re.I)),
+)
+
+_PURPOSE_SPECS = {
+    "strong_review": {
+        "title": "强模型 / 复核 / 深度推理",
+        "direct": ("gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash"),
+        "ask_first": ("gpt-6.3-astra", "claude-opus", "claude-fable", "claude-sonnet"),
+    },
+    "vision": {
+        "title": "看图 / 多模态",
+        "direct": ("gemini4-h", "gemini4-carbon", "jev", "pj-lab/glm-5.3-flash"),
+        "ask_first": ("gpt-6.3-astra", "claude-opus", "claude-sonnet"),
+    },
+    "judge": {
+        "title": "批量判定 / 分类 / 打分",
+        "direct": ("jev",),
+        "ask_first": (),
+    },
+    "pdf_parse": {
+        "title": "PDF / 文档解析",
+        "direct": ("mineru", "oxr"),
+        "ask_first": (),
+    },
+    "coding_cheap": {
+        "title": "写代码 / 便宜子代理 / 免费低成本",
+        "direct": ("codex", "ag/gemini-helium", "auto-free/deepseek-flash", "yf/deepseek-flash"),
+        "ask_first": (),
+    },
+}
+
+_PURPOSE_TAGS = {
+    "gemini4-carbon": "免费网页深度推理",
+    "gemini4-h": "免费网页看图",
+    "boyue/gpt-6-luna": "已授权收费",
+    "yf/deepseek-flash": "已授权收费",
+    "auto-free/deepseek-flash": "免费",
+    "jev": "免费 d3-ultra",
+    "mineru": "免费",
+    "oxr": "免费",
+    "pj-lab/glm-5.3-flash": "免费能读图；勿用 wb/glm-5.3-flash，看不到图",
+    "codex": "默认 gpt-6-luna/max",
+    "ag/gemini-helium": "原生 agy-min，禁直调 API",
+}
+
+
+def _match_purpose(name):
+    raw = unicodedata.normalize("NFKC", name or "").strip()
+    if not raw:
+        return None
+    for key, pattern in _PURPOSE_PATTERNS:
+        if pattern.search(raw):
+            return key
+    return None
+
+
+def _short_source_label(source_str):
+    if not source_str:
+        return "targets.json"
+    m = re.search(r"/blob/([0-9a-f]{7,40})/", source_str)
+    if m:
+        return f"agents-local@{m.group(1)[:7]}"
+    p = Path(source_str)
+    if p.name:
+        return f"{p.parent.name}/{p.name}" if p.parent.name else p.name
+    return source_str
+
+
+def _bare_cmd(target):
+    invoke = str(target.get("invoke") or "").strip()
+    if not invoke:
+        return ""
+    tid = target.get("id") or ""
+    if tid == "codex":
+        m = re.search(r"(codex exec\b[^；]+)", invoke)
+        cmd = m.group(1).strip() if m else invoke.split("；", 1)[0].strip()
+    else:
+        cmd = invoke.split("（", 1)[0].split("；", 1)[0].strip()
+    cmd = re.sub(r"(?:/[A-Za-z0-9._-]+)+/(?=(?:cpa-gemini|llm-call\.py|tool-call\.py|codex|agy-min)\b)", "", cmd)
+    cmd = cmd.replace("--in <jsonl>", "--in <in.jsonl>").replace("--out <jsonl>", "--out <out.jsonl>")
+    if cmd.startswith("llm-call.py") and "--in " not in cmd:
+        cmd += " --in <in.jsonl> --out <out.jsonl>"
+    return cmd
+
+
+def _purpose_tag(tid, target, purpose):
+    if tid == "gemini4-carbon" and purpose == "vision":
+        return "免费网页看图"
+    if tid == "jev":
+        sc = target.get("suggested_concurrency")
+        if purpose == "judge":
+            return f"免费双 H100，建议并发 {sc}" if sc is not None else "免费双 H100"
+        return "免费 d3-ultra，支持 image 判定"
+    if tid in ("mineru", "oxr"):
+        sc = target.get("suggested_concurrency")
+        return f"免费，建议并发 {sc}" if sc is not None else "免费"
+    return _PURPOSE_TAGS.get(tid, "")
+
+
+def _fetch_live_status_line(timeout=1.5):
+    if os.environ.get("AGENTS_DISABLE_LIVE_STATUS") == "1":
+        return "- 实时健康(8317)：已跳过"
+    _, payload, err = fetch_live_json(_LIVE_STATUS_URL, token=None, timeout=timeout)
+    if err is not None:
+        return f"- 实时健康(8317)：暂不可达（{_short_note(err, 60)}）"
+    models = extract_models_list(payload)
+    if models is None:
+        return "- 实时健康(8317)：返回格式异常"
+    ok_count = 0
+    degraded = []
+    other = []
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        st = str(item.get("status") or "").strip().lower()
+        mid = str(item.get("id") or "?")
+        if st == "ok":
+            ok_count += 1
+        elif st == "degraded":
+            degraded.append(mid)
+        else:
+            other.append(f"{mid}:{st or '?'}")
+    parts = [f"ok {ok_count}"]
+    if degraded:
+        shown = ", ".join(degraded[:3]) + (f" 等{len(degraded)}个" if len(degraded) > 3 else "")
+        parts.append(f"degraded {len(degraded)}（{shown}）")
+    if other:
+        shown = ", ".join(other[:2]) + (f" 等{len(other)}个" if len(other) > 2 else "")
+        parts.append(f"异常 {len(other)}（{shown}）")
+    return "- 实时健康(8317)：" + " / ".join(parts)
+
+
+def _format_purpose_output(purpose, targets_data, source_str):
+    by_id = _targets_by_id(targets_data)
+    avail = {tid: t for tid, t in by_id.items() if t.get("state") == "available"}
+    src = _short_source_label(source_str)
+
+    if purpose == "overview":
+        def pick_free(ids):
+            return [tid for tid in ids if tid in avail and not avail[tid].get("ask_first")]
+
+        def pick_ask(ids):
+            return [tid for tid in ids if tid in avail and avail[tid].get("ask_first")]
+
+        sr = pick_free(("gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash"))
+        vis = pick_free(("gemini4-h", "gemini4-carbon", "jev", "pj-lab/glm-5.3-flash"))
+        jdg = pick_free(("jev",))
+        pdf = pick_free(("mineru", "oxr"))
+        cod = pick_free(("codex", "ag/gemini-helium", "auto-free/deepseek-flash", "yf/deepseek-flash"))
+        ask_list = pick_ask((
+            "gpt-6.3-astra", "claude-opus", "claude-fable", "claude-sonnet",
+            "gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash", "pj-lab/glm-5.3-flash",
+        ))
+        vela_note = "；vela 已下线" if by_id.get("vela", {}).get("state") == "unavailable" else ""
+        jdg_sc = avail["jev"].get("suggested_concurrency") if "jev" in avail else None
+        jdg_txt = f"jev（tool-call.py jev --model d3-ultra{f'，并发 {jdg_sc}' if jdg_sc is not None else ''}{vela_note}）" if jdg else f"无可用免问入口{vela_note}"
+        pdf_parts = [f"{tid}（并发 {avail[tid]['suggested_concurrency']}）" if avail[tid].get("suggested_concurrency") is not None else tid for tid in pdf]
+        cod_parts = []
+        for tid in cod:
+            if tid == "codex":
+                cod_parts.append("codex（codex exec -m gpt-6-luna）")
+            elif tid == "ag/gemini-helium":
+                cod_parts.append("ag/gemini-helium（agy-min）")
+            else:
+                cod_parts.append(tid)
+        cod_parts.append("Claude 原生 haiku")
+        lines = [
+            f"可用入口总览（来源：{src}；细分查 agents-query.py ask <用途>）",
+            f"- 强模型/复核（免问）：{'、'.join(sr) or '无'}（cpa-gemini / llm-call.py）",
+            f"- 看图（免问）：{'、'.join(vis) or '无'}（cpa-gemini / tool-call.py / llm-call.py）",
+            f"- 批量判定（免问）：{jdg_txt}",
+            f"- PDF/文档解析（免问）：{'、'.join(pdf_parts) or '无'}（tool-call.py）",
+            f"- 写代码/便宜（免问）：{'、'.join(cod_parts)}",
+            f"- 须先问用户（默认拦截，含原生子代理）：{'、'.join(ask_list) or '无'}",
+            _fetch_live_status_line(timeout=1.5),
+            _FALLBACK_STOP_ASK_LINE,
+        ]
+        return "\n".join(lines[:10])
+
+    spec = _PURPOSE_SPECS[purpose]
+    direct_items = []
+    ask_items = []
+    for tid in spec["direct"]:
+        t = avail.get(tid)
+        if t is None:
+            continue
+        if t.get("ask_first"):
+            ask_items.append(tid)
+        else:
+            direct_items.append((tid, t))
+    for tid in spec["ask_first"]:
+        t = avail.get(tid)
+        if t is not None and t.get("ask_first") and tid not in ask_items:
+            ask_items.append(tid)
+
+    lines = [f"用途：{spec['title']}（来源：{src}）", "可直接用（免问）："]
+    if purpose == "vision" and "gemini4-h" in [k for k, _ in direct_items] and "gemini4-carbon" in [k for k, _ in direct_items]:
+        h_cmd = _bare_cmd(avail["gemini4-h"])
+        lines.append(f"- gemini4-h / gemini4-carbon（免费网页看图）：{h_cmd}")
+        direct_items = [(k, v) for k, v in direct_items if k not in ("gemini4-h", "gemini4-carbon")]
+    for tid, t in direct_items:
+        tag = _purpose_tag(tid, t, purpose)
+        cmd = _bare_cmd(t)
+        label = f"{tid}（{tag}）" if tag else tid
+        lines.append(f"- {label}：{cmd}" if cmd else f"- {label}")
+    if purpose == "coding_cheap":
+        lines.append("- Claude 原生 haiku 子代理（免问；API yf/claude-haiku-* 及原生 opus/fable/sonnet 须先问）")
+    if len(lines) == 2:
+        lines.append("- （当前 targets.json 无可用免问入口）")
+
+    if purpose == "judge" and by_id.get("vela", {}).get("state") == "unavailable":
+        lines.append("提示：vela 已下线不可静默替换；通用大模型须先问用户，不可擅自顶替。")
+    if ask_items:
+        lines.append(f"须先问用户（未问严禁调用，含宿主原生子代理；llm-call.py 默认拦截）：{'、'.join(ask_items)}。")
+    lines.append(_FALLBACK_STOP_ASK_LINE)
+    return "\n".join(lines[:10])
+
+
+def _resolve_with_bundle(name, targets_data, route_rows, source_str, *, live=False, timeout=DEFAULT_LIVE_TIMEOUT):
     routes_by_id = _routes_index(route_rows)
     query = normalize(name)
 
@@ -993,6 +1216,24 @@ def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFA
         if live_info is not None:
             resolved["live"] = live_info
     return _compact_dict(resolved)
+
+
+def ask_target_or_purpose(name, *, source=None, refresh=False, local_root=None):
+    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
+    result = _resolve_with_bundle(name, targets_data, route_rows, source_str)
+    if result.get("status") == "not_found":
+        purpose = _match_purpose(name)
+        if purpose is not None:
+            return _format_purpose_output(purpose, targets_data, source_str), 0
+    return _format_ask_result(name, result)
+
+
+def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
+    """Resolve a target by id, alias, or family and enrich it from api-routes.tsv."""
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise RuntimeError("--timeout must be a positive finite number")
+    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
+    return _resolve_with_bundle(name, targets_data, route_rows, source_str, live=live, timeout=timeout)
 
 
 def _format_resolved_text(resolved):
@@ -1292,8 +1533,7 @@ def main():
         if args.command == "render-entries":
             return _run_render_entries(args)
         if args.command == "ask":
-            result = resolve_target(args.name, source=args.source, refresh=args.refresh)
-            text, rc = _format_ask_result(args.name, result)
+            text, rc = ask_target_or_purpose(args.name, source=args.source, refresh=args.refresh)
             print(text, file=(sys.stdout if rc == 0 else sys.stderr))
             return rc
 

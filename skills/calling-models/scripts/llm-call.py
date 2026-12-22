@@ -93,12 +93,31 @@ def _routes():
     return module
 
 
-def resolve_route(api):
-    _, creds = data_paths()
+def _load_route_rows(local_dir):
+    r = _routes()
+    if local_dir:
+        path = os.path.join(local_dir, 'api-routes.tsv')
+        try:
+            with open(path, 'rb') as fh:
+                text = fh.read().decode('utf-8')
+        except FileNotFoundError:
+            if os.path.lexists(path):
+                die('route registry is not readable: %s (link target missing)' % path)
+            die('route registry is missing: %s' % path)
+        except (OSError, UnicodeDecodeError) as e:
+            die('route registry is not readable: %s (%s)' % (path, type(e).__name__))
+        rows = r.parse(text)
+        if not r.usable(rows):
+            die('route registry has no data row or a row without the 7 required columns: %s' % path)
+        return rows, None
     try:
-        rows, note = _routes().route_rows(os.path.dirname(os.path.realpath(__file__)))
+        return r.route_rows(os.path.dirname(os.path.realpath(__file__)))
     except RuntimeError as e:
         die(str(e))
+
+
+def resolve_route_meta(api, local_dir=None):
+    rows, note = _load_route_rows(local_dir)
     if note:
         print('llm-call: ' + note, file=sys.stderr)
     rows = [r for r in rows if r and r[0] == api]
@@ -107,9 +126,190 @@ def resolve_route(api):
     _, base, wire, cred, _, auth, state = rows[0][:7]
     if base == '-' or auth != 'bearer' or state == 'unavailable':
         die('route %s has no usable direct bearer endpoint (state=%s)' % (api, state))
+    notes = rows[0][7] if len(rows[0]) > 7 else ''
     # Cost and availability live in the route notes; surface them on every run.
-    print('llm-call: route %s (%s): %s' % (api, state, rows[0][7] if len(rows[0]) > 7 else ''), file=sys.stderr)
+    print('llm-call: route %s (%s): %s' % (api, state, notes), file=sys.stderr)
+    return base, wire, cred, notes
+
+
+def resolve_route(api, local_dir=None):
+    _, creds = data_paths()
+    base, wire, cred, _ = resolve_route_meta(api, local_dir=local_dir)
     return base, wire, read_credential(creds, cred)
+_CONTROLLED_MODEL_PREFIXES = (
+    'ag/', 'yf/', 'wb/', 'suige/', 'fh/', 'zzz/',
+    'auto-interactive/', 'auto-batch/', 'boyue/', 'pj-lab/', 'auto-free/',
+)
+_ASK_FIRST_APIS = {'cpa-suige', 'cpa-fh', 'cpa-zzz', 'cpa-auto-interactive', 'cpa-auto-batch'}
+_DIRECT_APIS = {'cpa-boyue', 'cpa-pjlab', 'cpa-auto-free'}
+_ROUTE_ASK_RE = re.compile(
+    r'(先问|ask_first|须文浩点名|未授权|requires\s+wenhao\s+approval|require\s+asking\s+wenhao)',
+    re.I,
+)
+_STOP_ASK_FAIL_HINT = (
+    '提示：当前免问通道调用失败；若其余免问通道也均不通，请直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要继续轮番空试。'
+)
+
+
+def _effective_local_dir(explicit_dir=None):
+    if explicit_dir and str(explicit_dir).strip():
+        return str(explicit_dir).strip()
+    env_dir = os.environ.get('AGENTS_LOCAL_DIR', '').strip()
+    if env_dir:
+        return env_dir
+    return _routes().local_override_dir()
+
+
+def _normalize_key(text):
+    import unicodedata
+    s = unicodedata.normalize('NFKC', text or '').strip()
+    s = s.strip("`\"'“”‘’「」『』（）()")
+    return re.sub(r'\s+', ' ', s).casefold()
+
+
+def _agents_query():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'agents_query_for_policy',
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), 'agents-query.py'),
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_targets_for_policy(local_dir, allow_remote_fetch):
+    if local_dir:
+        path = os.path.join(local_dir, 'targets.json')
+        try:
+            with open(path, encoding='utf-8') as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
+        except (OSError, ValueError):
+            return None
+    r = _routes()
+    try:
+        aq = _agents_query()
+        cache_file = aq.targets_cache_path(r)
+        rec, _ = aq._read_targets_cache(r, cache_file)
+        if rec is not None:
+            now = time.time()
+            if 0 <= now - rec['fetched_at'] < r.CACHE_TTL or not allow_remote_fetch:
+                data = json.loads(rec['targets_text'])
+                return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
+        if allow_remote_fetch:
+            data, _, _ = aq.load_targets_data(source='remote')
+            return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
+    except Exception:
+        return None
+    return None
+
+
+def _retired_msg(target):
+    rep = target.get('replacement')
+    if isinstance(rep, str) and rep.strip():
+        return '已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 %s，不要自己换。' % rep.strip()
+    return '已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。'
+
+
+def _block_ask_first(model, channel_label, reason, user_approval):
+    approval = (user_approval or '').strip()
+    if len(approval) < 2:
+        print(
+            '[已拦截] 模型 %s（通道 %s）须先征得用户同意或由用户点名（原因：%s）。'
+            '请先停下来向用户说明情况并询问是否同意，不要继续轮番试其他通道；'
+            '用户同意或点名后请附 --user-approval "<用户原话>" 重新执行。'
+            % (model, channel_label, reason),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    print('[ask_first 已放行] user-approval: %s' % approval, file=sys.stderr)
+
+
+def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label):
+    m = (model or '').strip()
+    m_low = m.casefold()
+    api_id = (api or '').strip()
+    api_low = api_id.casefold()
+
+    if m_low.startswith('ag/') or api_low == 'cpa-ag':
+        print(
+            '[已拦截] 模型 %s（通道 %s）不允许直接调 API（账号安全限制，仅限原生 agy/agy-min 客户端）。'
+            % (m, channel_label),
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    allow_remote = bool(api_id) or m_low.startswith(_CONTROLLED_MODEL_PREFIXES)
+    targets_data = _load_targets_for_policy(local_dir, allow_remote_fetch=allow_remote)
+    matched = None
+    if targets_data is not None:
+        key = _normalize_key(m)
+        for target in targets_data.get('targets') or []:
+            if not isinstance(target, dict):
+                continue
+            cand_keys = set()
+            for field in (target.get('id'), target.get('model')):
+                if isinstance(field, str) and field.strip():
+                    cand_keys.add(_normalize_key(field))
+            for alias in target.get('aliases') or []:
+                if isinstance(alias, str) and alias.strip():
+                    cand_keys.add(_normalize_key(alias))
+            if key and key in cand_keys:
+                matched = target
+                break
+
+    if matched is not None:
+        if matched.get('state') == 'unavailable':
+            print(
+                '[已拦截] 模型 %s（通道 %s）%s' % (m, channel_label, _retired_msg(matched)),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if matched.get('ask_first'):
+            reason = matched.get('ask_first_reason') or matched.get('reason') or 'targets.json 标记须先问用户'
+            _block_ask_first(m, channel_label, reason, user_approval)
+            return
+        if api_low in _ASK_FIRST_APIS:
+            _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
+            return
+        if api_low == 'cpa-yf' and m_low != 'yf/deepseek-flash':
+            _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
+            return
+        if api_low == 'cpa-wb' and 'deepseek-' not in m_low:
+            _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
+            return
+        return
+
+    # Prefix and route-notes fallback for unlisted models
+    if m_low.startswith('yf/'):
+        if m_low == 'yf/deepseek-flash':
+            return
+        _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
+        return
+    if m_low.startswith('wb/'):
+        if m_low.startswith('wb/deepseek-'):
+            return
+        _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
+        return
+    if m_low.startswith(('suige/', 'fh/', 'zzz/', 'auto-interactive/', 'auto-batch/')):
+        _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
+        return
+    if m_low.startswith(('boyue/', 'pj-lab/', 'auto-free/')) and api_low not in _ASK_FIRST_APIS:
+        return
+    if api_low in _ASK_FIRST_APIS:
+        _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
+        return
+    if api_low == 'cpa-yf' and m_low != 'yf/deepseek-flash':
+        _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
+        return
+    if api_low == 'cpa-wb' and 'deepseek-' not in m_low:
+        _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
+        return
+    if api_id and api_low not in _DIRECT_APIS and route_notes and _ROUTE_ASK_RE.search(route_notes):
+        _block_ask_first(m, channel_label, '路由备注标明须先问用户', user_approval)
+        return
+
 
 
 def read_credential(path, name):
@@ -435,6 +635,10 @@ def main():
                    help='resends on the same route after a thinking runaway (default 1)')
     p.add_argument('--stop-after-failures', type=int, default=10,
                    help='stop starting new requests after this many consecutive failed items (default 10)')
+    p.add_argument('--user-approval', default=None,
+                   help='verbatim user quote naming or approving an ask_first model')
+    p.add_argument('--local-dir', default=None,
+                   help='directory containing local targets.json and api-routes.tsv (or set AGENTS_LOCAL_DIR)')
     p.add_argument('--dry-run', action='store_true', help='print the first request body and counts; no calls')
     a = p.parse_args()
 
@@ -449,8 +653,11 @@ def main():
             params[k] = v
     a.param = params
 
+    local_dir = _effective_local_dir(a.local_dir)
+    route_notes = ''
+    pending_cred = None
     if a.api:
-        base, wire, key = resolve_route(a.api)
+        base, wire, pending_cred, route_notes = resolve_route_meta(a.api, local_dir=local_dir)
         a.protocol = a.protocol or ('messages' if wire == 'anthropic-messages' else 'chat')
     else:
         if not a.key_env or not os.environ.get(a.key_env):
@@ -473,6 +680,10 @@ def main():
         die('base URL is not a valid URL (scheme://host[:port]/path)')
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         die('base URL is not a valid URL (scheme://host[:port]/path)')
+    check_model_policy(a.model, a.api, route_notes, local_dir, a.user_approval, a.api or base)
+    if a.api:
+        _, creds = data_paths()
+        key = read_credential(creds, pending_cred)
     url = base + ('/chat/completions' if a.protocol == 'chat' else '/messages')
     headers = {'Content-Type': 'application/json'}
     if a.protocol == 'chat':
@@ -570,6 +781,8 @@ def main():
     if stop.is_set():
         print('llm-call: stopped after %d consecutive failures; rerun the same command to resume' % a.stop_after_failures,
               file=sys.stderr)
+    if state['ok'] == 0 and state['fail'] > 0:
+        print(_STOP_ASK_FAIL_HINT, file=sys.stderr)
     return 0 if state['fail'] == 0 and skipped == 0 else 1
 
 
