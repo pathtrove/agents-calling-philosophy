@@ -33,7 +33,7 @@ grok plugin install agents --trust
 
 ## 查询调用入口
 
-调用插件工具 `agents_ask`，传入 `{"name":"gemini-4-neon"}`。查询直接读取私有仓库 `DearCaat/agents-local` 的当前入口表。参见[用法与认证](skills/calling-models/references/agents-query.md)。
+调用插件工具 `agents_ask`，传入 `{"name":"gemini-4-neon"}`；也支持按用途查询（如 `强模型 复核`、`看图`、`批量判定`、`现在哪些能用`）。查询直接读取私有仓库 `DearCaat/agents-local` 的当前入口表。参见[用法与认证](skills/calling-models/references/agents-query.md)。
 
 ## 配置调用客户端的本机数据
 
@@ -101,6 +101,7 @@ codex plugin add agents@agents-calling-philosophy
 | 客户端脚本（`scripts/*.py`） | 依安装方式而定 | 同目录直接改写脚本时，下次 `python3` 调用即加载最新代码；但插件按版本更新到新缓存目录时，已启动的长会话仍指向旧目录，需重载或重开会话。 |
 | MCP 进程与配置（`agents-mcp.py`、`.mcp.json` / `.codex-mcp.json` / `mcp_config.json`） | 冷生效 | MCP server 在会话初始化时常驻启动，长会话内不会重启；配置变更或脚本更新需重载插件或重开会话（其内部 `tools/call` 子进程仍每次读最新远端入口表）。 |
 | 技能正文与触发描述（`SKILL.md`、`references/*.md`） | 冷生效（按安全口径） | `SKILL.md` 的 `name`/`description` 在会话启动时注入上下文，且多版本缓存下技能路径已绑定旧版；更新后需在 Claude Code 运行 `/reload-plugins` 或在各宿主重开会话。 |
+| Claude Code PreToolUse 门禁（`hooks/hooks.json`、`hooks/guard_expensive_subagent.py`） | 冷生效 | 需 `/reload-plugins` 或重开会话；装上后未点名/未同意派 `opus`/`fable`/`sonnet` 等高价原生子代理将被拦截，点名照常放行；`llm-call.py` 对 `ask_first` 模型默认 exit 2 拦截，需 `--user-approval "<用户原话>"`。 |
 
 ### 如何核对实际加载版本与路由缓存提交号
 
@@ -112,6 +113,7 @@ codex plugin add agents@agents-calling-philosophy
 - Skill: `skills/calling-models/`（`SKILL.md`，入口表的查法与两个客户端）
 - Reference: `references/agents-query.md`、`references/llm-call.md`、`references/tools.md`
 - Scripts: `scripts/`（`agents-query.py`、`llm-call.py`、`tool-call.py`、旧包装 `jev-call.py`、`tools/`）
+- Hooks: `hooks/hooks.json`、`hooks/guard_expensive_subagent.py`
 - Overlay template: `references/local.example/`（`api-routes.tsv`、`harnesses.md`、`entries.md`）
 
 ## 仓库里没有什么
