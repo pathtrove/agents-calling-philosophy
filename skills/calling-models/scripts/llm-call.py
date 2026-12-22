@@ -50,6 +50,7 @@ import json
 import os
 import random
 import re
+import stat
 import sys
 import threading
 import time
@@ -495,19 +496,27 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
 
 
 def read_credential(path, name):
-    if os.environ.get(name):
-        return os.environ[name]
+    val = os.environ.get(name)
+    if val and val.strip():
+        return val
+    r = _routes()
+    is_gw = (name == r.DEFAULT_CPA_TOKEN_ENV)
     try:
-        for line in open(path, encoding='utf-8'):
-            m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
-            if m and m.group(1) == name:
-                v = m.group(2).strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in '\'"':
-                    v = v[1:-1]
-                if v:
-                    return v
-    except OSError:
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
+                if m and m.group(1) == name:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in '\'"':
+                        v = v[1:-1]
+                    if v.strip():
+                        return v
+    except (OSError, UnicodeDecodeError):
+        if is_gw:
+            die('%s（未读取到凭据文件 %s 中的 %s）' % (r.NO_GATEWAY_CREDS_MSG, path, name))
         die('credentials file is not readable: ' + path)
+    if is_gw:
+        die('%s（未在环境变量或凭据文件 %s 中找到非空 %s）' % (r.NO_GATEWAY_CREDS_MSG, path, name))
     die('credential %s is not defined' % name)
 
 
@@ -763,12 +772,18 @@ def run_one(item, a, ctx):
 def load_done(path):
     last = {}
     if os.path.exists(path):
-        for line in open(path, encoding='utf-8'):
-            try:
-                r = json.loads(line)
-                last[r['id']] = r
-            except (ValueError, KeyError):
-                continue
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                return {}
+        except OSError:
+            return {}
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                    last[r['id']] = r
+                except (ValueError, KeyError):
+                    continue
     return {k: v['fp'] for k, v in last.items() if v.get('ok')}
 
 

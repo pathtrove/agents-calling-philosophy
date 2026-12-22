@@ -1,5 +1,31 @@
 # Changelog
 
+## [Unreleased] (0.4.1)
+
+### 主要变更
+
+- **CLI / MCP 入口拦截与严格溯源审批（Commit 1，`docs#665`、`docs#678`、`#10`、`#13`）**：
+  - 覆盖 Claude Code `Bash` 与远端桥接 MCP `bash`、以及 AGY `run_command` / `call_mcp_tool`（远端桥接 `bash`）。
+  - 严格结构化人类溯源校验：仅认可 `origin.kind == "human"`、`queued_command` 与 `AskUserQuestion`；剥离 `<pasted_content>` 粘贴块；AGY 侧要求 `USER_INPUT` + `USER_EXPLICIT` 且核对 `history.jsonl`；本会话中枢入站飞书回复经 `comm-hub` `node.db` 核验。
+  - 显式表态、否定语义、撤销与 24h 陈旧兜底（`批-4` 新任务仍须重新询问用户）。
+  - 单条命令先写后执行、`base64` 解码执行与本地脚本内容检查；落实 `#10` 第 3 条（拒绝后不静默回退到未授权模型）；脱敏审计日志（不记录原始命令或密钥）。
+- **缺失网关凭据提示、`--out /dev/stdout` 管道修复与展示微调（Commit 2，`docs#675`、`#14`、`docs#617`、`docs#665`）**：
+  - `routes.py` 新增 `has_gateway_credentials`（不返回、不打印密钥值）；`llm-call.py` 与 `tool-call.py` 在缺失网关凭据或凭据文件不可读时直接给出中文提示「这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。」；`agents_ask` / `agents-query.py ask` 在正常回答首行前置该提示（双端都连不上时保持 `BOTH_DOWN_STOP_MSG` 在首句，提示附在末尾）。
+  - 修复 `llm-call.py --out /dev/stdout`（或任意非普通文件）在 `load_done()` 中阻塞挂起的问题（`#14`），普通文件断点续跑保持不变。
+  - 4 项展示微调：`BOTH_DOWN_STOP_MSG` 改为「经网关的模型多半也调不通」；`resolve` 在仅 `/tools-status/models` 不可用且无缓存时于 `stderr` 输出 `MODELS_DOWN_STOP_MSG`（保持 `--json` stdout 严格合法 JSON）；总览不可用/降级恢复时间显示为 `(预计恢复 <timestamp>)`；`show harnesses` 在 `stderr` 说明其输出为未经客户端新鲜度与故障规则判定的原始 API JSON（保持 `stdout` 严格合法 JSON）。
+
+### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
+
+- 无法在本地读取的远端脚本内容；
+- `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
+- `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；
+- 直接篡改本地 transcript / `history.jsonl` 文件；
+- Codex CLI（已移除 `plugin_hooks`）及 Codex transcript 中人类发言与注入内容的歧义（目前仅 `llm-call.py` 检查 Codex transcript 并排除 `[agentbus]` / `comm` 头）；
+- 跨会话 / 外部 `comm` 审批（`0.4.1` 一律拒绝，待 `comm` 签发卡片包含正文与模型名；同机跨会话读取延后至第二步）；
+- 续接会话（`codex exec resume`、`codex review`、`agy --continue/--conversation`、`claude --resume`）且原始会话记录位于远端或本地不可读时；
+- 不写 `history.jsonl` 的 AGY 非 TUI 远端/hub 输入（fail-closed；需走 `comm-hub` 审批）；
+- `批-4` 下的新任务边界无法由程序自动判定（24 小时仅作过期兜底，新任务仍需重新询问用户）。
+
 ## v0.4.0 (2026-12-22)
 
 ### 主要变更

@@ -91,8 +91,11 @@ def read_credential(ref, credentials_file):
         return value
 
     name = ref[len('env:'):] if ref.startswith('env:') else ref
-    if os.environ.get(name):
-        return os.environ[name]
+    env_val = os.environ.get(name)
+    if env_val and env_val.strip():
+        return env_val
+    r = _routes()
+    is_gw = (name == r.DEFAULT_CPA_TOKEN_ENV)
     try:
         with open(credentials_file, encoding='utf-8') as f:
             for line in f:
@@ -101,10 +104,14 @@ def read_credential(ref, credentials_file):
                     value = m.group(2).strip()
                     if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
                         value = value[1:-1]
-                    if value:
+                    if value.strip():
                         return value
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        if is_gw:
+            die('%s（未读取到凭据文件 %s 中的 %s）' % (r.NO_GATEWAY_CREDS_MSG, credentials_file, name))
         die('credentials file is not readable: ' + credentials_file)
+    if is_gw:
+        die('%s（未在环境变量或凭据文件 %s 中找到非空 %s）' % (r.NO_GATEWAY_CREDS_MSG, credentials_file, name))
     die('credential is not defined for the selected route')
 
 
