@@ -40,7 +40,7 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 
 重试规则：429 与 503 `model_warming` 按 `Retry-After` 退避后重试；其他状态（包括 502、504）与超时不重放，记为失败，因为服务端可能仍在处理。
 
-路由与凭据：`--api` 默认 `tool`，默认从云端 `agents-local` 现取 `local/api-routes.tsv` 并缓存 5 分钟（300 秒）；仅在显式设置非空 `AGENTS_LOCAL_ROOT` 时才改读本机覆盖清单（见 SKILL.md §3）。凭据只按清单引用，任何输出（包括错误信息）都不含凭据值。
+路由与凭据：`--api` 默认 `tool`，默认解析至 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317/tool`，wire `cpa-tool`，凭据环境变量 `OPENAI_LOCAL_8317_TOKEN`）；仅在显式设置非空 `AGENTS_LOCAL_ROOT` 时才严格读取其中的 `api-routes.tsv`（见 SKILL.md §3）。任何输出（包括错误信息）都不含凭据值。
 
 ## jev
 

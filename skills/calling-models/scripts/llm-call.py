@@ -37,10 +37,11 @@ A timeout that arrives after more than 120 seconds of waiting (HTTP 408/504/524,
 thinking runaway (output limit hit with an empty answer, or --think-limit passed) is
 resent once on the same route (--runaway-retries); it is usually a one-off.
 
-Standard library only. The route comes from --api (resolved in the local
-api-routes.tsv; credential read from the environment variable named by credential_ref,
-else from the private credentials file, and never printed) or from --base-url with
---key-env.
+Standard library only. By default, standard CPA --api names resolve to AGENTS_CPA_BASE_URL
+(default http://127.0.0.1:8317/v1, credential OPENAI_LOCAL_8317_TOKEN from env or the private
+credentials file, never printed), and model usage policy is checked against live/cached
+GET <CPA_BASE>/tools-status/models. If AGENTS_LOCAL_ROOT (or --local-dir) is explicitly set,
+api-routes.tsv is read strictly as an override fixture. --base-url with --key-env also works.
 """
 import argparse
 import concurrent.futures as cf
@@ -117,6 +118,22 @@ def _load_route_rows(local_dir):
 
 
 def resolve_route_meta(api, local_dir=None):
+    if (api or '').strip().casefold() == 'cpa-ag':
+        print('[已拦截] 通道 %s 不允许直接调 API（账号安全限制，仅限原生 agy 客户端）。' % api, file=sys.stderr)
+        sys.exit(2)
+    if not local_dir:
+        r = _routes()
+        try:
+            resolved = r.resolve_cpa_route(api)
+        except RuntimeError as exc:
+            die(str(exc))
+        if resolved is None:
+            die('unregistered API route: ' + api)
+        base, wire, cred, notes = resolved
+        if wire == 'cpa-tool':
+            die('route %s is a tool endpoint (wire=cpa-tool); use tool-call.py instead' % api)
+        print('llm-call: route %s -> %s (%s)' % (api, base, notes), file=sys.stderr)
+        return base, wire, cred, notes
     rows, note = _load_route_rows(local_dir)
     if note:
         print('llm-call: ' + note, file=sys.stderr)
@@ -136,9 +153,9 @@ def resolve_route(api, local_dir=None):
     _, creds = data_paths()
     base, wire, cred, _ = resolve_route_meta(api, local_dir=local_dir)
     return base, wire, read_credential(creds, cred)
-_CONTROLLED_MODEL_PREFIXES = (
-    'ag/', 'yf/', 'wb/', 'suige/', 'fh/', 'zzz/',
-    'auto-interactive/', 'auto-batch/', 'boyue/', 'pj-lab/', 'auto-free/',
+_GATED_MODEL_PREFIXES = (
+    'yf/', 'wb/', 'suige/', 'fh/', 'zzz/',
+    'auto-interactive/', 'auto-batch/',
 )
 _ASK_FIRST_APIS = {'cpa-suige', 'cpa-fh', 'cpa-zzz', 'cpa-auto-interactive', 'cpa-auto-batch'}
 _DIRECT_APIS = {'cpa-boyue', 'cpa-pjlab', 'cpa-auto-free'}
@@ -147,7 +164,9 @@ _ROUTE_ASK_RE = re.compile(
     re.I,
 )
 _BARE_HIGH_COST_RE = re.compile(
-    r'^(?:claude-(?:[0-9.]+-)*(?:opus|fable|sonnet)(?:[-._0-9a-z]*)?|gpt-\d+(?:\.\d+)?-astra(?:[-._0-9a-z]*)?|opus|fable|sonnet|astra)$',
+    r'^(?:claude-(?:[0-9.]+-)*(?:opus|fable|sonnet)(?:[-._0-9a-z]*)?'
+    r'|gpt-\d+(?:\.\d+)?-(?:astra|luna|sol)(?:[-._0-9a-z]*)?'
+    r'|opus|fable|sonnet|astra|luna|sol)$',
     re.I,
 )
 _STOP_ASK_FAIL_HINT = (
@@ -171,46 +190,8 @@ def _normalize_key(text):
     return re.sub(r'\s+', ' ', s).casefold()
 
 
-def _agents_query():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        'agents_query_for_policy',
-        os.path.join(os.path.dirname(os.path.realpath(__file__)), 'agents-query.py'),
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_targets_for_policy(local_dir, allow_remote_fetch):
-    if local_dir:
-        path = os.path.join(local_dir, 'targets.json')
-        try:
-            with open(path, encoding='utf-8') as fh:
-                data = json.load(fh)
-            return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
-        except (OSError, ValueError):
-            return None
-    r = _routes()
-    try:
-        aq = _agents_query()
-        cache_file = aq.targets_cache_path(r)
-        rec, _ = aq._read_targets_cache(r, cache_file)
-        if rec is not None:
-            now = time.time()
-            if 0 <= now - rec['fetched_at'] < r.CACHE_TTL or not allow_remote_fetch:
-                data = json.loads(rec['targets_text'])
-                return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
-        if allow_remote_fetch:
-            data, _, _ = aq.load_targets_data(source='remote')
-            return data if isinstance(data, dict) and isinstance(data.get('targets'), list) else None
-    except Exception:
-        return None
-    return None
-
-
-def _retired_msg(target):
-    rep = target.get('replacement')
+def _retired_msg(entry):
+    rep = entry.get('replacement')
     if isinstance(rep, str) and rep.strip():
         return '已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 %s，不要自己换。' % rep.strip()
     return '已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。'
@@ -231,16 +212,51 @@ def _block_ask_first(model, channel_label, reason, user_approval):
 
 
 def _is_local_8317_url(url):
-    if not url:
-        return False
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        return parsed.hostname in ('127.0.0.1', 'localhost', '::1') and parsed.port == 8317
-    except ValueError:
-        return False
+    return _routes().is_local_8317_url(url)
 
 
-def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label, base_url=''):
+def _match_status_entry(items, model_key):
+    matched = None
+    matched_rank = None
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get('id') if isinstance(item.get('id'), str) else ''
+        id_key = _normalize_key(raw_id)
+        if model_key and id_key and model_key == id_key:
+            rank = 0
+        else:
+            cand = set()
+            if '/' in raw_id:
+                cand.add(_normalize_key(raw_id.rsplit('/', 1)[-1]))
+            raw_aliases = item.get('aliases')
+            for alias in (raw_aliases if isinstance(raw_aliases, list) else []):
+                if isinstance(alias, str) and alias.strip():
+                    cand.add(_normalize_key(alias))
+            if model_key and model_key in cand:
+                rank = 1
+            else:
+                continue
+        if matched_rank is None or rank < matched_rank:
+            matched = item
+            matched_rank = rank
+            if rank == 0:
+                break
+    return matched
+
+
+def _resolve_status_base(base_url, used_cpa_default):
+    env_base = os.environ.get('AGENTS_CPA_BASE_URL', '').strip()
+    if env_base:
+        return env_base
+    if used_cpa_default:
+        return _routes().cpa_base_url()
+    if _is_local_8317_url(base_url):
+        return _routes().DEFAULT_CPA_BASE_URL
+    return _routes().DEFAULT_CPA_BASE_URL
+
+
+def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label, base_url='', used_cpa_default=False):
     m = (model or '').strip()
     m_low = m.casefold()
     api_id = (api or '').strip()
@@ -248,105 +264,91 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
 
     if m_low.startswith('ag/') or api_low == 'cpa-ag':
         print(
-            '[已拦截] 模型 %s（通道 %s）不允许直接调 API（账号安全限制，仅限原生 agy/agy-min 客户端）。'
+            '[已拦截] 模型 %s（通道 %s）不允许直接调 API（账号安全限制，仅限原生 agy 客户端）。'
             % (m, channel_label),
             file=sys.stderr,
         )
         sys.exit(2)
 
-    is_local_8317 = _is_local_8317_url(base_url or channel_label)
-    allow_remote = bool(api_id) or is_local_8317 or m_low.startswith(_CONTROLLED_MODEL_PREFIXES)
-    targets_data = _load_targets_for_policy(local_dir, allow_remote_fetch=allow_remote)
-    matched = None
-    matched_rank = None
-    if targets_data is not None:
-        key = _normalize_key(m)
-        for target in targets_data.get('targets') or []:
-            if not isinstance(target, dict):
-                continue
-            tid_key = _normalize_key(target.get('id') or '') if isinstance(target.get('id'), str) else ''
-            id_exact = bool(key and tid_key and key == tid_key)
-            cand_keys = set()
-            if tid_key:
-                cand_keys.add(tid_key)
-            model_val = target.get('model')
-            if isinstance(model_val, str) and model_val.strip():
-                cand_keys.add(_normalize_key(model_val))
-            for alias in target.get('aliases') or []:
-                if isinstance(alias, str) and alias.strip():
-                    cand_keys.add(_normalize_key(alias))
-            if not (key and key in cand_keys):
-                continue
-            t_api = _normalize_key(target.get('api_id') or '') if isinstance(target.get('api_id'), str) else ''
-            api_match = bool(api_low and t_api == api_low)
-            if id_exact and api_match:
-                rank = 0
-            elif api_match:
-                rank = 1
-            elif id_exact:
-                rank = 2
-            else:
-                rank = 3
-            if matched_rank is None or rank < matched_rank:
-                matched = target
-                matched_rank = rank
-                if rank == 0:
-                    break
+    is_gated_prefix = m_low.startswith(_GATED_MODEL_PREFIXES)
+    is_bare_high = bool(_BARE_HIGH_COST_RE.match(m_low))
+    is_gated_api = api_low in _ASK_FIRST_APIS or api_low in ('cpa-yf', 'cpa-wb')
+    is_gated = is_gated_prefix or is_bare_high or is_gated_api
 
-    if matched is not None:
-        if matched.get('state') == 'unavailable':
+    env_cpa_set = bool(os.environ.get('AGENTS_CPA_BASE_URL', '').strip())
+    env_models_url = bool(os.environ.get('AGENTS_MODELS_URL', '').strip())
+    should_check_status = env_cpa_set or env_models_url or used_cpa_default or _is_local_8317_url(base_url or channel_label) or is_gated
+
+    models_payload = None
+    status_meta = None
+    if should_check_status:
+        r = _routes()
+        status_base = None if env_models_url else _resolve_status_base(base_url or channel_label, used_cpa_default)
+        models_payload, status_meta = r.fetch_status_endpoint('models', base_url=status_base)
+        if status_meta and status_meta.get('source') == 'cache':
             print(
-                '[已拦截] 模型 %s（通道 %s）%s' % (m, channel_label, _retired_msg(matched)),
+                'llm-call: 模型状态使用缓存于 %s（实时不可用：%s）'
+                % (status_meta.get('cached_at') or '未知时间', status_meta.get('error') or '不可达'),
+                file=sys.stderr,
+            )
+
+    if models_payload is None:
+        if should_check_status and is_gated:
+            err = (status_meta or {}).get('error') or '端点不可达'
+            print(
+                '[已拦截] 无法读取 /tools-status/models 且无可用缓存（fail-closed，原因：%s）；'
+                '模型 %s（通道 %s）属于受控前缀或高价模型名，暂拒绝调用。'
+                % (err, m, channel_label),
                 file=sys.stderr,
             )
             sys.exit(2)
-        if matched.get('ask_first'):
-            reason = matched.get('ask_first_reason') or matched.get('reason') or 'targets.json 标记须先问用户'
-            _block_ask_first(m, channel_label, reason, user_approval)
-            return
-        if api_low in _ASK_FIRST_APIS:
-            _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
-            return
-        if api_low == 'cpa-yf' and m_low != 'yf/deepseek-flash':
-            _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
-            return
-        if api_low == 'cpa-wb' and 'deepseek-' not in m_low:
-            _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
-            return
-        return
+        if should_check_status:
+            err = (status_meta or {}).get('error') or '端点不可达'
+            print('llm-call: warning: /tools-status/models 不可用且无缓存（%s），仅按静态规则检查。' % err, file=sys.stderr)
+    else:
+        key = _normalize_key(m)
+        retired_match = _match_status_entry(models_payload.get('retired') or [], key)
+        if retired_match is not None:
+            print('[已拦截] 模型 %s（通道 %s）%s' % (m, channel_label, _retired_msg(retired_match)), file=sys.stderr)
+            sys.exit(2)
 
-    # Prefix and route-notes fallback for unlisted models
-    if m_low.startswith('yf/'):
-        if m_low == 'yf/deepseek-flash':
-            return
-        _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
+        matched = _match_status_entry(models_payload.get('data') or [], key)
+        if matched is not None:
+            policy = matched.get('usage_policy') if isinstance(matched.get('usage_policy'), dict) else {}
+            use = str(policy.get('use') or '').strip().casefold()
+            if use == 'not_allowed':
+                print(
+                    '[已拦截] 模型 %s（通道 %s）策略为 not_allowed，不允许直接调 API（%s）。'
+                    % (m, channel_label, matched.get('note') or '禁用'),
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if use == 'ask_first':
+                reason = matched.get('note') or '/tools-status/models 标记 usage_policy.use=ask_first'
+                _block_ask_first(m, channel_label, reason, user_approval)
+                return
+            if use == 'direct':
+                if is_bare_high and _normalize_key(matched.get('id') or '') != key:
+                    _block_ask_first(m, channel_label, '未写全通道/模型 ID 的高价裸名，须先征得用户同意', user_approval)
+                    return
+                if api_low in _ASK_FIRST_APIS:
+                    _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
+                    return
+                return
+
+    if is_gated_prefix:
+        prefix_label = m.split('/', 1)[0] + '/*'
+        _block_ask_first(m, channel_label, '受控前缀 %s（未在 /tools-status/models 标为 direct）' % prefix_label, user_approval)
         return
-    if m_low.startswith('wb/'):
-        if m_low.startswith('wb/deepseek-'):
-            return
-        _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
-        return
-    if m_low.startswith(('suige/', 'fh/', 'zzz/', 'auto-interactive/', 'auto-batch/')):
+    if is_gated_api:
         _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
         return
-    if m_low.startswith(('boyue/', 'pj-lab/', 'auto-free/')) and api_low not in _ASK_FIRST_APIS:
-        return
-    if api_low in _ASK_FIRST_APIS:
-        _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval)
-        return
-    if api_low == 'cpa-yf' and m_low != 'yf/deepseek-flash':
-        _block_ask_first(m, channel_label, '收费 yf/* 通道（仅 yf/deepseek-flash 免问）', user_approval)
-        return
-    if api_low == 'cpa-wb' and 'deepseek-' not in m_low:
-        _block_ask_first(m, channel_label, '收费 wb/* 通道（仅 wb/deepseek-* 免问）', user_approval)
-        return
-    if (api_id or is_local_8317) and _BARE_HIGH_COST_RE.match(m_low):
+    if is_bare_high:
         _block_ask_first(m, channel_label, '未单列高价模型名，须先征得用户同意', user_approval)
         return
     if api_id and api_low not in _DIRECT_APIS and route_notes and _ROUTE_ASK_RE.search(route_notes):
         _block_ask_first(m, channel_label, '路由备注标明须先问用户', user_approval)
         return
-
 
 
 def read_credential(path, name):
@@ -675,7 +677,7 @@ def main():
     p.add_argument('--user-approval', default=None,
                    help='verbatim user quote naming or approving an ask_first model')
     p.add_argument('--local-dir', default=None,
-                   help='directory containing local targets.json and api-routes.tsv (or set AGENTS_LOCAL_DIR)')
+                   help='optional override directory containing api-routes.tsv (or set AGENTS_LOCAL_ROOT)')
     p.add_argument('--dry-run', action='store_true', help='print the first request body and counts; no calls')
     a = p.parse_args()
 
@@ -717,7 +719,7 @@ def main():
         die('base URL is not a valid URL (scheme://host[:port]/path)')
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         die('base URL is not a valid URL (scheme://host[:port]/path)')
-    check_model_policy(a.model, a.api, route_notes, local_dir, a.user_approval, a.api or base, base_url=base)
+    check_model_policy(a.model, a.api, route_notes, local_dir, a.user_approval, a.api or base, base_url=base, used_cpa_default=bool(a.api and not local_dir))
     if a.api:
         _, creds = data_paths()
         key = read_credential(creds, pending_cred)

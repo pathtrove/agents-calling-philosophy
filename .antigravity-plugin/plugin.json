@@ -3,7 +3,7 @@
   "version": "0.3.1",
   "homepage": "https://github.com/DearCaat/agents-calling-philosophy",
   "repository": "https://github.com/DearCaat/agents-calling-philosophy",
-  "description": "Cloud model entry lookup and portable clients for LLM APIs and gateway tools.",
+  "description": "Live CPA and harness status lookup and portable clients for LLM APIs and gateway tools.",
   "author": {
     "name": "DearCaat"
   },

@@ -8,8 +8,8 @@
 Tools (jev, mineru, oxr, gemini) are modules in tools/; this file holds no tool-specific fields
 or rules. An input line is one JSON object with an "id" and the tool's own fields. Results
 are appended to --out as each item finishes; on rerun, ids that already have ok=true there
-are skipped. The route comes from --api in local/api-routes.tsv (wire cpa-tool); without a local copy it is
-read from the private agents-local repository and cached (see routes.py). Requests
+are skipped. By default --api resolves to AGENTS_CPA_BASE_URL (default http://127.0.0.1:8317/tool,
+wire cpa-tool); when AGENTS_LOCAL_ROOT is explicitly set, api-routes.tsv is read strictly (see routes.py). Requests
 bypass environment proxies. Credentials are never printed.
 """
 import argparse

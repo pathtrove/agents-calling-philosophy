@@ -2,9 +2,18 @@
   "mcpServers": {
     "agents": {
       "command": "python3",
-      "args": ["./skills/calling-models/scripts/agents-mcp.py"],
+      "args": [
+        "./skills/calling-models/scripts/agents-mcp.py"
+      ],
       "cwd": ".",
-      "env_vars": ["AGENTS_DATA_ROOT", "GIT_SSH_COMMAND", "GIT_SSH", "SSH_AUTH_SOCK"]
+      "env_vars": [
+        "AGENTS_DATA_ROOT",
+        "AGENTS_CPA_BASE_URL",
+        "AGENTS_HOST",
+        "AGENTS_CACHE_DIR",
+        "AGENTS_CREDENTIALS_FILE",
+        "OPENAI_LOCAL_8317_TOKEN"
+      ]
     }
   }
 }
