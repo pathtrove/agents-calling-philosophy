@@ -1,6 +1,6 @@
 # agents-calling-philosophy
 
-Portable **model calling** plugin with the `agents_ask` MCP tool and two JSONL clients for direct LLM APIs and gateway tools (jev, mineru, oxr, gemini).
+Portable **model calling** plugin: ask `agents_ask` first (before SSHing) to check which model or machine agent is currently usable and how to invoke it, with two JSONL clients for direct LLM APIs and gateway tools (jev, mineru, oxr, gemini).
 
 本插件**不维护本地清单副本，也不再依赖私有仓库同步**。状态与路由统一实时读取本机 CPA 8317 双接口（可用 `AGENTS_CPA_BASE_URL` 覆盖，默认 `http://127.0.0.1:8317`）：
 

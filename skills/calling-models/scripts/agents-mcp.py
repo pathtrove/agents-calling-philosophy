@@ -9,7 +9,7 @@ import sys
 
 TOOL = {
     "name": "agents_ask",
-    "description": "实时查询 CPA 8317 (/tools-status/models) 与宿主 harness (/tools-status/harnesses) 最新状态、用途路由、下线提醒与调用入口。可选 host 指定目标机器（默认自动识别当前机器）。",
+    "description": "想知道哪个模型、哪台机器上的哪个 agent 现在能不能用、怎么调，先问它，不要 ssh 过去看。支持按用途、模型名、宿主名或机器名（可选 host）查实时状态、授权口径、下线提醒与启动命令。",
     "inputSchema": {
         "type": "object",
         "properties": {

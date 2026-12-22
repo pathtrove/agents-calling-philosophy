@@ -1,6 +1,6 @@
 ---
 name: calling-models
-description: 需要用模型、用户点名某个执行者（如「gemini」「luna」「astra」「cc」），或要批量或直接调 LLM API、调判定模型 jev 或其他网关工具（mineru、oxr、gemini）时使用；先查实时双接口或 resolve 定走哪条入口。选哪类执行者（脚本、判定模型、API、harness）不在这里。
+description: 想知道哪个模型、哪台机器上的哪个 agent 现在能不能用、怎么调，先用本技能（agents_ask / agents-query.py）查，不要 ssh 过去看。需要用模型、用户点名某个执行者（如「gemini」「luna」「astra」「cc」），或要批量或直接调 LLM API、调判定模型 jev 或其他网关工具（mineru、oxr、gemini）时使用。选哪类执行者（脚本、判定模型、API、harness）不在这里。
 ---
 
 # 调用模型与网关工具
@@ -9,7 +9,7 @@ SKILL = 本文件所在目录（`scripts/`、`references/` 均相对此目录）
 
 ## 1. 先查实时状态与入口
 
-- 用插件工具 `agents_ask` 实时查询 CPA 8317 双接口（`/tools-status/models` 与 `/tools-status/harnesses`）。宿主未加载 MCP 或需结构化解析时，用 `python3 "$SKILL/scripts/agents-query.py" ask "说法"`、`resolve "说法" --json` 或 `show gateway`（亦支持 `--host <machine>` 与 MCP 参数 `host`）。
+- **想知道哪个模型、哪台机器上的哪个 agent 现在能不能用、怎么调，先问 `agents_ask`，不要 ssh 过去看。** 宿主未加载 MCP 或需结构化解析时，用 `python3 "$SKILL/scripts/agents-query.py" ask "说法"`、`resolve "说法" --json` 或 `show gateway`（亦支持 `--host <machine>`、MCP 参数 `host`，以及只传机器名如 `docker3`、`docker3 all`、`docker3 claude codex`）。
 - 拿不准型号可按用途查（如 `ask "强模型 复核"`、`"看图"`、`"批量判定"`、`"解析 PDF"`、`"便宜写代码"`、`"现在哪些能用"`）；全部推荐均由实时 `models.data[].purposes` 与 `harnesses.harnesses[].models` 动态生成。用法见 [查询入口](references/agents-query.md)。
 - 默认只展示当前机器的宿主 harness（可传 `--host` / MCP `host` 或在问句里带机器名，如 `71 上 claude`、`cascades 哪些能用`）；同时命中宿主与 API 时会分成 `【派 agent / 宿主】` 与 `【直接调 API / 模型】` 两块。
 - 查不到时，去问 `agentbus_peers`（在不在某台机器上活着的会话）或文浩；不凭旧记忆猜地址、型号或是否免问。

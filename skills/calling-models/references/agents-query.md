@@ -28,7 +28,7 @@ python3 "$SKILL/scripts/agents-query.py" show harnesses
    - 同时命中宿主与 API 时分成两块：`【派 agent / 宿主（<host>）】` 与 `【直接调 API / 模型（CPA 8317）】`（`opus`/`fable`/`sonnet`/`haiku` 先列原生宿主子代理，再列 CPA 接口）。
    - 一个别名命中多个型号（如 `astra`）时全部列出，附各自状态、`use` 与备注，不替用户挑选。
    - 宿主 `models` 列表未单列的模型默认按 `ask_first`（用前先问文浩）处理。
-4. **用途路由**：支持 `strong_review`、`vision`、`judge`、`pdf_parse`、`coding_cheap`、`overview`（如「强模型 复核」「看图」「批量判定」「解析 PDF」「便宜写代码」「现在哪些能用」），100% 由 `models.data[].purposes` 与 `harnesses.harnesses[].models` 动态聚合；分成「可直接用」与「须先问文浩」，并在 `vision` 查询时提示备注标明「看不到图」的模型。
+4. **用途路由**：支持 `strong_review`、`vision`、`judge`、`pdf_parse`、`coding_cheap`、`overview`（如「强模型 复核」「看图」「批量判定」「解析 PDF」「便宜写代码」「现在哪些能用」），100% 由 `models.data[].purposes` 与 `harnesses.harnesses[].models` 动态聚合；分成「不用先问」与「须先问文浩」，并在 `vision` 查询时提示备注标明「看不到图」的模型。
 5. **模糊候选**：无匹配时返回 Top-5 相近候选（CLI 退出码 1）；双侧接口与缓存全部不可达时退出码 2。
 
 ## 机器识别

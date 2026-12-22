@@ -528,7 +528,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertIn("macmini/agy", p4.stdout)
         # Missing use field defaults to ask_first
         self.assertIn("须先问文浩", p4.stdout)
-        self.assertIn("登录: 未知", p4.stdout)
+        self.assertIn("登录：未知", p4.stdout)
 
         # Explicit --host flag overrides default host
         p5 = self.run_cli("ask", "--host", "cascades", "--", "claude", host="wsl")
@@ -964,7 +964,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         p_ov = self.run_cli("ask", "--", "现在哪些能用")
         self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
         self.assertIn("近期没用过(可试)=10", p_ov.stdout)
-        self.assertIn("wsl/claude: 未知", p_ov.stdout)
+        self.assertIn("wsl/claude：不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）", p_ov.stdout)
         self.assertIn("未监控", p_ov.stdout)
 
         p_op = self.run_cli("ask", "--", "yf/claude-opus-5-6")
@@ -1124,6 +1124,341 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(pc.returncode, 2)
         self.assertIn("模型状态：查不到", pc.stderr)
         self.assertIn("宿主状态：查不到", pc.stderr)
+
+
+    def test_docs_659_conclusions_wording_host_queries_and_descriptions(self):
+        long_fault = (
+            "upstream capacity exhausted on primary node cluster-east-03 after repeated HTTP 429 "
+            "and 503 circuit-breaker trips; automated recovery probe has not succeeded since "
+            "2026-12-22T15:00:00Z and manual quota reset is pending operator review"
+        )
+        assert len(long_fault) > 150
+        long_dict_detail = (
+            "dict fault payload with detailed diagnostics exceeding 150 chars: gateway handshake "
+            "timeout on worker pool alpha-7 during model warm-up cycle, retries exhausted across "
+            "all three fallback endpoints before aborting request cleanly"
+        )
+        assert len(long_dict_detail) > 150
+        checked_now = _iso_offset(-60)
+
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {"71": ["cascades"]},
+            "harnesses": [
+                {
+                    "id": "docker3/ok-h",
+                    "host": "docker3",
+                    "harness": "ok-h",
+                    "aliases": ["okh"],
+                    "monitored": True,
+                    "installed": True,
+                    "version": "1.0.0",
+                    "status": "ok",
+                    "checked_at": checked_now,
+                    "login_status": "logged_in",
+                    "active_issues": [
+                        {"title": "old resolved incident", "status": "resolved"},
+                        {"title": "closed incident", "resolved": True},
+                    ],
+                    "models": [
+                        {"model": "fast-direct", "use": "direct", "purposes": ["coding_cheap"]},
+                    ],
+                    "launch": {
+                        "command": "ok-h --model <model>",
+                        "verification": "verified",
+                        "verified_at": "2026-12-22",
+                    },
+                },
+                {
+                    "id": "docker3/down-h",
+                    "host": "docker3",
+                    "harness": "down-h",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "1.0.1",
+                    "status": "down",
+                    "checked_at": checked_now,
+                    "recover_at": _iso_offset(3600),
+                    "login_status": "need_relogin",
+                    "active_issues": ["OAuth token expired on docker3"],
+                    "models": [{"model": "down-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "down-h --model <model>", "verification": "unverified"},
+                },
+                {
+                    "id": "docker3/codex",
+                    "host": "docker3",
+                    "harness": "codex",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "0.179.0",
+                    "status": "unknown",
+                    "checked_at": checked_now,
+                    "login_status": "unknown",
+                    "active_issues": [],
+                    "models": [{"model": "gpt-6-luna", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "codex exec", "verification": "verified", "verified_at": "2026-12-22"},
+                },
+                {
+                    "id": "docker3/claude",
+                    "host": "docker3",
+                    "harness": "claude",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "2.1.0",
+                    "status": "ok",
+                    "checked_at": checked_now,
+                    "recover_at": _iso_offset(7200),
+                    "login_status": "logged_in",
+                    "active_issues": [
+                        long_fault,
+                        {"title": "Warmup timeout", "detail": long_dict_detail, "status": "open"},
+                        {"title": "Should be hidden", "status": "fixed"},
+                    ],
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "claude -p", "verification": "verified", "verified_at": "2026-12-22"},
+                },
+                {
+                    "id": "cc-docker2/*",
+                    "host": "cc-docker2",
+                    "harness": "*",
+                    "monitored": False,
+                    "installed": None,
+                    "status": "unknown",
+                    "checked_at": None,
+                    "login_status": "unknown",
+                    "active_issues": ["host unreachable / not monitored"],
+                    "models": [{"model": "unmon-direct", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": None,
+                },
+            ],
+            "retired": [],
+        }
+
+        # 1. status=ok with only resolved dict issues -> 现在能用, 不用先问, 启动命令核过
+        p_ok = self.run_cli("ask", "--", "docker3/ok-h")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        first_ok_line = [ln for ln in p_ok.stdout.splitlines() if ln.startswith("- docker3/ok-h")][0]
+        self.assertIn("现在能用", first_ok_line)
+        self.assertIn("不用先问", p_ok.stdout)
+        self.assertNotIn("可直接用", p_ok.stdout)
+        self.assertIn("启动命令核过：2026-12-22", p_ok.stdout)
+        self.assertNotIn("核验: verified", p_ok.stdout)
+        self.assertNotIn("old resolved incident", p_ok.stdout)
+        self.assertNotIn("closed incident", p_ok.stdout)
+
+        # 2. status=down -> 现在不能用, reason & recover_at, 未核验 wording
+        p_down = self.run_cli("ask", "--", "docker3/down-h")
+        self.assertEqual(p_down.returncode, 0, p_down.stderr)
+        first_down_line = [ln for ln in p_down.stdout.splitlines() if ln.startswith("- docker3/down-h")][0]
+        self.assertIn("现在不能用", first_down_line)
+        self.assertIn("OAuth token expired on docker3", p_down.stdout)
+        self.assertIn("预计恢复：", p_down.stdout)
+        self.assertIn("启动命令未核验", p_down.stdout)
+
+        # 3. status=unknown with checked_at -> 不知道现在能不能用 + resolve consistent (rc=0, NOT 目标不可用)
+        p_unk = self.run_cli("ask", "--", "docker3/codex")
+        self.assertEqual(p_unk.returncode, 0, p_unk.stderr)
+        self.assertIn("不知道现在能不能用（近期没有证据；可以试一次，试成之前不要说能用）", p_unk.stdout)
+        p_res_unk = self.run_cli("resolve", "--json", "--", "docker3/codex")
+        self.assertEqual(p_res_unk.returncode, 0, p_res_unk.stderr)
+        d_unk = json.loads(p_res_unk.stdout)
+        self.assertEqual(d_unk["state"], "unknown")
+        self.assertIn("试成之前不要说能用", d_unk["notice"])
+        self.assertEqual(d_unk["command"], "codex exec")
+        self.assertNotIn("目标不可用", p_res_unk.stderr)
+
+        # 4. status=ok + checked_at + unresolved >150-char string & dict faults -> 现在不能用 & UNTRUNCATED
+        p_flt = self.run_cli("ask", "--", "docker3/claude")
+        self.assertEqual(p_flt.returncode, 0, p_flt.stderr)
+        first_flt_line = [ln for ln in p_flt.stdout.splitlines() if ln.startswith("- docker3/claude")][0]
+        self.assertIn("现在不能用（存在未恢复故障）", first_flt_line)
+        self.assertIn(long_fault, p_flt.stdout)
+        self.assertIn(long_dict_detail, p_flt.stdout)
+        self.assertNotIn("Should be hidden", p_flt.stdout)
+        self.assertIn("预计恢复：", p_flt.stdout)
+
+        p_res_flt = self.run_cli("resolve", "--json", "--", "docker3/claude")
+        self.assertEqual(p_res_flt.returncode, 1)
+        d_flt = json.loads(p_res_flt.stdout)
+        self.assertEqual(d_flt["state"], "down")
+        self.assertIn(long_fault, d_flt["notice"])
+        self.assertIn(long_dict_detail, d_flt["notice"])
+        self.assertIn(long_fault, p_res_flt.stderr)
+
+        # Purpose recommendations must NOT include down or unresolved-fault harnesses, and show 不用先问（direct）：
+        p_purp = self.run_cli("ask", "--host", "docker3", "--", "便宜写代码")
+        self.assertEqual(p_purp.returncode, 0, p_purp.stderr)
+        self.assertIn("不用先问（direct）：", p_purp.stdout)
+        self.assertNotIn("可直接用（direct）：", p_purp.stdout)
+        self.assertIn("docker3/ok-h:fast-direct [现在能用]", p_purp.stdout)
+        self.assertIn("不知道现在能不能用，可试一次，试成前别说能用", p_purp.stdout)
+        self.assertNotIn("docker3/claude:claude-haiku-5-5", p_purp.stdout)
+        self.assertNotIn("docker3/down-h:down-model", p_purp.stdout)
+
+        # 5. Rule 3: unmonitored unknown with checked_at=None & active_issues -> 不知道现在能不能用 (NOT 现在不能用!)
+        p_unmon = self.run_cli("ask", "--", "cc-docker2")
+        self.assertEqual(p_unmon.returncode, 0, p_unmon.stderr)
+        self.assertIn("不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）", p_unmon.stdout)
+        self.assertIn("未监控", p_unmon.stdout)
+        self.assertNotIn("现在不能用", p_unmon.stdout)
+        self.assertNotIn("未恢复故障", p_unmon.stdout)
+        p_res_unmon = self.run_cli("resolve", "--json", "--", "cc-docker2/*")
+        self.assertEqual(p_res_unmon.returncode, 0, p_res_unmon.stderr)
+        self.assertEqual(json.loads(p_res_unmon.stdout)["state"], "unknown")
+        p_purp_unmon = self.run_cli("ask", "--host", "cc-docker2", "--", "便宜写代码")
+        self.assertEqual(p_purp_unmon.returncode, 0, p_purp_unmon.stderr)
+        self.assertIn("cc-docker2/*:unmon-direct", p_purp_unmon.stdout)
+
+        # 6. Host-only, all + host, and multi-harness queries
+        for args in (
+            ("ask", "--", "docker3"),
+            ("ask", "--", "docker3 all"),
+            ("ask", "--", "all docker3"),
+            ("ask", "--host", "docker3", "--", "all"),
+        ):
+            ph = self.run_cli(*args)
+            self.assertEqual(ph.returncode, 0, f"{args}: {ph.stderr}")
+            for hid in ("docker3/ok-h", "docker3/down-h", "docker3/codex", "docker3/claude"):
+                self.assertIn(hid, ph.stdout, f"{args} missing {hid}")
+            # Healthy ok harness must sort before unknown and down
+            self.assertLess(ph.stdout.index("docker3/ok-h"), ph.stdout.index("docker3/codex"))
+            self.assertLess(ph.stdout.index("docker3/codex"), ph.stdout.index("docker3/claude"))
+
+        pm = self.run_cli("ask", "--", "docker3 claude codex")
+        self.assertEqual(pm.returncode, 0, pm.stderr)
+        self.assertIn("docker3/claude", pm.stdout)
+        self.assertIn("docker3/codex", pm.stdout)
+        self.assertNotIn("docker3/ok-h", pm.stdout)
+        self.assertNotIn("docker3/down-h", pm.stdout)
+
+        # 7. MCP TOOL["description"] and SKILL.md frontmatter start with when to use & don't SSH first
+        mcp_mod = _load("agents_mcp_desc", HERE / "agents-mcp.py")
+        desc = mcp_mod.TOOL["description"]
+        first_sentence = desc.split("。", 1)[0]
+        self.assertIn("不要 ssh 过去看", first_sentence)
+        self.assertNotIn("/tools-status", first_sentence)
+
+        skill_text = (HERE.parent / "SKILL.md").read_text(encoding="utf-8")
+        fm = skill_text.split("---", 2)[1]
+        desc_line = [ln for ln in fm.splitlines() if ln.startswith("description:")][0]
+        skill_first_sentence = desc_line.split("。", 1)[0]
+        self.assertIn("不要 ssh 过去看", skill_first_sentence)
+        self.assertNotIn("/tools-status", skill_first_sentence)
+
+    def test_docs_661_stale_down_stale_faults_and_elapsed_recover_at(self):
+        checked_104m_ago = _iso_offset(-104 * 60)
+        long_fault = (
+            "sustained upstream 503 outage verified 104 minutes ago with zero successful probes "
+            "across primary and secondary gateways; operator ticket OPEN-661 awaiting manual "
+            "intervention before any requests can succeed again"
+        )
+        assert len(long_fault) > 150
+
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "wsl/stale-down",
+                    "host": "wsl",
+                    "harness": "stale-down",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "down",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": None,
+                    "login_status": "need_relogin",
+                    "active_issues": [],
+                    "models": [{"model": "sd-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "stale-down run"},
+                },
+                {
+                    "id": "wsl/stale-fault-ok",
+                    "host": "wsl",
+                    "harness": "stale-fault-ok",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "ok",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": None,
+                    "login_status": "logged_in",
+                    "active_issues": [long_fault],
+                    "models": [{"model": "sf-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "stale-fault-ok run"},
+                },
+                {
+                    "id": "wsl/recover-elapsed",
+                    "host": "wsl",
+                    "harness": "recover-elapsed",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "down",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": _iso_offset(-600),
+                    "login_status": "logged_in",
+                    "active_issues": ["previous rate limit window"],
+                    "models": [{"model": "re-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "recover-elapsed run"},
+                },
+            ],
+            "retired": [],
+        }
+
+        # 1. Stale down (104m ago, no recover_at) stays down across ask, overview, resolve, and purpose
+        p_sd = self.run_cli("ask", "--", "wsl/stale-down")
+        self.assertEqual(p_sd.returncode, 0, p_sd.stderr)
+        self.assertIn("现在不能用", p_sd.stdout)
+        self.assertIn(checked_104m_ago, p_sd.stdout)
+        self.assertIn("已过期", p_sd.stdout)
+
+        p_res_sd = self.run_cli("resolve", "--json", "--", "wsl/stale-down")
+        self.assertEqual(p_res_sd.returncode, 1)
+        self.assertEqual(json.loads(p_res_sd.stdout)["state"], "down")
+
+        # 2. Stale unresolved active_issues (even status=ok, 104m ago) stays down & shows full fault + last checked + 已过期
+        p_sf = self.run_cli("ask", "--", "wsl/stale-fault-ok")
+        self.assertEqual(p_sf.returncode, 0, p_sf.stderr)
+        self.assertIn("现在不能用", p_sf.stdout)
+        self.assertIn(long_fault, p_sf.stdout)
+        self.assertIn(checked_104m_ago, p_sf.stdout)
+        self.assertIn("已过期", p_sf.stdout)
+
+        p_res_sf = self.run_cli("resolve", "--json", "--", "wsl/stale-fault-ok")
+        self.assertEqual(p_res_sf.returncode, 1)
+        d_sf = json.loads(p_res_sf.stdout)
+        self.assertEqual(d_sf["state"], "down")
+        self.assertIn(long_fault, d_sf["notice"])
+
+        # 3. Stale down with elapsed recover_at -> unknown, explicitly says 已到预计恢复时间 & 可以试一次
+        p_re = self.run_cli("ask", "--", "wsl/recover-elapsed")
+        self.assertEqual(p_re.returncode, 0, p_re.stderr)
+        self.assertIn("不知道现在能不能用", p_re.stdout)
+        self.assertIn("已到预计恢复时间", p_re.stdout)
+        self.assertIn("可以试一次", p_re.stdout)
+
+        p_res_re = self.run_cli("resolve", "--json", "--", "wsl/recover-elapsed")
+        self.assertEqual(p_res_re.returncode, 0, p_res_re.stderr)
+        d_re = json.loads(p_res_re.stdout)
+        self.assertEqual(d_re["state"], "unknown")
+        self.assertIn("已到预计恢复时间", d_re["notice"])
+        self.assertIn("可以试一次", d_re["notice"])
+
+        # 4. Overview and purpose stay consistent with effective_harness_status
+        p_ov = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        self.assertIn("wsl/stale-down：现在不能用", p_ov.stdout)
+        self.assertIn("wsl/stale-fault-ok：现在不能用", p_ov.stdout)
+        self.assertIn("wsl/recover-elapsed：不知道现在能不能用（已到预计恢复时间", p_ov.stdout)
+
+        p_purp = self.run_cli("ask", "--", "便宜写代码")
+        self.assertEqual(p_purp.returncode, 0, p_purp.stderr)
+        self.assertNotIn("wsl/stale-down:sd-model", p_purp.stdout)
+        self.assertNotIn("wsl/stale-fault-ok:sf-model", p_purp.stdout)
+        self.assertIn("wsl/recover-elapsed:re-model", p_purp.stdout)
 
 
 class LlmCallPolicyTests(unittest.TestCase):

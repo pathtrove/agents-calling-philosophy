@@ -72,10 +72,16 @@ _LOGIN_LABELS = {
 }
 
 _USE_LABELS = {
-    "direct": "可直接用",
+    "direct": "不用先问",
     "ask_first": "须先问文浩",
     "not_allowed": "禁止直调 API (not_allowed)",
 }
+
+_UNKNOWN_HARNESS_CONCLUSION = "不知道现在能不能用（近期没有证据；可以试一次，试成之前不要说能用）"
+_UNMONITORED_HARNESS_CONCLUSION = "不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）"
+_RESOLVED_ISSUE_STATUSES = {"resolved", "closed", "fixed"}
+_ISSUE_DICT_FIELDS = ("title", "summary", "message", "detail", "reason", "note", "url")
+_HOST_ALL_QUERIES = {"overview", "all", "全部", "所有"}
 
 _VISION_BAN_RE = re.compile(r"(看不到图|不能看图|不支持看图|无视觉)")
 _KNOWN_FAMILY_TOKENS = {"opus", "fable", "sonnet", "haiku", "luna", "astra", "sol"}
@@ -225,6 +231,12 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
     norm = normalize(text)
     for tok in tokens:
         t_low = tok.casefold()
+        m_all_lead = re.compile(
+            r"^(?:all|全部|所有)\s+(?<![a-z0-9_-])" + re.escape(t_low) + r"(?=$)",
+            re.I | re.ASCII,
+        ).match(norm)
+        if m_all_lead:
+            return normalize_host(tok, host_aliases), "all"
         pattern = re.compile(
             r"(?:^|(?<=[\s，,]))(?<![a-z0-9_-])"
             + re.escape(t_low)
@@ -246,8 +258,58 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
     return None, text
 
 
+def _has_checked_at(entry):
+    raw = entry.get("checked_at") if isinstance(entry, dict) else None
+    return isinstance(raw, str) and bool(raw.strip())
+
+
+def _unresolved_active_issues(entry):
+    """Return list of full untruncated unresolved active_issues strings."""
+    raw_issues = entry.get("active_issues") if isinstance(entry, dict) else None
+    if not isinstance(raw_issues, list):
+        return []
+    result = []
+    for item in raw_issues:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            text = re.sub(r"\s+", " ", item).strip()
+            if text:
+                result.append(text)
+        elif isinstance(item, dict):
+            if item.get("resolved") is True:
+                continue
+            status = str(item.get("status") or "").strip().casefold()
+            if status in _RESOLVED_ISSUE_STATUSES:
+                continue
+            parts = []
+            for key in _ISSUE_DICT_FIELDS:
+                val = item.get(key)
+                if val is not None:
+                    s = re.sub(r"\s+", " ", str(val)).strip()
+                    if s and s not in parts:
+                        parts.append(s)
+            if parts:
+                result.append(" | ".join(parts))
+            else:
+                result.append(json.dumps(item, ensure_ascii=False))
+        else:
+            text = re.sub(r"\s+", " ", str(item)).strip()
+            if text:
+                result.append(text)
+    return result
+
+
 def effective_harness_status(entry, generated_at, freshness_seconds, now_ts=None, routes_mod=None):
-    """Compute (effective_status, zh_label, stale_reason) enforcing client-side freshness."""
+    """Compute (effective_status, zh_label, stale_reason) as single source of truth.
+
+    Implements the 3-rule harness classification (docs#659 + #659#issuecomment-7961687456):
+    1. raw_status == "down" -> "down" (even if stale, unless recover_at has elapsed per docs#661).
+    2. raw_status != "down" AND checked_at is non-empty AND unresolved active_issues -> "down"
+       (even if stale, unless recover_at has elapsed per docs#661).
+    3. raw_status != "down" AND checked_at is empty -> "unknown" (unmonitored / no check evidence),
+       regardless of active_issues contents.
+    """
     if routes_mod is None:
         routes_mod = _load_routes_module()
     if now_ts is None:
@@ -263,23 +325,90 @@ def effective_harness_status(entry, generated_at, freshness_seconds, now_ts=None
     if raw_status not in _STATUS_LABELS:
         raw_status = "unknown"
 
+    has_checked = _has_checked_at(entry)
+    unresolved = _unresolved_active_issues(entry)
+    checked_faults = bool(has_checked and unresolved)
+
     gen_ts = routes_mod.parse_iso_timestamp(generated_at)
     chk_ts = routes_mod.parse_iso_timestamp(entry.get("checked_at"))
+    last_checked_str = str(entry.get("checked_at") or generated_at or "").strip()
 
-    stale_reason = None
+    recover_at = entry.get("recover_at")
+    recover_ts = routes_mod.parse_iso_timestamp(recover_at) if recover_at else None
+    recover_elapsed = recover_ts is not None and now_ts >= recover_ts
+
+    stale_cause = None
     if gen_ts is None:
-        stale_reason = "generated_at 缺失或无效"
+        stale_cause = "generated_at 缺失或无效"
     elif (now_ts - gen_ts) > fresh_s:
-        stale_reason = "generated_at 已过期"
+        stale_cause = "generated_at 已过期"
     elif chk_ts is None:
         if raw_status in ("ok", "degraded"):
-            stale_reason = "checked_at 缺失"
+            stale_cause = "checked_at 缺失"
     elif (now_ts - chk_ts) > fresh_s:
-        stale_reason = "checked_at 已过期"
+        stale_cause = "checked_at 已过期"
 
-    if stale_reason is not None:
-        return "unknown", "未知（已过期）", stale_reason
+    if stale_cause is not None:
+        last_part = f"上次核验：{last_checked_str}，" if last_checked_str else ""
+        if recover_at and recover_elapsed:
+            reason = (
+                f"已到预计恢复时间 {recover_at}（{last_part}已过期；{stale_cause}），"
+                "可以试一次，试成之前不要说能用"
+            )
+            return "unknown", "未知（已到预计恢复时间）", reason
+        if raw_status == "down" or checked_faults:
+            reason = f"{last_part}已过期（{stale_cause}）"
+            return "down", _STATUS_LABELS["down"], reason
+        reason = (
+            f"{stale_cause}（上次核验：{last_checked_str}）"
+            if last_checked_str
+            else stale_cause
+        )
+        return "unknown", "未知（已过期）", reason
+
+    if raw_status == "down":
+        return "down", _STATUS_LABELS["down"], None
+    if checked_faults:
+        return "down", _STATUS_LABELS["down"], None
+    if not has_checked:
+        return "unknown", _STATUS_LABELS["unknown"], None
     return raw_status, _STATUS_LABELS[raw_status], None
+
+
+def _harness_conclusion(eff_st, entry, unresolved_issues, stale_reason=None):
+    """Return unambiguous Chinese conclusion matching effective_harness_status."""
+    has_checked = _has_checked_at(entry)
+    if eff_st == "down":
+        reasons = []
+        if has_checked and unresolved_issues:
+            reasons.append("存在未恢复故障")
+        elif unresolved_issues and entry.get("installed") is not False and str(entry.get("login_status") or "").strip().casefold() != "need_relogin":
+            reasons.append("存在未恢复故障")
+        else:
+            if entry.get("installed") is False:
+                reasons.append("未安装")
+            if str(entry.get("login_status") or "").strip().casefold() == "need_relogin":
+                reasons.append("要重新登录")
+        if stale_reason:
+            reasons.append(stale_reason)
+        if reasons:
+            return f"现在不能用（{'；'.join(reasons)}）"
+        return "现在不能用"
+    if eff_st == "ok":
+        return "现在能用"
+    if eff_st == "degraded":
+        if stale_reason:
+            return f"现在降级异常（原因：{stale_reason}）"
+        return "现在降级异常"
+    if stale_reason:
+        if stale_reason.startswith("已到预计恢复时间"):
+            return f"不知道现在能不能用（{stale_reason}）"
+        return f"不知道现在能不能用（未知（已过期）：{stale_reason}；可以试一次，试成之前不要说能用）"
+    if not has_checked:
+        if entry.get("monitored") is False:
+            return _UNMONITORED_HARNESS_CONCLUSION
+        return _UNKNOWN_HARNESS_CONCLUSION
+    return _UNKNOWN_HARNESS_CONCLUSION
 
 
 def _login_label(value):
@@ -526,6 +655,46 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
     return results
 
 
+def _match_multi_harness_tokens(query, harnesses_payload, target_host, host_aliases, host_is_explicit=False):
+    """Match multiple space/comma-separated harness names/aliases on target_host."""
+    if not isinstance(harnesses_payload, dict):
+        return []
+    tokens = [t.strip() for t in re.split(r"[\s,，、]+", normalize(query)) if t.strip()]
+    if len(tokens) < 2:
+        return []
+    items = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+    host_items = [h for h in items if normalize_host(h.get("host") or "", host_aliases) == target_host]
+    if not host_items:
+        return []
+    matched = []
+    seen_ids = set()
+    matched_token_count = 0
+    for tok in tokens:
+        t_comp = _compact_key(tok)
+        tok_hits = []
+        for h in host_items:
+            h_keys = set()
+            for raw_k in (h.get("id"), h.get("harness")):
+                if isinstance(raw_k, str) and raw_k.strip():
+                    h_keys.add(normalize(raw_k))
+                    h_keys.add(_compact_key(raw_k))
+            for alias in _iter_aliases(h):
+                h_keys.add(normalize(alias))
+                h_keys.add(_compact_key(alias))
+            if tok in h_keys or (t_comp and t_comp in h_keys):
+                tok_hits.append(h)
+        if tok_hits:
+            matched_token_count += 1
+            for h in tok_hits:
+                hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+                if hid not in seen_ids:
+                    seen_ids.add(hid)
+                    matched.append((h, None, True))
+    if matched and (matched_token_count == len(tokens) or (host_is_explicit and matched_token_count >= 2)):
+        return matched
+    return []
+
+
 def _extract_tool_name(entry):
     for ep in entry.get("endpoints") or []:
         if isinstance(ep, str) and ep.strip().casefold().startswith("/tool/"):
@@ -583,26 +752,31 @@ def _format_model_line(entry):
 def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts):
     gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
     fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
-    eff_st, st_label, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+    eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+    has_checked = _has_checked_at(h)
+    unresolved = _unresolved_active_issues(h)
+    conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
     hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
     login = _login_label(h.get("login_status"))
     mon_tag = " | 未监控" if h.get("monitored") is False else ""
     ver = f" v{h['version']}" if h.get("version") else ""
-    stale_tag = f"（{stale_reason}）" if stale_reason else ""
-    lines = [f"- {hid}{ver} [{st_label}{stale_tag} | 登录: {login}{mon_tag}]"]
+    lines = [f"- {hid}{ver}：{conclusion} | 登录：{login}{mon_tag}"]
+    if unresolved:
+        if eff_st == "down" or has_checked:
+            for issue in unresolved:
+                lines.append(f"  未恢复故障：{issue}")
+        else:
+            for issue in unresolved:
+                lines.append(f"  备注：{issue}")
     if h.get("recover_at") and eff_st in ("degraded", "down"):
-        lines.append(f"  预计恢复: {h['recover_at']}")
-    if h.get("active_issues"):
-        issues = [str(x) for x in h["active_issues"] if x]
-        if issues:
-            lines.append("  问题: " + "; ".join(_short_note(x, 60) for x in issues[:3]))
+        lines.append(f"  预计恢复：{h['recover_at']}")
     if h.get("model_windows") is not None:
-        lines.append("  窗口: " + _short_note(json.dumps(h["model_windows"], ensure_ascii=False), 100))
+        lines.append("  窗口：" + _short_note(json.dumps(h["model_windows"], ensure_ascii=False), 100))
 
     if matched_model is not None:
         use = _harness_model_use(matched_model)
         note = f"（{_short_note(matched_model['note'], 70)}）" if matched_model.get("note") else ""
-        lines.append(f"  模型: {matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
+        lines.append(f"  模型：{matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
     else:
         listed = h.get("models") or []
         if listed:
@@ -613,24 +787,64 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
                 u = _harness_model_use(m)
                 m_parts.append(f"{m.get('model')}({_USE_LABELS[u]})")
             if m_parts:
-                lines.append("  模型: " + ", ".join(m_parts))
-        lines.append("  说明: 未在列表单列的模型默认须先问文浩（ask_first）")
+                lines.append("  模型：" + ", ".join(m_parts))
+        lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
 
     launch = h.get("launch")
     if isinstance(launch, dict):
         if launch.get("command"):
-            lines.append(f"  启动: `{launch['command']}`")
+            lines.append(f"  启动：`{launch['command']}`")
         lims = launch.get("limitations") or []
         if lims:
-            lines.append("  限制: " + "; ".join(_short_note(x, 60) for x in lims[:3]))
-        ver_info = []
-        if launch.get("verification"):
-            ver_info.append(str(launch["verification"]))
-        if launch.get("verified_at"):
-            ver_info.append(str(launch["verified_at"]))
-        if ver_info:
-            lines.append("  核验: " + " @ ".join(ver_info))
+            lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))
+        ver_status = str(launch.get("verification") or "").strip().casefold()
+        ver_at = str(launch.get("verified_at") or "").strip()
+        if ver_status == "verified":
+            lines.append(f"  启动命令核过：{ver_at}" if ver_at else "  启动命令核过")
+        elif ver_status == "unverified":
+            lines.append(f"  启动命令未核验（{ver_at}）" if ver_at else "  启动命令未核验")
+        elif ver_status:
+            lines.append(f"  启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"  启动命令状态：{launch['verification']}")
+        elif ver_at:
+            lines.append(f"  启动命令核过：{ver_at}")
     return lines
+
+
+def _sort_harnesses_by_availability(harnesses, harnesses_payload, routes_mod, now_ts):
+    gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
+    fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
+    ranked = []
+    for h in harnesses:
+        eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        ranked.append((_STATUS_RANK.get(eff_st, 2), h))
+    ranked.sort(key=lambda pair: pair[0])
+    return [h for _, h in ranked]
+
+
+def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None):
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    lines = [f"指定机器：{target_host}"]
+    for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+        if b:
+            lines.append(b)
+    lines.append(f"【派 agent / 宿主（{target_host}）】")
+    if harnesses_payload is None:
+        lines.append("  （宿主状态查不到）")
+        return "\n".join(lines)
+    if matched_entries is not None:
+        for h, m_entry, _ in matched_entries:
+            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts))
+        return "\n".join(lines)
+    all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+    host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
+    if not host_h:
+        known = sorted({normalize_host(h.get("host") or "", host_aliases) for h in all_h if h.get("host")})
+        known_txt = ", ".join(known) if known else "无"
+        lines.append(f"  （{target_host} 暂无宿主记录；已知机器：{known_txt}）")
+        return "\n".join(lines)
+    for h in _sort_harnesses_by_availability(host_h, harnesses_payload, routes_mod, now_ts):
+        lines.extend(_format_harness_block(h, None, harnesses_payload, routes_mod, now_ts))
+    return "\n".join(lines)
 
 
 def _match_purpose(query):
@@ -666,23 +880,27 @@ def _render_overview(target_host, host_is_explicit, models_payload, models_meta,
             known_txt = ", ".join(known) if known else "无"
             lines.append(f"  （{target_host} 暂无宿主记录；已知机器：{known_txt}）")
         else:
-            for h in host_h:
-                eff_st, st_label, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+            for h in _sort_harnesses_by_availability(host_h, harnesses_payload, routes_mod, now_ts):
+                eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+                has_checked = _has_checked_at(h)
+                unresolved = _unresolved_active_issues(h)
+                conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
                 hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
                 login = _login_label(h.get("login_status"))
                 extra = []
-                if stale_reason:
-                    extra.append(stale_reason)
                 if h.get("monitored") is False:
                     extra.append("未监控")
                 if h.get("version"):
                     extra.append(f"v{h['version']}")
                 if h.get("recover_at") and eff_st in ("degraded", "down"):
-                    extra.append(f"恢复={h['recover_at']}")
-                if h.get("active_issues"):
-                    extra.append(f"问题{len(h['active_issues'])}条")
+                    extra.append(f"预计恢复：{h['recover_at']}")
+                if unresolved:
+                    if eff_st == "down" or has_checked:
+                        extra.append("未恢复故障：" + "；".join(unresolved))
+                    else:
+                        extra.append("备注：" + "；".join(unresolved))
                 ext_txt = " | " + " | ".join(extra) if extra else ""
-                lines.append(f"  - {hid}: {st_label} | 登录={login}{ext_txt}")
+                lines.append(f"  - {hid}：{conclusion} | 登录：{login}{ext_txt}")
 
     lines.append("【CPA 模型与工具（8317）】")
     if models_payload is None:
@@ -715,11 +933,11 @@ def _render_overview(target_host, host_is_explicit, models_payload, models_meta,
         retired_n = len(models_payload.get("retired") or [])
         lines.append(
             f"  状态：ok={counts['ok']} / degraded={counts['degraded']} / down={counts['down']} / 近期没用过(可试)={counts['unknown']}"
-            f" | 可直用ok={len(direct_ok)} | 须先问ok={ask_ok} | 禁直调={ban_count} | 已下线={retired_n}"
+            f" | 不用先问ok={len(direct_ok)} | 须先问ok={ask_ok} | 禁直调={ban_count} | 已下线={retired_n}"
         )
         if direct_ok:
             shown = ", ".join(direct_ok[:6]) + (f" 等{len(direct_ok)}个" if len(direct_ok) > 6 else "")
-            lines.append(f"  可直用(ok)：{shown}")
+            lines.append(f"  不用先问(ok)：{shown}")
         if degraded_items:
             shown = ", ".join(degraded_items[:5]) + (f" 等{len(degraded_items)}个" if len(degraded_items) > 5 else "")
             lines.append(f"  异常/降级：{shown}")
@@ -826,9 +1044,17 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 continue
             if normalize_host(h.get("host") or "", host_aliases) != target_host:
                 continue
-            eff_st, st_label, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+            eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+            if eff_st == "down":
+                continue
             hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
             st_rank = _STATUS_RANK.get(eff_st, 2)
+            if eff_st == "ok":
+                p_st_label = "现在能用"
+            elif eff_st == "degraded":
+                p_st_label = "现在降级异常"
+            else:
+                p_st_label = "不知道现在能不能用，可试一次，试成前别说能用"
             for m in h.get("models") or []:
                 if not isinstance(m, dict):
                     continue
@@ -847,7 +1073,8 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 if not include:
                     continue
                 mon_note = " | 未监控" if h.get("monitored") is False and eff_st == "unknown" else ""
-                h_line = f"- {hid}:{m.get('model')} [{st_label}{mon_note}]"
+                stale_note = f" | {stale_reason}" if stale_reason else ""
+                h_line = f"- {hid}:{m.get('model')} [{p_st_label}{stale_note}{mon_note}]"
                 cand = {"id": f"{hid}:{m.get('model')}", "rank": st_rank, "kind_rank": 0, "line": h_line}
                 if use == "direct":
                     direct_harness.append(cand)
@@ -870,10 +1097,10 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
         return texts[:limit] + [f"- ...另 {len(texts) - limit} 项"]
 
     if direct_all:
-        lines.append("可直接用（direct）：")
+        lines.append("不用先问（direct）：")
         lines.extend(_cap(direct_all, 4))
     else:
-        lines.append("可直接用（direct）：无")
+        lines.append("不用先问（direct）：无")
 
     if ask_all:
         lines.append("须先问文浩（ask_first）：")
@@ -1017,14 +1244,22 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
             lines.extend(_retired_lines(item, src_label))
         return "\n".join(lines), 0
 
-    # Explicit host-only query (e.g. "71" or "cascades 哪些能用")
-    if normalize(effective_query) == "overview":
-        return _render_overview(
-            target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+    # Explicit host-only or host + all query (e.g. "docker3", "docker3 all", "all docker3", "--host docker3 all")
+    if host_is_explicit and normalize(effective_query) in _HOST_ALL_QUERIES:
+        return _render_host_harnesses(
+            target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts
         ), 0
 
     # Priority 2: exact ID / alias / harness-model / family match across both endpoints
     harness_hits = _match_harness_entries(effective_query, harnesses_payload, target_host, host_aliases, host_scoped=host_from_text)
+    if not harness_hits:
+        multi_hits = _match_multi_harness_tokens(
+            effective_query, harnesses_payload, target_host, host_aliases, host_is_explicit=host_is_explicit
+        )
+        if multi_hits:
+            return _render_host_harnesses(
+                target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=multi_hits
+            ), 0
     matched_by_harness_name = any(by_h for _, _, by_h in harness_hits)
     model_hits = _match_model_entries(effective_query, models_payload)
     if host_from_text and matched_by_harness_name:
@@ -1143,22 +1378,54 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
     for h, m_entry, _ in harness_hits:
         gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
         fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
-        eff_st, st_label, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        has_checked = _has_checked_at(h)
+        unresolved = _unresolved_active_issues(h)
+        conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
         use = _harness_model_use(m_entry) if m_entry is not None else "ask_first"
-        candidates.append({
+        if eff_st == "down":
+            h_state = "down"
+            h_status_label = "现在不能用"
+            if has_checked and unresolved:
+                reasons = [f"存在未恢复故障：{'；'.join(unresolved)}"]
+                if stale_reason:
+                    reasons.append(stale_reason)
+                h_notice = f"现在不能用（{'；'.join(reasons)}）"
+            else:
+                h_notice = conclusion
+        elif eff_st == "ok":
+            h_state = "available"
+            h_status_label = "现在能用"
+            h_notice = None
+        elif eff_st == "degraded":
+            h_state = "degraded"
+            h_status_label = "现在降级异常"
+            h_notice = conclusion
+        else:
+            h_state = "unknown"
+            h_status_label = conclusion
+            h_notice = conclusion
+        h_cand = {
             "id": h.get("id"),
             "kind": "harness",
             "host": normalize_host(h.get("host") or "", host_aliases),
             "model": m_entry.get("model") if m_entry else h.get("default_model"),
-            "state": "available" if eff_st == "ok" else ("unavailable" if eff_st == "down" else eff_st),
-            "status_label": st_label,
+            "state": h_state,
+            "status_label": h_status_label,
             "stale_reason": stale_reason,
             "login_status": h.get("login_status") or "unknown",
             "use": use,
             "ask_first": use != "direct",
             "command": (h.get("launch") or {}).get("command") if isinstance(h.get("launch"), dict) else None,
             "note": m_entry.get("note") if m_entry else None,
-        })
+        }
+        if unresolved and (eff_st == "down" or has_checked):
+            h_cand["active_issues"] = unresolved
+        if h.get("recover_at") and eff_st in ("degraded", "down"):
+            h_cand["recover_at"] = h["recover_at"]
+        if h_notice:
+            h_cand["notice"] = h_notice
+        candidates.append(h_cand)
 
     for m in model_hits:
         kind = str(m.get("entry_kind") or m.get("type") or "model")
@@ -1171,7 +1438,12 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
         else:
             m_state = "available" if st == "ok" else ("unavailable" if st == "down" else st)
             m_cmd = _model_bare_cmd(m)
-            m_notice = None
+            if st == "unknown":
+                m_notice = _UNKNOWN_HARNESS_CONCLUSION
+            elif st == "down":
+                m_notice = "现在不能用"
+            else:
+                m_notice = None
         cand = {
             "id": m.get("id"),
             "kind": "tool" if kind == "tool" else "model",
@@ -1279,13 +1551,26 @@ def main(argv=None):
                     print(json.dumps(result, ensure_ascii=False))
                 print(f"名称对应多个目标：{', '.join(result.get('matches') or [])}", file=sys.stderr)
                 return 1
-            if result.get("state") != "available":
+            state = result.get("state")
+            if state == "unknown":
                 if args.json:
                     print(json.dumps(result, ensure_ascii=False))
                 else:
                     print(_format_resolved_text(result))
-                reason = result.get("notice") or result.get("stale_reason") or f"state={result.get('state')}"
-                print(f"目标不可用 ({result.get('state')}): {reason}", file=sys.stderr)
+                print(result.get("notice") or _UNKNOWN_HARNESS_CONCLUSION, file=sys.stderr)
+                return 0
+            if state != "available":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(_format_resolved_text(result))
+                reason = result.get("notice") or result.get("stale_reason") or f"state={state}"
+                if state in ("down", "unavailable"):
+                    print(reason if str(reason).startswith(("现在不能用", "已下线")) else f"现在不能用 ({state}): {reason}", file=sys.stderr)
+                elif state == "degraded":
+                    print(reason if str(reason).startswith("现在降级异常") else f"现在降级异常 ({state}): {reason}", file=sys.stderr)
+                else:
+                    print(f"目标不可用 ({state}): {reason}", file=sys.stderr)
                 return 1
             if args.json:
                 print(json.dumps(result, ensure_ascii=False))
