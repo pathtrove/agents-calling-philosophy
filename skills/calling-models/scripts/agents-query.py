@@ -20,6 +20,15 @@ GATEWAY_POINTER = (
 )
 
 STOP_ASK_FALLBACK = "若免问通道均不可用或报错，立即停下问用户，勿擅自改用 ask_first 模型或高价子代理。"
+BOTH_DOWN_STOP_MSG = (
+    "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+    "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
+    "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
+)
+MODELS_DOWN_STOP_MSG = (
+    "现在查不到模型名单（/tools-status/models 不可用且无缓存），分不清哪些模型要先问；"
+    "宿主里标了「不用先问」且现在能用的，可以用；除此之外请停下来问用户，不要自己挑贵的，也不要一个个试。"
+)
 
 _GATEWAY_EXACT = {
     "gateway",
@@ -1219,10 +1228,21 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
     )
     if models_payload is None and harnesses_payload is None:
         msg = (
+            f"{BOTH_DOWN_STOP_MSG}\n"
             f"模型状态：查不到（{models_meta.get('error')}）\n"
             f"宿主状态：查不到（{harnesses_meta.get('error')}）"
         )
         return msg, 2
+
+    text, rc = _render_ask_with_payloads(
+        name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+    )
+    if models_payload is None:
+        text = f"{MODELS_DOWN_STOP_MSG}\n{text}"
+    return text, rc
+
+
+def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
 
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     target_host, effective_query, host_is_explicit, host_from_text = _prepare_host_and_query(
@@ -1332,6 +1352,7 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
     )
     if models_payload is None and harnesses_payload is None:
         raise RuntimeError(
+            f"{BOTH_DOWN_STOP_MSG}\n"
             f"模型状态与宿主状态均不可用：models={models_meta.get('error')}; harnesses={harnesses_meta.get('error')}"
         )
 

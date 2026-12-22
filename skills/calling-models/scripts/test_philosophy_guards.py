@@ -1460,6 +1460,105 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertNotIn("wsl/stale-fault-ok:sf-model", p_purp.stdout)
         self.assertIn("wsl/recover-elapsed:re-model", p_purp.stdout)
 
+    def test_docs_670_both_down_stop_message_and_hook_deny_text(self):
+        stop_msg = (
+            "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+            "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
+            "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
+        )
+        models_down_msg = (
+            "现在查不到模型名单（/tools-status/models 不可用且无缓存），分不清哪些模型要先问；"
+            "宿主里标了「不用先问」且现在能用的，可以用；除此之外请停下来问用户，不要自己挑贵的，也不要一个个试。"
+        )
+        # (a) Both unreachable with NO cache -> CLI ask and MCP agents_ask both start with stop_msg
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 503
+        p_both = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_both.returncode, 2)
+        self.assertTrue(p_both.stderr.startswith(stop_msg + "\n"), f"unexpected stderr: {p_both.stderr!r}")
+        self.assertIn("模型状态：查不到", p_both.stderr)
+        self.assertIn("宿主状态：查不到", p_both.stderr)
+
+        mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
+        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST")}
+        try:
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            res = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
+            txt = res["result"]["content"][0]["text"]
+            self.assertTrue(res["result"].get("isError"))
+            self.assertTrue(txt.startswith(stop_msg + "\n"), f"unexpected MCP text: {txt!r}")
+            self.assertIn("模型状态：查不到", txt)
+            self.assertIn("宿主状态：查不到", txt)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # (b) Only models unreachable with NO cache (harnesses ok) -> Case 2 first sentence (CLI & MCP)
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 200
+        p_models_down = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_models_down.returncode, 0, p_models_down.stderr)
+        self.assertTrue(p_models_down.stdout.startswith(models_down_msg + "\n"), f"unexpected stdout: {p_models_down.stdout!r}")
+        self.assertNotIn(stop_msg, p_models_down.stdout)
+        self.assertIn("harnesses=live", p_models_down.stdout)
+
+        try:
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            res_m = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
+            txt_m = res_m["result"]["content"][0]["text"]
+            self.assertFalse(res_m["result"].get("isError"))
+            self.assertTrue(txt_m.startswith(models_down_msg + "\n"), f"unexpected MCP text: {txt_m!r}")
+            self.assertNotIn(stop_msg, txt_m)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # (c) Only harnesses unreachable (models ok) -> NEITHER stop sentence
+        (self.cache_dir / "harnesses.json").unlink(missing_ok=True)
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 503
+        p_harnesses_down = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_harnesses_down.returncode, 0, p_harnesses_down.stderr)
+        self.assertNotIn(stop_msg, p_harnesses_down.stdout)
+        self.assertNotIn(stop_msg, p_harnesses_down.stderr)
+        self.assertNotIn(models_down_msg, p_harnesses_down.stdout)
+        self.assertNotIn(models_down_msg, p_harnesses_down.stderr)
+
+        # (d) Both live endpoints unreachable, but cache exists -> NEITHER stop sentence
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 200
+        self.assertEqual(self.run_cli("ask", "--", "现在哪些能用").returncode, 0)
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 503
+        p_cached = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
+        self.assertNotIn(stop_msg, p_cached.stdout)
+        self.assertNotIn(stop_msg, p_cached.stderr)
+        self.assertNotIn(models_down_msg, p_cached.stdout)
+        self.assertNotIn(models_down_msg, p_cached.stderr)
+
+        # (e) guard_expensive_subagent.py deny message mentions other expensive models too
+        tp = Path(self.tmp.name) / "t.jsonl"
+        tp.write_text(json.dumps({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "找个更强的模型"}}, ensure_ascii=False) + "\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(HOOK_SCRIPT)],
+            input=json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": str(tp)}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reason = json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("换成别的贵模型（opus、sonnet、fable 等）也一样要先问。", reason)
+
 
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
