@@ -78,14 +78,14 @@ def start_mock():
 
         def answer(self, method, path, query, body):
             if method == 'GET' and path == '/tool/':
-                return self.reply(200, {'object': 'list', 'data': [{'id': 'jev'}, {'id': 'vela'}, {'id': 'mineru'}, {'id': 'oxr'}]})
+                return self.reply(200, {'object': 'list', 'data': [{'id': 'jev'}, {'id': 'mineru'}, {'id': 'oxr'}]})
             if method == 'GET' and path == '/tool/jev/schema':
                 return self.reply(200, {'tool': 'jev', 'endpoints': []})
             if method == 'GET' and path == '/tool/jev/health':
                 return self.reply(200, {'status': 'ok'})
             if method == 'GET' and path == '/tool/jev/models':
                 return self.reply(500, {'error': 'upstream refused token ' + KEY})
-            if method == 'POST' and path in ('/tool/jev/systemone', '/tool/vela/systemone'):
+            if method == 'POST' and path == '/tool/jev/systemone':
                 return self.judge(body)
             if path.startswith('/tool/oxr/'):
                 return self.oxr(method, path, body)
@@ -277,7 +277,7 @@ class ToolCallTests(unittest.TestCase):
     def posts(self, path):
         return [c for c in self.mock.calls if c['method'] == 'POST' and c['path'] == path]
 
-    # jev and vela
+    # jev (and retired vela)
 
     def test_jev_judgment_goes_to_the_tool_path(self):
         self.write_rows([self.row('j1', 'normal')])
@@ -294,7 +294,7 @@ class ToolCallTests(unittest.TestCase):
         self.write_rows([self.row('ok1', 'normal'), self.row('obj', {'context': 'a', 'answer': 'b'})])
         result = self.batch('jev', '--model', 'm1')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('vela', result.stderr)
+        self.assertIn('d3-ultra', result.stderr)
         self.assertEqual(self.mock.calls, [])
         self.assertFalse(self.output.exists())
 
@@ -314,22 +314,20 @@ class ToolCallTests(unittest.TestCase):
         self.assertIn('upstream prefix', result.stderr)
         self.assertEqual(self.mock.calls, [])
 
-    def test_vela_accepts_object_state_and_span_question(self):
-        row = self.row('v1', {'context': 'Paris is in France.', 'answer': 'Paris is in Germany.'})
-        row['questions'] = {'s': {'type': 'span', 'criteria': ['unsupported']}}
-        self.write_rows([row])
-        result = self.batch('vela', '--model', 'vm')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.output_rows()[0]['ok'])
-        call, = self.posts('/tool/vela/systemone')
-        body = json.loads(call['body'])
-        self.assertEqual(body['state'], {'context': 'Paris is in France.', 'answer': 'Paris is in Germany.'})
-
-    def test_vela_needs_a_model(self):
-        self.write_rows([self.row('v2', 'normal')])
-        result = self.batch('vela')
+    def test_vela_is_retired_with_migration_hint(self):
+        self.write_rows([self.row('v1', 'normal')])
+        result = self.batch('vela', '--model', 'd3-ultra')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('model', result.stderr)
+        self.assertIn('retired', result.stderr)
+        self.assertIn('d3-ultra', result.stderr)
+        self.assertEqual(self.mock.calls, [])
+
+    def test_vela_retired_detected_after_api_flag(self):
+        for argv in (('--api', 'tool', 'vela', '--list-models'), ('--api=tool', 'vela', '--health')):
+            result = self.run_tool(*argv)
+            self.assertEqual(result.returncode, 2, argv)
+            self.assertIn('retired', result.stderr, argv)
+            self.assertIn('d3-ultra', result.stderr, argv)
         self.assertEqual(self.mock.calls, [])
 
     def test_429_is_retried_after_retry_after(self):
