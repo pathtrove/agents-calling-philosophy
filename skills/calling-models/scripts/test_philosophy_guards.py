@@ -1731,9 +1731,12 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertEqual(self.mock.chat_calls, 0)
 
         # 3. Approval naming astra (ASCII adjacent to Chinese, uppercase, separator variant, full ID) -> allowed
+        p_bare_q = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "能不能用astra？")
+        self.assertEqual(p_bare_q.returncode, 2, p_bare_q.stderr)
+        self.assertNotIn("ask_first 已放行", p_bare_q.stderr)
+
         for good in (
             "同意用astra",
-            "能不能用astra？",
             "用 ASTRA",
             "用 gpt 6.3 astra 复核",
             "用 suige/gpt-6.3-astra",
@@ -1797,7 +1800,12 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
 
     def make_transcript(self, records):
         path = Path(self.tmp.name) / "transcript.jsonl"
-        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        stamped = []
+        for idx, r in enumerate(records):
+            if isinstance(r, dict) and "timestamp" not in r:
+                r = dict(r, timestamp=_iso_offset(-(len(records) - idx) * 10))
+            stamped.append(r)
+        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in stamped) + "\n", encoding="utf-8")
         return str(path)
 
     def run_hook(self, payload):
@@ -1848,13 +1856,13 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
 
     def test_user_explicitly_named_opus_allowed(self):
         tp = self.make_transcript([
-            {"type": "user", "message": {"role": "user", "content": "用 opus 帮我复核一下 plan.md"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus 帮我复核一下 plan.md"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
 
     def test_clause_level_allow_and_deny(self):
         tp = self.make_transcript([
-            {"type": "user", "message": {"role": "user", "content": "用 opus，不要用 fable"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus，不要用 fable"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
         self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp}), "fable")
@@ -1875,7 +1883,7 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         tp = self.make_transcript([
             {"type": "user", "message": {"role": "user", "content": "帮我复核一下"}},
             {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "免问通道不通，是否同意改用 opus？"}]}},
-            {"type": "user", "message": {"role": "user", "content": "可以"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "可以"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
         self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp}), "astra")
@@ -1980,12 +1988,12 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp_human_fable}))
 
-        # 5. Missing origin with promptSource="sdk" still allowed, and prior human turn before compact summary preserved
+        # 5. Missing origin with promptSource="sdk" (claude -p) is now rejected; prior human turn before compact summary preserved
         tp_sdk = self.make_transcript([
             {"type": "user", "promptSource": "sdk",
              "message": {"role": "user", "content": "请用 opus 复核"}},
         ])
-        self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_sdk}))
+        self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_sdk}), "opus")
 
         tp_before_compact = self.make_transcript([
             {"type": "user", "origin": {"kind": "human"},
@@ -1996,9 +2004,16 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp_before_compact}))
 
     def test_fail_open_on_bad_inputs(self):
-        for raw in ("", "{bad json", json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}}), json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": "/nonexistent/path/t.jsonl"})):
+        for raw in ("", "{bad json"):
             with self.subTest(raw=raw):
                 self.assert_allowed(self.run_hook(raw))
+        # Confirmed expensive model with missing/nonexistent transcript is fail-closed in v0.4.1
+        for raw in (
+            json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}}),
+            json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": "/nonexistent/path/t.jsonl"}),
+        ):
+            with self.subTest(raw=raw):
+                self.assert_denied(self.run_hook(raw), "opus")
 
     def test_hook_script_has_no_forbidden_injection_keys(self):
         src = HOOK_SCRIPT.read_text(encoding="utf-8")

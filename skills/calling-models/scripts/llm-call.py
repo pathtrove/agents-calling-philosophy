@@ -94,6 +94,20 @@ def _routes():
     return module
 
 
+def _approval_guard():
+    """_approval_guard.py beside this script (loaded by path: callers may run python3 -I)."""
+    import importlib.util
+    mod = sys.modules.get('agents_approval_guard')
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(
+        'agents_approval_guard', os.path.join(os.path.dirname(os.path.realpath(__file__)), '_approval_guard.py'))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules['agents_approval_guard'] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_route_rows(local_dir):
     r = _routes()
     if local_dir:
@@ -280,7 +294,8 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             file=sys.stderr,
         )
         sys.exit(2)
-    if not _approval_names_model(approval, model, aliases=aliases):
+    ag = _approval_guard()
+    if not ag.approval_names_model(approval, model, aliases=aliases):
         print(
             '[已拦截] 这句话没有点名 %s（型号名、系列名或登记别名），不算同意；'
             '请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。'
@@ -289,7 +304,51 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             file=sys.stderr,
         )
         sys.exit(2)
-    print('[ask_first 已放行] user-approval: %s' % approval, file=sys.stderr)
+    stance = ag.evaluate_approval_quote(approval, model, target_aliases=aliases)
+    if stance == 'deny':
+        print(
+            '[已拦截] 这句话是否定或禁用 %s，不算同意；'
+            '请停下来向用户确认，不要换别的要先问的模型或改用其他命令绕过。'
+            % model,
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if stance != 'approve':
+        print(
+            '[已拦截] 这句话只是提及或询问 %s，没有明确同意使用；'
+            '请先停下来等用户明确同意后再附 --user-approval 重新执行。'
+            '（若用户是在回答一个点明了该型号的问题，如“能不能用该型号？”→“同意”，请把提问和回答一起放进 --user-approval。）'
+            % model,
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    codex_tid = os.environ.get('CODEX_THREAD_ID', '').strip()
+    if codex_tid:
+        res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases)
+        if not res.approved:
+            print(
+                '[已拦截] Codex 会话记录中未能核验该 --user-approval 原话（原因：%s）；'
+                '请不要伪造或复用过期授权，先停下来重新询问用户。'
+                % res.reason,
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        ag.append_approval_audit(
+            program='llm-call.py',
+            model=model,
+            quote=res.quote,
+            approved_at=res.approved_at,
+            source=res.source,
+        )
+    else:
+        ag.append_approval_audit(
+            program='llm-call.py',
+            model=model,
+            quote=approval,
+            approved_at='',
+            source='standalone_cli_quote',
+        )
+    print('[ask_first 已放行] user-approval: %s' % ag.scrub_secrets(approval), file=sys.stderr)
 
 
 def _is_local_8317_url(url):

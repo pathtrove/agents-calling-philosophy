@@ -11,6 +11,17 @@
             "onFailure": "continue"
           }
         ]
+      },
+      {
+        "matcher": "Bash|mcp__plugin_wsl-bridge_wsl-bridge__bash|mcp__wsl-bridge__bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_cli_command.py\" --harness claude",
+            "timeout": 10,
+            "onFailure": "continue"
+          }
+        ]
       }
     ]
   }
