@@ -796,16 +796,40 @@ def _fmt_ask_cell(target):
     return f"是（{reason}）" if reason else "是"
 
 
+def _fmt_say_cell(primary, aliases):
+    seen = set()
+    items = []
+    for raw in [primary, *(aliases or [])]:
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        items.append(f"`{_md_cell(val)}`")
+    return "、".join(items)
+
+
+_TABLE2_STATE_LABELS = {
+    "unavailable": "【已下线/不可用】",
+    "restricted": "【受限】",
+    "unverified": "【待核】",
+}
+
+
 def render_entries_markdown(targets_data, route_rows):
-    """Deterministically render local/entries.md from targets.json + api-routes.tsv."""
+    """Deterministically render local/entries.md from targets.json + api-routes.tsv.
+
+    Every table uses Column 0 == `说法` with backticked id + aliases so older
+    agents 0.3.0 `matching_entries()` callers remain 100% compatible.
+    """
     routes_by_id = _routes_index(route_rows)
     targets = [t for t in (targets_data.get("targets") or []) if isinstance(t, dict)]
     available = sorted([t for t in targets if t.get("state") == "available"], key=lambda t: t.get("id", ""))
-    limited = sorted(
-        [t for t in targets if t.get("state") in ("restricted", "unverified")],
-        key=lambda t: t.get("id", ""),
+    non_available = sorted(
+        [t for t in targets if t.get("state") in ("restricted", "unverified", "unavailable")],
+        key=lambda t: ({"unavailable": 0, "restricted": 1, "unverified": 2}.get(t.get("state"), 9), t.get("id", "")),
     )
-    unavailable = sorted([t for t in targets if t.get("state") == "unavailable"], key=lambda t: t.get("id", ""))
 
     updated_at = targets_data.get("updated_at") or ""
     lines = [
@@ -820,13 +844,13 @@ def render_entries_markdown(targets_data, route_rows):
         "",
         "## 表一：可用入口",
         "",
-        "| ID | 别名 | 模型 | 类型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 最近核验 | 备注 |",
+        "| 说法 | ID | 模型 | 类型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 最近核验 | 备注 |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for t in available:
         row = [
+            _fmt_say_cell(t.get("id", ""), t.get("aliases")),
             f"`{_md_cell(t.get('id', ''))}`",
-            _fmt_aliases_cell(t),
             f"`{_md_cell(t['model'])}`" if t.get("model") else "",
             _md_cell(t.get("kind", "")),
             _fmt_entry_cell(t, routes_by_id),
@@ -840,46 +864,27 @@ def render_entries_markdown(targets_data, route_rows):
 
     lines.extend([
         "",
-        "## 表二：受限或未验收入口",
+        "## 表二：受限 / 待核 / 已下线",
         "",
-        "| ID | 别名 | 状态 | 模型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 原因 / 替代 | 备注 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| 说法 | ID | 状态 | 替代 | 原因 / 备注 |",
+        "|---|---|---|---|---|",
     ])
-    for t in limited:
-        rr = []
+    for t in non_available:
+        details = []
         if t.get("reason"):
-            rr.append(_md_cell(t["reason"]))
-        if t.get("replacement"):
-            rr.append(f"替代：`{_md_cell(t['replacement'])}`")
+            details.append(_md_cell(t["reason"]))
+        if t.get("notes"):
+            details.append(_md_cell(t["notes"]))
+        if t.get("invoke") and t.get("state") != "unavailable":
+            details.append(f"调用：{_md_cell(t['invoke'])}")
+        if t.get("ask_first"):
+            details.append(f"先问：{_fmt_ask_cell(t)}")
         row = [
+            _fmt_say_cell(t.get("id", ""), t.get("aliases")),
             f"`{_md_cell(t.get('id', ''))}`",
-            _fmt_aliases_cell(t),
-            _md_cell(t.get("state", "")),
-            f"`{_md_cell(t['model'])}`" if t.get("model") else "",
-            _fmt_entry_cell(t, routes_by_id),
-            _md_cell(t.get("machines", "")),
-            _md_cell(t.get("invoke", "")),
-            _fmt_ask_cell(t),
-            "；".join(rr),
-            _md_cell(t.get("notes", "")),
-        ]
-        lines.append("| " + " | ".join(row) + " |")
-
-    lines.extend([
-        "",
-        "## 表三：已下线 / 不可用",
-        "",
-        "| ID | 别名 | 状态 | 原因 | 替代 | 备注 |",
-        "|---|---|---|---|---|---|",
-    ])
-    for t in unavailable:
-        row = [
-            f"`{_md_cell(t.get('id', ''))}`",
-            _fmt_aliases_cell(t),
-            _md_cell(t.get("state", "")),
-            _md_cell(t.get("reason", "")),
+            _TABLE2_STATE_LABELS.get(t.get("state"), _md_cell(t.get("state", ""))),
             f"`{_md_cell(t['replacement'])}`" if t.get("replacement") else "",
-            _md_cell(t.get("notes", "")),
+            "；".join(details),
         ]
         lines.append("| " + " | ".join(row) + " |")
 
@@ -887,20 +892,18 @@ def render_entries_markdown(targets_data, route_rows):
     if isinstance(families, dict) and families:
         lines.extend([
             "",
-            "## 家族消歧",
+            "## 表三：多候选家族（请按场景选择）",
             "",
-            "| 家族名 | 别名 | 候选 ID | 说明 |",
-            "|---|---|---|---|",
+            "| 说法 | 候选列表 | 说明 |",
+            "|---|---|---|",
         ])
         for fkey in sorted(families):
             fobj = families[fkey]
             if not isinstance(fobj, dict):
                 continue
-            faliases = "、".join(f"`{_md_cell(a)}`" for a in (fobj.get("aliases") or []) if isinstance(a, str) and a.strip())
             cands = "、".join(f"`{_md_cell(c)}`" for c in (fobj.get("candidates") or []) if isinstance(c, str) and c.strip())
             lines.append("| " + " | ".join([
-                f"`{_md_cell(fkey)}`",
-                faliases,
+                _fmt_say_cell(fkey, fobj.get("aliases")),
                 cands,
                 _md_cell(fobj.get("note", "")),
             ]) + " |")
@@ -918,7 +921,6 @@ def render_entries_markdown(targets_data, route_rows):
         lines.extend(pending_items)
 
     return "\n".join(lines).rstrip("\n") + "\n"
-
 
 def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
     """Resolve a target by id, alias, or family and enrich it from api-routes.tsv."""

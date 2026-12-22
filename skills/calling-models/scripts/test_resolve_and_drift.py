@@ -1122,6 +1122,25 @@ class SingleSourceAskAndDriftTests(unittest.TestCase):
             checks,
         )
 
+
+    def test_rendered_entries_compat_with_legacy_030_matching_entries(self):
+        entries_text = (self.local / "entries.md").read_text(encoding="utf-8")
+        headers = [line for line in entries_text.splitlines() if line.startswith("| ") and ("| ID |" in line or "| 候选列表 |" in line)]
+        self.assertEqual(len(headers), 3, headers)
+        for header in headers:
+            self.assertTrue(header.startswith("| 说法 |"), header)
+        # Every target id/alias and family key/alias resolves cleanly via legacy matching_entries()
+        for target in self.targets_data["targets"]:
+            for key in [target["id"], *target["aliases"]]:
+                hits = list(agents_query.matching_entries(entries_text, agents_query.normalize(key)))
+                self.assertEqual(len(hits), 1, f"{key}: {hits}")
+        for fkey, fobj in self.targets_data["families"].items():
+            for key in [fkey, *fobj["aliases"]]:
+                hits = list(agents_query.matching_entries(entries_text, agents_query.normalize(key)))
+                self.assertEqual(len(hits), 1, f"{key}: {hits}")
+        vela_hits = list(agents_query.matching_entries(entries_text, "vela"))
+        self.assertIn("【已下线/不可用】", vela_hits[0][2]["状态"])
+
     def test_mcp_agents_ask_uses_local_targets(self):
         mcp_mod = _load("agents_mcp_al3", HERE / "agents-mcp.py")
         with mock.patch.dict(os.environ, {"AGENTS_LOCAL_ROOT": str(self.local)}, clear=False):
