@@ -8,14 +8,25 @@ Tool-specific rules stay in that tool's module.
 """
 import importlib
 
-NAMES = ('jev', 'vela', 'mineru', 'oxr', 'gemini')
+NAMES = ('jev', 'mineru', 'oxr', 'gemini')
 
 
 class ToolError(Exception):
     """An input or argument refused before any request; the message is shown as is."""
 
 
+RETIRED_MESSAGES = {
+    'vela': (
+        "tool 'vela' has been retired; migrate standard judgment tasks to "
+        "'tool-call.py jev --model d3-ultra' "
+        "(flatten object states into a single string state; extractive span questions have no drop-in replacement)"
+    ),
+}
+
+
 def load(name):
+    if name in RETIRED_MESSAGES:
+        raise ToolError(RETIRED_MESSAGES[name])
     if name not in NAMES:
         raise ToolError('unknown tool: %s (known: %s)' % (name, ', '.join(NAMES)))
     return importlib.import_module('tools.' + name)

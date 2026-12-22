@@ -60,5 +60,5 @@ Gemini 不走本脚本（2026-10-25 本机所有者定，账号安全）；脚�
 
 ## 与 tool-call.py 的分工
 
-- 批量分类、筛选、打分先在 `tool-call.py jev` 上调优问法、选项和输入（如切图、局部上下文），实测精召仍不达标时再升级到本脚本；`jev`、`vela` 及 `mineru`、`oxr` 均走 `tool-call.py`，用法见 `references/tools.md`（旧的 `jev-call.py` 仍可用，内部转调 `tool-call.py jev`）。
+- 批量分类、筛选、打分先在 `tool-call.py jev` 上调优问法、选项和输入（如切图、局部上下文），实测精召仍不达标时再升级到本脚本；`jev`、`mineru`、`oxr` 均走 `tool-call.py`，用法见 `references/tools.md`（旧的 `jev-call.py` 仍可用，内部转调 `tool-call.py jev`）。
 - 除上节「Gemini 不经本脚本」等文档明确列出的例外外，所有直接调 LLM API 的批量调用统一走 `scripts/llm-call.py`，不另写平行封装或自建请求循环，以保留默认思考开关、前缀预热、流式空闲超时与断线续跑保护。

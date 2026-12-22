@@ -1,6 +1,6 @@
 # agents-calling-philosophy
 
-Portable **model calling** plugin with the `agents_ask` MCP tool and two JSONL clients for direct LLM APIs and gateway tools (jev, vela, mineru, oxr, gemini).
+Portable **model calling** plugin with the `agents_ask` MCP tool and two JSONL clients for direct LLM APIs and gateway tools (jev, mineru, oxr, gemini).
 
 本机 inventory 与凭据**不进本仓库**。只装插件即可调用：路由表与目标解析默认始终以私有仓库 `DearCaat/agents-local` `origin/main` 为真源并缓存 5 分钟（300 秒，需该私库读取权限）；每台机器只需放好凭据（`~/.config/agents/credentials.env`，或数据根下 `private/credentials.env`）。仅当需要本机覆盖清单时再显式设置 `AGENTS_LOCAL_ROOT`，Claude Code / Codex / Grok 共用。
 

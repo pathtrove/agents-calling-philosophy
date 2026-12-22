@@ -3,7 +3,6 @@
 CPA 在 8317 上提供工具网关，路径为 `/tool/<名字>/...`。客户端是 `scripts/tool-call.py`，每个工具一个模块（`scripts/tools/<名字>.py`）。当前工具：
 
 - `jev`：判定（选项、是/否、打分），普通题型，字符串 state。
-- `vela`：判定，接受对象 state 与 span 题（抽取式标注）。
 - `mineru`：文档解析（MinerU 4.1.2 任务接口：JSON 提交、PUT 上传、轮询、下载 zip）。
 - `oxr`：文档解析（OXR 解析器，每个文件一次同步请求，返回 Markdown 与 JSON）。
 - `gemini`：Gemini Web 会话（`/tool/gemini`，通过子进程委派给 `cpa-gemini` 执行单轮或批量轮次）。
@@ -25,14 +24,13 @@ tool-call.py jev --health            # 健康状态（GET /tool/jev/health）
 
 ```
 tool-call.py jev --in items.jsonl --out results.jsonl --model <模型id>
-tool-call.py vela --in items.jsonl --out results.jsonl --model <模型id>
 tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 ```
 
 常用选项：
 
-- `-j N`：并发。默认 jev 1024、vela 64、mineru 4、oxr 1。客户端不替网关限流，排队与退避由服务端做。
-- `--timeout S`：单个请求的秒数。jev、vela 默认 160；mineru 默认 3600，同时也是单个文件的总等待上限；oxr 默认 3600。
+- `-j N`：并发。默认 jev 128、mineru 4、oxr 1。客户端不替网关限流，排队与退避由服务端做。
+- `--timeout S`：单个请求的秒数。jev 默认 160；mineru 默认 3600，同时也是单个文件的总等待上限；oxr 默认 3600。
 - `--attempts N`：429 和 503 `model_warming` 的最多尝试次数，默认 8，按 `Retry-After` 退避。
 - `--stop-after-failures N`：连续失败 N 次后停止发起新请求，默认 10。
 - `--dry-run`：打印第一条请求的预览，不发送任何请求。
@@ -49,9 +47,9 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 - 适用与调优：分类、筛选、打分等成批判定优先用 `jev`（单价低、输出概率、可复现）。效果不理想时先改问法、收紧选项定义或补齐必要输入（如局部上下文、裁剪或切图传 `images`）；实测调优后精度或召回仍不足，再改用 LLM API。
 - 入口：`POST /tool/jev/systemone`。
 - 输入：`state` 为字符串；`questions` 为非空对象，题型为 noul、choice、score；`model` 写在行内或用 `--model`；可选 `images`，为图片文件路径或 base64 data URI，`--max-side PIXELS` 可先缩小（需要 Pillow）。
-- 发送前本地拒收（整批都不发送）：`state` 是对象；任一题 `type` 为 `span`；模型名带上游前缀。模型名只写 id，上游由 CPA 选择。对象 state 和 span 题改用 `vela`。
+- 发送前本地拒收（整批都不发送）：`state` 是对象；任一题 `type` 为 `span`；模型名带上游前缀。模型名只写 id，上游由 CPA 选择。原 `vela` 工具已下线：纯判定任务可把 `context`/`answer` 展平为单字符串 `state` 后改用 `tool-call.py jev --model d3-ultra`；抽取式 `span` 题暂无直接替代。
 - 返回的 `answers` 按题给出概率。阈值按任务另定，不同模型的概率不能共用阈值。
-- 默认 `-j 1024`，超时 160 秒。
+- 默认 `-j 128`，超时 160 秒。
 
 输入行示例：
 
@@ -59,15 +57,6 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 {"id":"s1","state":"Fix the off-by-one error in this loop.","questions":{"kind":{"type":"choice","instructions":"What kind of work is this?","criteria":{"code":"Writing or fixing code","math":"Mathematics","chat":"Anything else"}}}}
 ```
 
-## vela
-
-- 入口：`POST /tool/vela/systemone`。只接受 vela 模型，`model` 必填（行内或 `--model`）；模型 id 用 `tool-call.py vela --list-models` 取。其他模型会被服务端拒绝，应改用 `jev`。
-- 输入：`state` 为字符串，或对象 `{"context": "...", "answer": "..."}`。`questions` 可以混用普通题和 `span` 题。
-- span 题：`criteria` 列出要标注的标签，写成列表（如 `["city", "country"]`）或以标签为键的对象（如 `{"unsupported": null}`）。
-- span 的偏移：`start`、`end` 为字符偏移。对象 state 时，偏移相对 `answer`；字符串 state 时，相对该字符串。
-- evidence 标签：对象 state 时，返回的是 `answer` 里的句子，不指向 `context`（2026-10-28 实测）。
-- 无官方兜底：vela 请求只由 vela 模型应答，没有其他通道回退。
-- 默认 `-j 64`：服务端会排队处理，并发不必设高。超时 160 秒。
 
 ## mineru
 
