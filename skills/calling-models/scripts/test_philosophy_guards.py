@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for purpose routing, llm-call ask_first gate, fallback hints, and PreToolUse hook."""
+"""Tests for dual-API query, host detection, freshness, gateway pointer, llm-call gates, and PreToolUse hook."""
 
+from datetime import datetime, timedelta, timezone
 import http.server
 import importlib.util
 import json
@@ -11,15 +12,18 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 HOOK_SCRIPT = REPO / "hooks" / "guard_expensive_subagent.py"
-REAL_LOCAL = Path("/tmp/agents-local-yf-20261222/local")
 
-STOP_ASK_FALLBACK = "兜底：若上述免问通道均不通，直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要轮番空试。"
+STOP_ASK_FALLBACK = "若免问通道均不可用或报错，立即停下问用户，勿擅自改用 ask_first 模型或高价子代理。"
 LLM_FAIL_HINT = "提示：当前免问通道调用失败；若其余免问通道也均不通，请直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要继续轮番空试。"
+
+
+def _iso_offset(seconds=0):
+    dt = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _load(name, path):
@@ -29,345 +33,1759 @@ def _load(name, path):
     return mod
 
 
-def _write_minimal_local(tmpdir, targets_data, routes_text=None):
-    local = Path(tmpdir) / "local"
-    local.mkdir(parents=True, exist_ok=True)
-    (local / "targets.json").write_text(json.dumps(targets_data, ensure_ascii=False), encoding="utf-8")
-    if routes_text is None:
-        routes_text = (REAL_LOCAL / "api-routes.tsv").read_text(encoding="utf-8")
-    (local / "api-routes.tsv").write_text(routes_text, encoding="utf-8")
-    return local
+def _sample_models_payload():
+    return {
+        "generated_at": _iso_offset(-30),
+        "usage_policy_source": "pathtrove-docs/网关使用说明.md#模型通道",
+        "data": [
+            {
+                "id": "boyue/gpt-6-luna",
+                "aliases": ["gpt-6-luna", "luna"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "direct"},
+                "purposes": ["strong_review", "coding_cheap"],
+                "endpoints": ["chat", "responses", "messages"],
+                "suggested_concurrency": 64,
+                "note": "默认强复核与低成本编码通道",
+            },
+            {
+                "id": "yf/deepseek-flash",
+                "aliases": ["deepseek-flash"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "direct"},
+                "purposes": ["coding_cheap"],
+                "endpoints": ["chat"],
+                "note": "免问 deepseek-flash",
+            },
+            {
+                "id": "yf/claude-opus-4-6",
+                "aliases": ["claude-opus", "opus"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["messages"],
+                "note": "收费 Claude Opus，须先问文浩",
+            },
+            {
+                "id": "yf/claude-fable-4-6",
+                "aliases": ["claude-fable", "fable"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["messages"],
+                "note": "收费 Claude Fable，须先问文浩",
+            },
+            {
+                "id": "yf/claude-sonnet-4-6",
+                "aliases": ["claude-sonnet", "sonnet"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "endpoints": ["messages"],
+                "note": "收费 Claude Sonnet，须先问文浩",
+            },
+            {
+                "id": "suige/gpt-6.3-astra",
+                "aliases": ["gpt-6.3-astra", "astra"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["chat"],
+                "note": "suige 渠道 astra，须先问文浩",
+            },
+            {
+                "id": "fh/gpt-6.3-astra",
+                "aliases": ["gpt-6.3-astra", "astra"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "degraded",
+                "recover_at": "2026-12-22T18:00:00Z",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["responses"],
+                "note": "fh 渠道 astra，仅 Responses",
+            },
+            {
+                "id": "ag/gemini-4-neon",
+                "aliases": ["gemini-4-neon"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "subscription", "use": "not_allowed"},
+                "endpoints": ["chat"],
+                "note": "禁止直调 API",
+            },
+            {
+                "id": "d3-ultra",
+                "aliases": ["jev", "d3-ultra"],
+                "type": "tool",
+                "entry_kind": "tool",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["judge", "vision"],
+                "endpoints": ["/tool/jev/systemone"],
+                "suggested_concurrency": 128,
+                "note": "替代 vela 的判定模型",
+            },
+            {
+                "id": "gemini4-carbon",
+                "aliases": ["gemini-4-carbon"],
+                "type": "tool",
+                "entry_kind": "tool_gemini_web",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["strong_review", "vision"],
+                "endpoints": ["/tool/gemini/sessions"],
+                "suggested_concurrency": 1,
+                "note": "Gemini Web 强复核与看图",
+            },
+            {
+                "id": "mineru",
+                "aliases": ["mineru"],
+                "type": "tool",
+                "entry_kind": "tool",
+                "status": "down",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["pdf_parse"],
+                "endpoints": ["/tool/mineru/"],
+                "suggested_concurrency": 4,
+                "note": "PDF 解析",
+            },
+            {
+                "id": "oxr",
+                "aliases": ["oxr"],
+                "type": "tool",
+                "entry_kind": "tool",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["pdf_parse"],
+                "endpoints": ["/tool/oxr/"],
+                "suggested_concurrency": 1,
+                "note": "PDF/OCR 解析",
+            },
+            {
+                "id": "yf/claude-fable-5-0",
+                "aliases": [],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "unknown",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["messages"],
+                "note": "旧版 fable",
+            },
+            {
+                "id": "yf/claude-fable-5-1",
+                "aliases": [],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "unknown",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["messages"],
+                "note": "旧版 fable",
+            },
+            {
+                "id": "yf/claude-fable-5-2",
+                "aliases": [],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "unknown",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+                "purposes": ["strong_review"],
+                "endpoints": ["messages"],
+                "note": "最新 fable",
+            },
+            {
+                "id": "pj-lab/glm-5.3-flash",
+                "aliases": ["glm-5.3-flash"],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["vision"],
+                "note": "支持看图",
+            },
+            {
+                "id": "wb/glm-5.3-flash",
+                "aliases": [],
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": [],
+                "note": "看不到图，勿用于看图",
+            },
+        ],
+        "retired": [
+            {
+                "id": "vela",
+                "aliases": ["vela3-turbo"],
+                "retired_at": "2026-12-22",
+                "replacement": "d3-ultra",
+                "note": "已迁至 d3-ultra",
+            }
+        ],
+    }
 
 
-class _Fail400Handler(http.server.BaseHTTPRequestHandler):
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
-        body = json.dumps({"error": {"message": "forced test failure"}}).encode("utf-8")
-        self.send_response(400)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+def _sample_harnesses_payload():
+    now_iso = _iso_offset(-60)
+    return {
+        "schema_version": "1.0",
+        "source": "harness-ops",
+        "generated_at": now_iso,
+        "freshness_seconds": 5400,
+        "host_aliases": {
+            "71": ["cascades"],
+            "wsl": ["wenhao-wsl"],
+            "cc-docker": [],
+            "docker3": [],
+            "macmini": [],
+        },
+        "harnesses": [
+            {
+                "id": "wsl/codex",
+                "host": "wsl",
+                "harness": "codex",
+                "aliases": ["codex", "codex-cli"],
+                "monitored": False,
+                "installed": True,
+                "version": "0.167.0",
+                "status": "ok",
+                "recover_at": None,
+                "checked_at": now_iso,
+                "last_success_at": now_iso,
+                "login_status": "logged_in",
+                "default_model": "gpt-6-luna",
+                "model_windows": None,
+                "active_issues": [],
+                "models": [
+                    {"model": "gpt-6-luna", "aliases": ["luna", "luna-max"], "use": "direct", "note": "默认便宜子代理 (max)"},
+                    {"model": "gpt-6.3-astra", "aliases": ["astra", "codex-astra-xhigh"], "use": "ask_first", "note": "点名 astra 时使用 (xhigh)"},
+                ],
+                "launch": {
+                    "command": "codex exec -m <model> ...",
+                    "limitations": ["无持久后台会话"],
+                    "verification": "verified",
+                    "verified_at": "2026-12-22",
+                },
+            },
+            {
+                "id": "wsl/claude",
+                "host": "wsl",
+                "harness": "claude",
+                "aliases": ["claude", "cc"],
+                "monitored": True,
+                "installed": True,
+                "version": "2.1.0",
+                "status": "ok",
+                "recover_at": None,
+                "checked_at": now_iso,
+                "last_success_at": now_iso,
+                "login_status": "logged_in",
+                "default_model": "claude-opus-4-6",
+                "model_windows": {"5h": "ok"},
+                "active_issues": [],
+                "models": [
+                    {"model": "claude-haiku-4-5", "aliases": ["haiku"], "use": "direct", "note": "默认便宜子代理"},
+                    {"model": "claude-opus-4-6", "aliases": ["opus", "opus-4.6"], "use": "ask_first", "note": "原生 subagent 须先问文浩"},
+                    {"model": "claude-fable-4-6", "aliases": ["fable"], "use": "ask_first", "note": "原生 subagent 须先问文浩"},
+                    {"model": "claude-sonnet-4-6", "aliases": ["sonnet"], "use": "ask_first", "note": "原生 subagent 须先问文浩"},
+                ],
+                "launch": {
+                    "command": "claude --model <model>",
+                    "limitations": [],
+                    "verification": "verified",
+                    "verified_at": "2026-12-22",
+                },
+            },
+            {
+                "id": "71/claude",
+                "host": "71",
+                "harness": "claude",
+                "aliases": ["claude", "cc"],
+                "monitored": True,
+                "installed": True,
+                "version": "2.0.9",
+                "status": "degraded",
+                "recover_at": "2026-12-22T17:00:00Z",
+                "checked_at": now_iso,
+                "last_success_at": _iso_offset(-1200),
+                "login_status": "need_relogin",
+                "default_model": "claude-opus-4-6",
+                "model_windows": None,
+                "active_issues": ["OAuth token expired"],
+                "models": [
+                    {"model": "claude-opus-4-6", "use": "ask_first", "note": "须先问文浩"},
+                ],
+                "launch": {
+                    "command": "ssh 71 claude",
+                    "limitations": ["需重新登录"],
+                    "verification": "verified",
+                    "verified_at": "2026-12-22",
+                },
+            },
+            {
+                "id": "docker3/codex",
+                "host": "docker3",
+                "harness": "codex",
+                "aliases": ["codex"],
+                "monitored": True,
+                "installed": True,
+                "version": "0.167.0",
+                "status": "ok",
+                "recover_at": None,
+                "checked_at": now_iso,
+                "last_success_at": now_iso,
+                "login_status": "logged_in",
+                "default_model": "gpt-6-luna",
+                "model_windows": None,
+                "active_issues": [],
+                "models": [
+                    {"model": "gpt-6-luna", "use": "direct", "note": "默认"},
+                ],
+                "launch": {
+                    "command": "codex exec -m <model>",
+                    "limitations": [],
+                    "verification": "verified",
+                    "verified_at": "2026-12-22",
+                },
+            },
+            {
+                "id": "macmini/claude",
+                "host": "macmini",
+                "harness": "claude",
+                "aliases": ["claude"],
+                "monitored": False,
+                "installed": False,
+                "version": None,
+                "status": "down",
+                "recover_at": None,
+                "checked_at": now_iso,
+                "last_success_at": None,
+                "login_status": "unknown",
+                "default_model": "claude-haiku-5-5",
+                "model_windows": None,
+                "active_issues": [],
+                "models": [
+                    {"model": "claude-haiku-5-5", "aliases": ["haiku"], "use": "direct", "note": "未安装"},
+                ],
+                "launch": {"command": "claude -p --model <model>", "limitations": ["未安装"], "verification": "verified", "verified_at": "2026-12-22"},
+            },
+            {
+                "id": "macmini/agy",
+                "host": "macmini",
+                "harness": "agy",
+                "aliases": ["agy"],
+                "monitored": False,
+                "installed": True,
+                "version": "1.2.3",
+                "status": "ok",
+                "recover_at": None,
+                "checked_at": now_iso,
+                "last_success_at": now_iso,
+                "login_status": "unknown",
+                "default_model": "gemini-experimental",
+                "model_windows": None,
+                "active_issues": [],
+                "models": [
+                    {"model": "gemini-experimental", "note": "未写 use 字段应默认 ask_first"},
+                ],
+                "launch": {
+                    "command": "agy -m <model>",
+                    "limitations": [],
+                    "verification": "unverified",
+                    "verified_at": None,
+                },
+            },
+        ],
+        "retired": [
+            {
+                "id": "gpt-6.2-astra",
+                "aliases": ["astra-6.2-xhigh"],
+                "replacement": "gpt-6.3-astra",
+                "note": "已由 gpt-6.3-astra 取代",
+            }
+        ],
+    }
 
-    def log_message(self, format, *args):
-        return
+
+class _DualMockServer:
+    def __init__(self):
+        self.models_status = 200
+        self.harnesses_status = 200
+        self.chat_status = 400
+        self.models_payload = _sample_models_payload()
+        self.harnesses_payload = _sample_harnesses_payload()
+        self.chat_calls = 0
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/tools-status/models":
+                    code = outer.models_status
+                    body = json.dumps(outer.models_payload if code == 200 else {"error": "down"}, ensure_ascii=False).encode("utf-8")
+                elif self.path == "/tools-status/harnesses":
+                    code = outer.harnesses_status
+                    body = json.dumps(outer.harnesses_payload if code == 200 else {"error": "down"}, ensure_ascii=False).encode("utf-8")
+                else:
+                    code = 404
+                    body = b"{}"
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                outer.chat_calls += 1
+                body = json.dumps({"error": {"message": "forced failure"}}).encode("utf-8")
+                self.send_response(outer.chat_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
 
 
-@unittest.skipUnless(REAL_LOCAL.is_dir(), "requires /tmp/agents-local-yf-20261222/local")
-class PurposeRoutingTests(unittest.TestCase):
-    def run_ask(self, query, local_dir=REAL_LOCAL, disable_live=True):
-        env = {**os.environ, "AGENTS_LOCAL_ROOT": str(local_dir)}
-        if disable_live:
-            env["AGENTS_DISABLE_LIVE_STATUS"] = "1"
-        else:
-            env.pop("AGENTS_DISABLE_LIVE_STATUS", None)
+class DualEndpointQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mock = _DualMockServer()
+        self.cache_dir = Path(self.tmp.name) / "cache"
+
+    def tearDown(self):
+        self.mock.close()
+        self.tmp.cleanup()
+
+    def _env(self, host="wsl"):
+        env = dict(os.environ)
+        for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR", "AGENTS_CACHE_DIR", "AGENTS_MODELS_URL", "AGENTS_HARNESSES_URL", "AGENTS_NO_CACHE"):
+            env.pop(k, None)
+        env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+        env["AGENTS_HOST"] = host
+        return env
+
+    def run_cli(self, *args, host="wsl"):
         return subprocess.run(
-            [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", query],
-            env=env, capture_output=True, text=True, timeout=15,
+            [sys.executable, "-B", str(HERE / "agents-query.py"), *args],
+            env=self._env(host=host),
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
 
-    def assert_compact_card(self, proc):
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        non_empty = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertLessEqual(len(non_empty), 10, f"expected <=10 lines, got {len(non_empty)}:\n{proc.stdout}")
-        self.assertNotIn("/tmp/", proc.stdout)
-        self.assertNotIn("/home/", proc.stdout)
-        self.assertEqual(non_empty[-1], STOP_ASK_FALLBACK)
-        return non_empty
+    def test_host_detection_aliases_and_natural_language(self):
+        p = self.run_cli("ask", "--", "71 上 claude")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("指定机器：71", p.stdout)
+        self.assertIn("71/claude", p.stdout)
+        self.assertIn("要重新登录", p.stdout)
+        self.assertIn("OAuth token expired", p.stdout)
+        self.assertNotIn("wsl/claude", p.stdout)
+        self.assertNotIn("yf/claude-opus-4-6", p.stdout)
 
-    def test_all_purpose_queries(self):
-        cases = [
-            ("强模型 复核", ["gemini4-carbon", "cpa-gemini", "boyue/gpt-6-luna", "llm-call.py", "须先问用户", "gpt-6.3-astra", "claude-opus"]),
-            ("强模型复核实验设计", ["gemini4-carbon", "boyue/gpt-6-luna", "须先问用户"]),
-            ("强模型 复核 opus fable gpt gemini", ["gemini4-carbon", "boyue/gpt-6-luna", "claude-fable", "须先问用户"]),
-            ("比 deepseek-flash 更强的模型", ["gemini4-carbon", "cpa-gemini", "boyue/gpt-6-luna", "yf/deepseek-flash", "须先问用户"]),
-            ("比 deepseek-flash 更强的模型 复核 审查 推理", ["gemini4-carbon", "boyue/gpt-6-luna", "须先问用户"]),
-            ("比我强的模型", ["gemini4-carbon", "须先问用户"]),
-            ("批量判定", ["jev", "tool-call.py jev", "d3-ultra", "128", "vela 已下线"]),
-            ("看图", ["gemini4-h", "cpa-gemini", "jev", "pj-lab/glm-5.3-flash"]),
-            ("解析 PDF", ["mineru", "oxr", "tool-call.py mineru", "tool-call.py oxr"]),
-            ("写代码", ["codex", "codex exec -m gpt-6-luna", "ag/gemini-helium", "auto-free/deepseek-flash", "haiku"]),
-            ("便宜子代理", ["codex exec -m gpt-6-luna", "auto-free/deepseek-flash", "haiku"]),
-            ("现在哪些能用", ["可用入口总览", "强模型/复核", "看图", "批量判定", "PDF/文档解析", "须先问用户", "实时健康(8317)"]),
-            ("模型列表", ["可用入口总览", "实时健康(8317)"]),
-            ("gateway", ["可用入口总览", "实时健康(8317)"]),
-            ("入口表", ["可用入口总览", "实时健康(8317)"]),
+        p2 = self.run_cli("ask", "--", "cascades 哪些能用")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("指定机器：71", p2.stdout)
+        self.assertIn("71/claude", p2.stdout)
+        self.assertIn("要重新登录", p2.stdout)
+
+        p3 = self.run_cli("ask", "--", "docker3 codex")
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        self.assertIn("指定机器：docker3", p3.stdout)
+        self.assertIn("docker3/codex", p3.stdout)
+
+        p4 = self.run_cli("ask", "--", "macmini agy")
+        self.assertEqual(p4.returncode, 0, p4.stderr)
+        self.assertIn("指定机器：macmini", p4.stdout)
+        self.assertIn("macmini/agy", p4.stdout)
+        # Missing use field defaults to ask_first
+        self.assertIn("须先问文浩", p4.stdout)
+        self.assertIn("登录：未知", p4.stdout)
+
+        # Explicit --host flag overrides default host
+        p5 = self.run_cli("ask", "--host", "cascades", "--", "claude", host="wsl")
+        self.assertEqual(p5.returncode, 0, p5.stderr)
+        self.assertIn("指定机器：71", p5.stdout)
+        self.assertIn("71/claude", p5.stdout)
+
+        p6 = self.run_cli("ask", "--", "71/claude")
+        self.assertEqual(p6.returncode, 0, p6.stderr)
+        self.assertTrue(p6.stdout.startswith("指定机器：71"), p6.stdout)
+
+    def test_freshness_enforcement_overrides_stale_ok_to_unknown(self):
+        # 1. Stale generated_at
+        stale = _sample_harnesses_payload()
+        stale["generated_at"] = _iso_offset(-6000)
+        self.mock.harnesses_payload = stale
+        p = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("未知（已过期）", p.stdout)
+        self.assertNotIn("wsl/codex: 可用", p.stdout)
+
+        # 2. Fresh generated_at, stale checked_at
+        stale2 = _sample_harnesses_payload()
+        stale2["harnesses"][0]["checked_at"] = _iso_offset(-6000)
+        self.mock.harnesses_payload = stale2
+        p2 = self.run_cli("ask", "--", "wsl/codex")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("未知（已过期）", p2.stdout)
+        self.assertIn("checked_at 已过期", p2.stdout)
+
+        # 3. Missing checked_at when status is ok
+        stale3 = _sample_harnesses_payload()
+        stale3["harnesses"][0]["checked_at"] = None
+        self.mock.harnesses_payload = stale3
+        p3 = self.run_cli("ask", "--", "wsl/codex")
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        self.assertIn("未知（已过期）", p3.stdout)
+        self.assertIn("checked_at 缺失", p3.stdout)
+
+    def test_dual_side_split_and_multiple_models_listed(self):
+        for q in ("luna", "astra", "opus", "fable", "sonnet"):
+            p = self.run_cli("ask", "--", q)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("【派 agent / 宿主（wsl）】", p.stdout)
+            self.assertIn("【直接调 API / 模型（CPA 8317）】", p.stdout)
+            self.assertLess(
+                p.stdout.index("【派 agent / 宿主（wsl）】"),
+                p.stdout.index("【直接调 API / 模型（CPA 8317）】"),
+            )
+
+        p_astra = self.run_cli("ask", "--", "astra")
+        self.assertIn("suige/gpt-6.3-astra", p_astra.stdout)
+        self.assertIn("fh/gpt-6.3-astra", p_astra.stdout)
+        self.assertIn("降级", p_astra.stdout)
+
+        p_opus = self.run_cli("ask", "--", "opus")
+        self.assertIn("wsl/claude", p_opus.stdout)
+        self.assertIn("yf/claude-opus-4-6", p_opus.stdout)
+        self.assertIn("须先问文浩", p_opus.stdout)
+
+    def test_retired_models_on_both_endpoints_refuse_without_command(self):
+        for q, expected_rep in (
+            ("vela", "d3-ultra"),
+            ("vela3-turbo", "d3-ultra"),
+            ("gpt-6.2-astra", "gpt-6.3-astra"),
+            ("astra-6.2-xhigh", "gpt-6.3-astra"),
+        ):
+            p = self.run_cli("ask", "--", q)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("已下线", p.stdout)
+            self.assertIn(expected_rep, p.stdout)
+            self.assertNotIn("llm-call.py", p.stdout)
+            self.assertNotIn("tool-call.py", p.stdout)
+
+    def test_all_five_purposes_and_overview_are_dynamic(self):
+        cases = (
+            ("强模型 复核", ["gemini4-carbon", "cpa-gemini --model gemini4-carbon", "boyue/gpt-6-luna", "须先问文浩"]),
+            ("看图", ["d3-ultra", "tool-call.py jev --model d3-ultra", "gemini4-carbon", "看不到图", "wb/glm-5.3-flash"]),
+            ("批量判定", ["d3-ultra", "tool-call.py jev --model d3-ultra", "vela→d3-ultra", "128"]),
+            ("文档解析", ["oxr", "tool-call.py oxr --file", "mineru", "tool-call.py mineru --file"]),
+            ("写代码 便宜", ["wsl/codex:gpt-6-luna", "boyue/gpt-6-luna", "yf/deepseek-flash"]),
+            ("现在哪些能用", ["wsl/codex", "wsl/claude", "ok=", "degraded="]),
+        )
+        for q, expects in cases:
+            p = self.run_cli("ask", "--", q)
+            self.assertEqual(p.returncode, 0, f"{q}: {p.stderr}")
+            for token in expects:
+                self.assertIn(token, p.stdout, f"{q} missing {token}:\n{p.stdout}")
+            if q != "现在哪些能用":
+                self.assertIn(STOP_ASK_FALLBACK, p.stdout)
+
+        # Mutate models.data dynamically — output must follow without hardcoded lists!
+        custom = _sample_models_payload()
+        custom["data"] = [
+            {
+                "id": "dynamic/new-vision-model",
+                "type": "chat",
+                "entry_kind": "chat",
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "purposes": ["vision"],
+                "endpoints": ["chat"],
+                "note": "动态新增看图模型",
+            }
         ]
-        for query, expected_bits in cases:
-            with self.subTest(query=query):
-                proc = self.run_ask(query)
-                self.assert_compact_card(proc)
-                for bit in expected_bits:
-                    self.assertIn(bit, proc.stdout)
+        self.mock.models_payload = custom
+        p_dyn = self.run_cli("ask", "--", "看图")
+        self.assertEqual(p_dyn.returncode, 0, p_dyn.stderr)
+        self.assertIn("dynamic/new-vision-model", p_dyn.stdout)
+        self.assertNotIn("pj-lab/glm-5.3-flash", p_dyn.stdout)
 
-    def test_vision_never_recommends_wb_glm(self):
-        proc = self.run_ask("看图")
-        self.assert_compact_card(proc)
-        # Ensure wb/glm-5.3-flash is only mentioned as a warning (勿用), never as its own recommended bullet
-        for line in proc.stdout.splitlines():
-            if line.startswith("- wb/glm-5.3-flash"):
-                self.fail(f"wb/glm-5.3-flash must never be recommended: {line}")
-        self.assertIn("勿用 wb/glm-5.3-flash", proc.stdout)
-        self.assertIn("- pj-lab/glm-5.3-flash", proc.stdout)
+    def test_gateway_pointer_in_show_and_ask(self):
+        for cmd in (("show", "gateway"), ("ask", "--", "show gateway"), ("ask", "--", "网关使用说明")):
+            p = self.run_cli(*cmd)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
+            self.assertLessEqual(len(lines), 3)
+            self.assertIn("pathtrove-docs/网关使用说明.md", p.stdout)
+            self.assertIn("pt_ask", p.stdout)
 
-    def test_specific_purpose_beats_overview_and_chinese_overview_phrases(self):
-        proc_sr = self.run_ask("现在有哪些强模型能用")
-        self.assert_compact_card(proc_sr)
-        self.assertIn("用途：强模型 / 复核 / 深度推理", proc_sr.stdout)
+    def test_resilience_single_side_down_cache_and_unavailable(self):
+        # Populate caches first
+        p0 = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p0.returncode, 0, p0.stderr)
 
-        for phrase in ("现在有哪些模型能用", "能用什么模型", "有什么可用模型"):
-            with self.subTest(phrase=phrase):
-                proc_ov = self.run_ask(phrase)
-                self.assert_compact_card(proc_ov)
-                self.assertIn("可用入口总览", proc_ov.stdout)
+        # Harnesses 503 with cache -> cache notice + live models
+        self.mock.harnesses_status = 503
+        p1 = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertIn("宿主状态：使用缓存于", p1.stdout)
+        self.assertIn("models=live", p1.stdout)
+        self.assertIn("harnesses=cache", p1.stdout)
 
-    def test_overview_with_live_status(self):
-        proc = self.run_ask("现在哪些能用", disable_live=False)
-        self.assert_compact_card(proc)
-        self.assertIn("实时健康(8317)：", proc.stdout)
+        # Harnesses 503 with NO cache -> unavailable + live models
+        (self.cache_dir / "harnesses.json").unlink()
+        p2 = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("宿主状态：查不到", p2.stdout)
+        self.assertIn("models=live", p2.stdout)
 
-    def test_purpose_routes_reflect_targets_json_dynamically(self):
-        data = json.loads((REAL_LOCAL / "targets.json").read_text(encoding="utf-8"))
-        for t in data["targets"]:
-            if t["id"] == "gemini4-carbon":
-                t["state"] = "unavailable"
-            elif t["id"] == "boyue/gpt-6-luna":
-                t["ask_first"] = True
-        with tempfile.TemporaryDirectory() as tmp:
-            local = _write_minimal_local(tmp, data)
-            proc = self.run_ask("强模型 复核", local_dir=local)
-            self.assert_compact_card(proc)
-            self.assertNotIn("gemini4-carbon", proc.stdout)
-            lines = proc.stdout.splitlines()
-            ask_line = next(line for line in lines if line.startswith("须先问用户"))
-            self.assertIn("boyue/gpt-6-luna", ask_line)
-            self.assertFalse(any(line.startswith("- boyue/gpt-6-luna") for line in lines))
+        # Models 503 with NO cache while harnesses is live
+        (self.cache_dir / "models.json").unlink()
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 200
+        p3 = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        self.assertIn("模型状态：查不到", p3.stdout)
+        self.assertIn("harnesses=live", p3.stdout)
 
-    def test_mcp_agents_ask_supports_purpose_routing(self):
-        mcp_mod = _load("agents_mcp_purpose_test", HERE / "agents-mcp.py")
-        with mock.patch.dict(os.environ, {"AGENTS_LOCAL_ROOT": str(REAL_LOCAL), "AGENTS_DISABLE_LIVE_STATUS": "1"}, clear=False):
-            res = mcp_mod.call_tool({"name": "agents_ask", "arguments": {"name": "强模型 复核"}})
-            self.assertFalse(res["result"].get("isError", False))
+        # Both down with NO cache -> exit 2
+        (self.cache_dir / "harnesses.json").unlink(missing_ok=True)
+        (self.cache_dir / "models.json").unlink(missing_ok=True)
+        self.mock.harnesses_status = 503
+        p4 = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p4.returncode, 2)
+        self.assertIn("模型状态：查不到", p4.stderr)
+        self.assertIn("宿主状态：查不到", p4.stderr)
+
+    def test_fuzzy_not_found_and_resolve_json(self):
+        p_nf = self.run_cli("ask", "--", "gp-6-lun")
+        self.assertEqual(p_nf.returncode, 1)
+        self.assertIn("相近候选", p_nf.stderr)
+
+        p_res = self.run_cli("resolve", "--json", "--", "boyue/gpt-6-luna")
+        self.assertEqual(p_res.returncode, 0, p_res.stderr)
+        d = json.loads(p_res.stdout)
+        self.assertEqual(d["id"], "boyue/gpt-6-luna")
+        self.assertEqual(d["state"], "available")
+        self.assertFalse(d["ask_first"])
+
+        p_ret = self.run_cli("resolve", "--json", "--", "vela")
+        self.assertEqual(p_ret.returncode, 1)
+        self.assertEqual(json.loads(p_ret.stdout)["replacement"], "d3-ultra")
+
+        p_amb = self.run_cli("resolve", "--json", "--", "astra")
+        self.assertEqual(p_amb.returncode, 1)
+        self.assertEqual(json.loads(p_amb.stdout)["status"], "ambiguous")
+
+    def test_mcp_agents_ask_supports_optional_host_and_validation(self):
+        mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
+        schema = mcp_mod.TOOL["inputSchema"]
+        self.assertIn("host", schema["properties"])
+        self.assertEqual(schema["required"], ["name"])
+
+        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST")}
+        try:
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            listed = mcp_mod.dispatch("tools/list", {})
+            self.assertEqual(listed["result"]["tools"][0]["name"], "agents_ask")
+
+            res = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "claude", "host": "71"}})
             txt = res["result"]["content"][0]["text"]
-            self.assertLessEqual(len([l for l in txt.splitlines() if l.strip()]), 10)
-            self.assertIn("gemini4-carbon", txt)
-            self.assertIn(STOP_ASK_FALLBACK, txt)
+            self.assertIn("指定机器：71", txt)
+            self.assertIn("71/claude", txt)
+            self.assertFalse(res["result"].get("isError"))
 
-    def test_exact_targets_families_and_aliases_zero_regression(self):
-        data = json.loads((REAL_LOCAL / "targets.json").read_text(encoding="utf-8"))
-        aq = _load("agents_query_reg_test", HERE / "agents-query.py")
-        with mock.patch.dict(os.environ, {"AGENTS_LOCAL_ROOT": str(REAL_LOCAL)}, clear=False):
-            # 4 families + all target IDs + all aliases
-            for fkey, fobj in data["families"].items():
-                for key in [fkey, *fobj.get("aliases", [])]:
-                    txt, rc = aq.ask_target_or_purpose(key)
-                    self.assertEqual(rc, 0, f"family {key}: {txt}")
-                    self.assertIn("有多个候选", txt, f"family {key}")
-            exact_owner_count = {}
-            for t in data["targets"]:
-                for key in [t["id"], *t.get("aliases", [])]:
-                    norm = aq.normalize(key)
-                    exact_owner_count.setdefault(norm, set()).add(t["id"])
-            for t in data["targets"]:
-                for key in [t["id"], *t.get("aliases", [])]:
-                    txt, rc = aq.ask_target_or_purpose(key)
-                    self.assertEqual(rc, 0, f"target {t['id']} alias {key}: {txt}")
-                    self.assertNotIn("用途：", txt, f"exact key {key!r} hijacked by purpose route")
-            # Specific check: exact alias '判定' resolves directly to jev
-            txt_j, rc_j = aq.ask_target_or_purpose("判定")
-            self.assertEqual(rc_j, 0)
-            self.assertIn("名称/ID  jev", txt_j)
+            bad = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "x", "extra": "y"}})
+            self.assertEqual(bad["error"]["code"], -32602)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
-@unittest.skipUnless(REAL_LOCAL.is_dir(), "requires /tmp/agents-local-yf-20261222/local")
+    def test_models_aliases_commands_ranking_collapse_and_claude_native_note(self):
+        # 1. models[].aliases lookup (direct alias + resolve)
+        p_alias = self.run_cli("ask", "--", "codex-astra-xhigh")
+        self.assertEqual(p_alias.returncode, 0, p_alias.stderr)
+        self.assertIn("wsl/codex", p_alias.stdout)
+        self.assertIn("gpt-6.3-astra", p_alias.stdout)
+
+        p_alias2 = self.run_cli("ask", "--", "luna-max")
+        self.assertEqual(p_alias2.returncode, 0, p_alias2.stderr)
+        self.assertIn("wsl/codex", p_alias2.stdout)
+        self.assertIn("gpt-6-luna", p_alias2.stdout)
+
+        p_res_alias = self.run_cli("resolve", "--json", "--", "opus-4.6")
+        self.assertEqual(p_res_alias.returncode, 0, p_res_alias.stderr)
+        self.assertEqual(json.loads(p_res_alias.stdout)["model"], "claude-opus-4-6")
+
+        # 2. responses-only command formatting
+        p_fh = self.run_cli("ask", "--", "fh/gpt-6.3-astra")
+        self.assertEqual(p_fh.returncode, 0, p_fh.stderr)
+        self.assertIn("POST /v1/responses", p_fh.stdout)
+        self.assertNotIn("llm-call.py --api cpa --model fh/gpt-6.3-astra", p_fh.stdout)
+
+        # 3. Purpose ranking puts ok before down (oxr before mineru), skips installed=False, collapses multi-version family
+        p_pdf = self.run_cli("ask", "--", "文档解析")
+        self.assertEqual(p_pdf.returncode, 0, p_pdf.stderr)
+        self.assertLess(p_pdf.stdout.index("oxr [可用]"), p_pdf.stdout.index("mineru [不可用]"))
+
+        p_mac_cheap = self.run_cli("ask", "--host", "macmini", "--", "写代码 便宜")
+        self.assertEqual(p_mac_cheap.returncode, 0, p_mac_cheap.stderr)
+        self.assertNotIn("macmini/claude:claude-haiku-5-5", p_mac_cheap.stdout)
+        # Explicit host overview still shows installed=False harness
+        p_mac_ov = self.run_cli("ask", "--host", "macmini", "--", "现在哪些能用")
+        self.assertIn("macmini/claude", p_mac_ov.stdout)
+
+        # Multi-version yf/claude-fable-*: ok beats unknown (+3同系列), and among equal-status picks latest (5-2, +2同系列)
+        fam_payload = _sample_models_payload()
+        fam_payload["data"] = [
+            m for m in fam_payload["data"]
+            if m["id"].startswith("yf/claude-fable-") or m["id"] in ("suige/gpt-6.3-astra", "yf/claude-opus-4-6")
+        ]
+        self.mock.models_payload = fam_payload
+        self.mock.harnesses_payload = {"schema_version": "1.0", "generated_at": _iso_offset(-30), "freshness_seconds": 5400, "host_aliases": {}, "harnesses": [], "retired": []}
+        p_sr = self.run_cli("ask", "--", "强模型 复核")
+        self.assertEqual(p_sr.returncode, 0, p_sr.stderr)
+        self.assertIn("yf/claude-fable-4-6", p_sr.stdout)
+        self.assertIn("+3同系列", p_sr.stdout)
+        self.assertNotIn("yf/claude-fable-5-0", p_sr.stdout)
+        self.assertIn("suige/gpt-6.3-astra", p_sr.stdout)
+        self.assertIn("yf/claude-opus-4-6", p_sr.stdout)
+
+        fam_payload2 = dict(fam_payload)
+        fam_payload2["data"] = [m for m in fam_payload["data"] if m["id"] != "yf/claude-fable-4-6"]
+        self.mock.models_payload = fam_payload2
+        p_sr2 = self.run_cli("ask", "--", "强模型 复核")
+        self.assertEqual(p_sr2.returncode, 0, p_sr2.stderr)
+        self.assertIn("yf/claude-fable-5-2", p_sr2.stdout)
+        self.assertIn("+2同系列", p_sr2.stdout)
+        self.assertNotIn("yf/claude-fable-5-0", p_sr2.stdout)
+
+        # 4. Claude native subagent note appears FIRST even when claude harness is missing
+        for q in ("opus", "fable", "sonnet", "haiku"):
+            p_c = self.run_cli("ask", "--", q)
+            self.assertEqual(p_c.returncode, 0, p_c.stderr)
+            self.assertIn("【派 agent / 宿主（wsl）】", p_c.stdout)
+            self.assertIn("Claude Code 原生子代理：opus/fable/sonnet 须先问文浩，haiku 免问直用", p_c.stdout)
+            if "【直接调 API / 模型（CPA 8317）】" in p_c.stdout:
+                self.assertLess(
+                    p_c.stdout.index("Claude Code 原生子代理"),
+                    p_c.stdout.index("【直接调 API / 模型（CPA 8317）】"),
+                )
+
+
+    def test_polish_aliases_unknown_wording_latest_version_retired_dedup_and_not_allowed(self):
+        # 1. Defensive missing/None/mixed aliases across models, retired, harnesses
+        self.mock.models_payload = {
+            "generated_at": _iso_offset(-30),
+            "usage_policy_source": "pathtrove-docs/网关使用说明.md#模型通道",
+            "data": [
+                {
+                    "id": "yf/claude-opus-4-1-20250805",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-4-20250514",
+                    "aliases": None,
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-4-5-20251101",
+                    "aliases": [None, 123, "opus-4.5"],
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-4-6",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-4-8",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-5",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-5-5",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-opus-5-6",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review", "vision"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-sonnet-5",
+                    "status": "degraded",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "yf/claude-sonnet-4-6",
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "ask_first"},
+                    "purposes": ["strong_review"],
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "ag/gemini-helium-high",
+                    "aliases": ["helium", "hel"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "subscription", "use": "not_allowed"},
+                    "purposes": ["coding_cheap", "strong_review"],
+                    "endpoints": [],
+                    "note": "仅限原生 agy 客户端（直调 API 返回 403）",
+                },
+                {
+                    "id": "ag/gemini-helium",
+                    "aliases": ["helium", "hel"],
+                    "status": "unknown",
+                    "usage_policy": {"billing": "subscription", "use": "not_allowed"},
+                    "purposes": ["coding_cheap"],
+                    "endpoints": [],
+                    "note": "仅限原生 agy 客户端（直调 API 返回 403）",
+                },
+            ],
+            "retired": [
+                {
+                    "id": "gpt-6.2-astra",
+                    "aliases": ["astra-6.2-xhigh"],
+                    "retired_at": "2026-12-22",
+                    "replacement": "gpt-6.3-astra",
+                    "note": "现网已切至 gpt-6.3-astra",
+                },
+                {
+                    "id": "no-alias-retired",
+                    "replacement": "",
+                },
+            ],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "wsl/agy",
+                    "host": "wsl",
+                    "harness": "agy",
+                    "status": "ok",
+                    "monitored": True,
+                    "login_status": "logged_in",
+                    "checked_at": _iso_offset(-30),
+                    "models": [
+                        {"model": "Gemini Helium (High)", "aliases": ["hel", "helium"], "use": "direct", "note": "AGY 默认"}
+                    ],
+                },
+                {
+                    "id": "wsl/claude",
+                    "host": "wsl",
+                    "harness": "claude",
+                    "status": "unknown",
+                    "monitored": False,
+                    "login_status": "unknown",
+                    "models": [
+                        {"model": "claude-haiku-5-5", "use": "direct", "purposes": ["coding_cheap"]}
+                    ],
+                },
+            ],
+            "retired": [
+                {
+                    "id": "GPT-6.2-Astra",
+                    "aliases": ["gpt-6.2-astra", "astra-6.2-legacy"],
+                    "replacement": "gpt-6.3-astra",
+                    "note": "来自 harnesses 的备注",
+                },
+            ],
+        }
+
+        # 2. CPA unknown wording vs harness unknown/unmonitored wording
+        p_ov = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        self.assertIn("近期没用过(可试)=10", p_ov.stdout)
+        self.assertIn("wsl/claude：不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）", p_ov.stdout)
+        self.assertIn("未监控", p_ov.stdout)
+
+        p_op = self.run_cli("ask", "--", "yf/claude-opus-5-6")
+        self.assertEqual(p_op.returncode, 0, p_op.stderr)
+        self.assertIn("近期没用过，可以试", p_op.stdout)
+        self.assertNotIn("[未知 |", p_op.stdout)
+
+        # 3. Latest semantic version wins (5-6 over 5-5, 5, 4-8, 4-6, 4-5-20251101, 4-20250514, 4-1-20250805)
+        #    AND unknown beats degraded (sonnet 4-6 unknown beats sonnet 5 degraded)
+        p_sr = self.run_cli("ask", "--", "强模型 复核")
+        self.assertEqual(p_sr.returncode, 0, p_sr.stderr)
+        self.assertIn("yf/claude-opus-5-6 [近期没用过，可以试]", p_sr.stdout)
+        self.assertIn("+7同系列", p_sr.stdout)
+        self.assertIn("yf/claude-sonnet-4-6 [近期没用过，可以试]", p_sr.stdout)
+        self.assertNotIn("yf/claude-sonnet-5 ", p_sr.stdout)
+        # not_allowed API entry MUST NOT appear under direct or ask_first in purpose queries
+        self.assertNotIn("ag/gemini-helium-high", p_sr.stdout)
+
+        # 4. Deduplicated retired entry merges sources and aliases
+        p_ret = self.run_cli("ask", "--", "gpt-6.2-astra")
+        self.assertEqual(p_ret.returncode, 0, p_ret.stderr)
+        self.assertEqual(p_ret.stdout.count("已下线："), 1)
+        self.assertIn("来源：models, harnesses", p_ret.stdout)
+        self.assertIn("astra-6.2-xhigh", p_ret.stdout)
+        self.assertIn("astra-6.2-legacy", p_ret.stdout)
+        self.assertIn("下线时间：2026-12-22", p_ret.stdout)
+
+        # Retired entry missing aliases key works cleanly
+        p_ret2 = self.run_cli("ask", "--", "no-alias-retired")
+        self.assertEqual(p_ret2.returncode, 0, p_ret2.stderr)
+        self.assertIn("已下线：no-alias-retired", p_ret2.stdout)
+
+        # 5. ag/gemini-helium* not_allowed rendering: badge has no CPA status prefix; slash model ID is not explicit host
+        for q in ("hel", "helium"):
+            p_h = self.run_cli("ask", "--", q)
+            self.assertEqual(p_h.returncode, 0, p_h.stderr)
+            self.assertIn("wsl/agy", p_h.stdout)
+            self.assertIn("[禁止直调 API (not_allowed)]", p_h.stdout)
+            self.assertNotIn("可以试", p_h.stdout)
+            self.assertNotIn("llm-call.py", p_h.stdout)
+
+        p_h_exact = self.run_cli("ask", "--", "ag/gemini-helium-high")
+        self.assertEqual(p_h_exact.returncode, 0, p_h_exact.stderr)
+        self.assertTrue(p_h_exact.stdout.startswith("当前机器："), p_h_exact.stdout)
+        self.assertNotIn("指定机器：", p_h_exact.stdout)
+        self.assertIn("[禁止直调 API (not_allowed)]", p_h_exact.stdout)
+
+        p_res_h = self.run_cli("resolve", "--json", "--", "ag/gemini-helium-high")
+        self.assertEqual(p_res_h.returncode, 1)
+        d_h = json.loads(p_res_h.stdout)
+        self.assertEqual(d_h["state"], "not_allowed")
+        self.assertIsNone(d_h["command"])
+
+        p_cc = self.run_cli("ask", "--", "写代码 便宜")
+        self.assertEqual(p_cc.returncode, 0, p_cc.stderr)
+        self.assertNotIn("ag/gemini-helium-high", p_cc.stdout)
+        self.assertIn("未监控", p_cc.stdout)
+
+        # Even when a harness model entry matches a slash model ID, do not treat it as explicit <host>/<harness>
+        self.mock.harnesses_payload["harnesses"][0]["models"][0]["aliases"].append("ag/gemini-helium-high")
+        p_h_slash = self.run_cli("ask", "--", "ag/gemini-helium-high")
+        self.assertEqual(p_h_slash.returncode, 0, p_h_slash.stderr)
+        self.assertTrue(p_h_slash.stdout.startswith("当前机器："), p_h_slash.stdout)
+        self.assertNotIn("指定机器：", p_h_slash.stdout)
+        self.assertIn("wsl/agy", p_h_slash.stdout)
+        self.assertIn("[禁止直调 API (not_allowed)]", p_h_slash.stdout)
+
+    def test_exact_alias_beats_loose_substring_and_substring_fallback_works(self):
+        self.mock.models_payload = {
+            "generated_at": _iso_offset(-30),
+            "usage_policy_source": "pathtrove-docs/网关使用说明.md#模型通道",
+            "data": [
+                {"id": "yf/claude-opus-4-6", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
+                {"id": "yf/claude-opus-5", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
+                {"id": "yf/claude-opus-5-6", "aliases": ["opus"], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
+                {"id": "boyue/deepseek-flash", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "direct"}, "endpoints": ["chat"]},
+                {"id": "wb/deepseek-flash", "aliases": [], "status": "ok", "usage_policy": {"billing": "free", "use": "direct"}, "endpoints": ["chat"]},
+            ],
+            "retired": [],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {},
+            "harnesses": [
+                {"id": "macmini/claude", "host": "macmini", "harness": "claude", "status": "down", "monitored": True, "login_status": "unknown", "models": []},
+            ],
+            "retired": [],
+        }
+        # Exact alias "opus" returns ONLY yf/claude-opus-5-6, NOT older versions
+        p_op = self.run_cli("ask", "--", "opus")
+        self.assertEqual(p_op.returncode, 0, p_op.stderr)
+        self.assertIn("yf/claude-opus-5-6", p_op.stdout)
+        self.assertNotIn("yf/claude-opus-4-6", p_op.stdout)
+        self.assertNotIn("yf/claude-opus-5 ", p_op.stdout)
+
+        # Full ID still returns exact older version
+        p_old = self.run_cli("ask", "--", "yf/claude-opus-4-6")
+        self.assertEqual(p_old.returncode, 0, p_old.stderr)
+        self.assertIn("yf/claude-opus-4-6", p_old.stdout)
+        self.assertNotIn("yf/claude-opus-5-6", p_old.stdout)
+
+        # No exact alias for "deepseek" -> falls back to substring matching
+        p_ds = self.run_cli("ask", "--", "deepseek")
+        self.assertEqual(p_ds.returncode, 0, p_ds.stderr)
+        self.assertIn("boyue/deepseek-flash", p_ds.stdout)
+        self.assertIn("wb/deepseek-flash", p_ds.stdout)
+
+        # Harness name "claude" does NOT substring-dump unrelated yf/claude-* models
+        p_cl = self.run_cli("ask", "--host", "macmini", "--", "claude")
+        self.assertEqual(p_cl.returncode, 0, p_cl.stderr)
+        self.assertNotIn("yf/claude-opus-4-6", p_cl.stdout)
+
+    def test_degraded_modes_with_no_cache_and_independent_urls(self):
+        # Populate caches first
+        self.assertEqual(self.run_cli("ask", "--", "现在哪些能用").returncode, 0)
+
+        def run_with_env(extra_env):
+            env = self._env()
+            env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", "现在哪些能用"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        bad_url = self.mock.base_url + "/missing-endpoint"
+        # (a) models unreachable + harnesses 200
+        pa = run_with_env({
+            "AGENTS_NO_CACHE": "1",
+            "AGENTS_MODELS_URL": bad_url,
+            "AGENTS_HARNESSES_URL": self.mock.base_url + "/tools-status/harnesses",
+        })
+        self.assertEqual(pa.returncode, 0, pa.stderr)
+        self.assertIn("models=unavailable", pa.stdout)
+        self.assertIn("harnesses=live", pa.stdout)
+
+        # (b) models 200 + harnesses unreachable
+        pb = run_with_env({
+            "AGENTS_NO_CACHE": "1",
+            "AGENTS_MODELS_URL": self.mock.base_url + "/tools-status/models",
+            "AGENTS_HARNESSES_URL": bad_url,
+        })
+        self.assertEqual(pb.returncode, 0, pb.stderr)
+        self.assertIn("models=live", pb.stdout)
+        self.assertIn("harnesses=unavailable", pb.stdout)
+
+        # (c) both unreachable
+        pc = run_with_env({
+            "AGENTS_NO_CACHE": "1",
+            "AGENTS_MODELS_URL": bad_url,
+            "AGENTS_HARNESSES_URL": bad_url,
+        })
+        self.assertEqual(pc.returncode, 2)
+        self.assertIn("模型状态：查不到", pc.stderr)
+        self.assertIn("宿主状态：查不到", pc.stderr)
+
+
+    def test_docs_659_conclusions_wording_host_queries_and_descriptions(self):
+        long_fault = (
+            "upstream capacity exhausted on primary node cluster-east-03 after repeated HTTP 429 "
+            "and 503 circuit-breaker trips; automated recovery probe has not succeeded since "
+            "2026-12-22T15:00:00Z and manual quota reset is pending operator review"
+        )
+        assert len(long_fault) > 150
+        long_dict_detail = (
+            "dict fault payload with detailed diagnostics exceeding 150 chars: gateway handshake "
+            "timeout on worker pool alpha-7 during model warm-up cycle, retries exhausted across "
+            "all three fallback endpoints before aborting request cleanly"
+        )
+        assert len(long_dict_detail) > 150
+        checked_now = _iso_offset(-60)
+
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {"71": ["cascades"]},
+            "harnesses": [
+                {
+                    "id": "docker3/ok-h",
+                    "host": "docker3",
+                    "harness": "ok-h",
+                    "aliases": ["okh"],
+                    "monitored": True,
+                    "installed": True,
+                    "version": "1.0.0",
+                    "status": "ok",
+                    "checked_at": checked_now,
+                    "login_status": "logged_in",
+                    "active_issues": [
+                        {"title": "old resolved incident", "status": "resolved"},
+                        {"title": "closed incident", "resolved": True},
+                    ],
+                    "models": [
+                        {"model": "fast-direct", "use": "direct", "purposes": ["coding_cheap"]},
+                    ],
+                    "launch": {
+                        "command": "ok-h --model <model>",
+                        "verification": "verified",
+                        "verified_at": "2026-12-22",
+                    },
+                },
+                {
+                    "id": "docker3/down-h",
+                    "host": "docker3",
+                    "harness": "down-h",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "1.0.1",
+                    "status": "down",
+                    "checked_at": checked_now,
+                    "recover_at": _iso_offset(3600),
+                    "login_status": "need_relogin",
+                    "active_issues": ["OAuth token expired on docker3"],
+                    "models": [{"model": "down-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "down-h --model <model>", "verification": "unverified"},
+                },
+                {
+                    "id": "docker3/codex",
+                    "host": "docker3",
+                    "harness": "codex",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "0.179.0",
+                    "status": "unknown",
+                    "checked_at": checked_now,
+                    "login_status": "unknown",
+                    "active_issues": [],
+                    "models": [{"model": "gpt-6-luna", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "codex exec", "verification": "verified", "verified_at": "2026-12-22"},
+                },
+                {
+                    "id": "docker3/claude",
+                    "host": "docker3",
+                    "harness": "claude",
+                    "monitored": True,
+                    "installed": True,
+                    "version": "2.1.0",
+                    "status": "ok",
+                    "checked_at": checked_now,
+                    "recover_at": _iso_offset(7200),
+                    "login_status": "logged_in",
+                    "active_issues": [
+                        long_fault,
+                        {"title": "Warmup timeout", "detail": long_dict_detail, "status": "open"},
+                        {"title": "Should be hidden", "status": "fixed"},
+                    ],
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "claude -p", "verification": "verified", "verified_at": "2026-12-22"},
+                },
+                {
+                    "id": "cc-docker2/*",
+                    "host": "cc-docker2",
+                    "harness": "*",
+                    "monitored": False,
+                    "installed": None,
+                    "status": "unknown",
+                    "checked_at": None,
+                    "login_status": "unknown",
+                    "active_issues": ["host unreachable / not monitored"],
+                    "models": [{"model": "unmon-direct", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": None,
+                },
+            ],
+            "retired": [],
+        }
+
+        # 1. status=ok with only resolved dict issues -> 现在能用, 不用先问, 启动命令核过
+        p_ok = self.run_cli("ask", "--", "docker3/ok-h")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        first_ok_line = [ln for ln in p_ok.stdout.splitlines() if ln.startswith("- docker3/ok-h")][0]
+        self.assertIn("现在能用", first_ok_line)
+        self.assertIn("不用先问", p_ok.stdout)
+        self.assertNotIn("可直接用", p_ok.stdout)
+        self.assertIn("启动命令核过：2026-12-22", p_ok.stdout)
+        self.assertNotIn("核验: verified", p_ok.stdout)
+        self.assertNotIn("old resolved incident", p_ok.stdout)
+        self.assertNotIn("closed incident", p_ok.stdout)
+
+        # 2. status=down -> 现在不能用, reason & recover_at, 未核验 wording
+        p_down = self.run_cli("ask", "--", "docker3/down-h")
+        self.assertEqual(p_down.returncode, 0, p_down.stderr)
+        first_down_line = [ln for ln in p_down.stdout.splitlines() if ln.startswith("- docker3/down-h")][0]
+        self.assertIn("现在不能用", first_down_line)
+        self.assertIn("OAuth token expired on docker3", p_down.stdout)
+        self.assertIn("预计恢复：", p_down.stdout)
+        self.assertIn("启动命令未核验", p_down.stdout)
+
+        # 3. status=unknown with checked_at -> 不知道现在能不能用 + resolve consistent (rc=0, NOT 目标不可用)
+        p_unk = self.run_cli("ask", "--", "docker3/codex")
+        self.assertEqual(p_unk.returncode, 0, p_unk.stderr)
+        self.assertIn("不知道现在能不能用（近期没有证据；可以试一次，试成之前不要说能用）", p_unk.stdout)
+        p_res_unk = self.run_cli("resolve", "--json", "--", "docker3/codex")
+        self.assertEqual(p_res_unk.returncode, 0, p_res_unk.stderr)
+        d_unk = json.loads(p_res_unk.stdout)
+        self.assertEqual(d_unk["state"], "unknown")
+        self.assertIn("试成之前不要说能用", d_unk["notice"])
+        self.assertEqual(d_unk["command"], "codex exec")
+        self.assertNotIn("目标不可用", p_res_unk.stderr)
+
+        # 4. status=ok + checked_at + unresolved >150-char string & dict faults -> 现在不能用 & UNTRUNCATED
+        p_flt = self.run_cli("ask", "--", "docker3/claude")
+        self.assertEqual(p_flt.returncode, 0, p_flt.stderr)
+        first_flt_line = [ln for ln in p_flt.stdout.splitlines() if ln.startswith("- docker3/claude")][0]
+        self.assertIn("现在不能用（存在未恢复故障）", first_flt_line)
+        self.assertIn(long_fault, p_flt.stdout)
+        self.assertIn(long_dict_detail, p_flt.stdout)
+        self.assertNotIn("Should be hidden", p_flt.stdout)
+        self.assertIn("预计恢复：", p_flt.stdout)
+
+        p_res_flt = self.run_cli("resolve", "--json", "--", "docker3/claude")
+        self.assertEqual(p_res_flt.returncode, 1)
+        d_flt = json.loads(p_res_flt.stdout)
+        self.assertEqual(d_flt["state"], "down")
+        self.assertIn(long_fault, d_flt["notice"])
+        self.assertIn(long_dict_detail, d_flt["notice"])
+        self.assertIn(long_fault, p_res_flt.stderr)
+
+        # Purpose recommendations must NOT include down or unresolved-fault harnesses, and show 不用先问（direct）：
+        p_purp = self.run_cli("ask", "--host", "docker3", "--", "便宜写代码")
+        self.assertEqual(p_purp.returncode, 0, p_purp.stderr)
+        self.assertIn("不用先问（direct）：", p_purp.stdout)
+        self.assertNotIn("可直接用（direct）：", p_purp.stdout)
+        self.assertIn("docker3/ok-h:fast-direct [现在能用]", p_purp.stdout)
+        self.assertIn("不知道现在能不能用，可试一次，试成前别说能用", p_purp.stdout)
+        self.assertNotIn("docker3/claude:claude-haiku-5-5", p_purp.stdout)
+        self.assertNotIn("docker3/down-h:down-model", p_purp.stdout)
+
+        # 5. Rule 3: unmonitored unknown with checked_at=None & active_issues -> 不知道现在能不能用 (NOT 现在不能用!)
+        p_unmon = self.run_cli("ask", "--", "cc-docker2")
+        self.assertEqual(p_unmon.returncode, 0, p_unmon.stderr)
+        self.assertIn("不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）", p_unmon.stdout)
+        self.assertIn("未监控", p_unmon.stdout)
+        self.assertNotIn("现在不能用", p_unmon.stdout)
+        self.assertNotIn("未恢复故障", p_unmon.stdout)
+        p_res_unmon = self.run_cli("resolve", "--json", "--", "cc-docker2/*")
+        self.assertEqual(p_res_unmon.returncode, 0, p_res_unmon.stderr)
+        self.assertEqual(json.loads(p_res_unmon.stdout)["state"], "unknown")
+        p_purp_unmon = self.run_cli("ask", "--host", "cc-docker2", "--", "便宜写代码")
+        self.assertEqual(p_purp_unmon.returncode, 0, p_purp_unmon.stderr)
+        self.assertIn("cc-docker2/*:unmon-direct", p_purp_unmon.stdout)
+
+        # 6. Host-only, all + host, and multi-harness queries
+        for args in (
+            ("ask", "--", "docker3"),
+            ("ask", "--", "docker3 all"),
+            ("ask", "--", "all docker3"),
+            ("ask", "--host", "docker3", "--", "all"),
+        ):
+            ph = self.run_cli(*args)
+            self.assertEqual(ph.returncode, 0, f"{args}: {ph.stderr}")
+            for hid in ("docker3/ok-h", "docker3/down-h", "docker3/codex", "docker3/claude"):
+                self.assertIn(hid, ph.stdout, f"{args} missing {hid}")
+            # Healthy ok harness must sort before unknown and down
+            self.assertLess(ph.stdout.index("docker3/ok-h"), ph.stdout.index("docker3/codex"))
+            self.assertLess(ph.stdout.index("docker3/codex"), ph.stdout.index("docker3/claude"))
+
+        pm = self.run_cli("ask", "--", "docker3 claude codex")
+        self.assertEqual(pm.returncode, 0, pm.stderr)
+        self.assertIn("docker3/claude", pm.stdout)
+        self.assertIn("docker3/codex", pm.stdout)
+        self.assertNotIn("docker3/ok-h", pm.stdout)
+        self.assertNotIn("docker3/down-h", pm.stdout)
+
+        # 7. MCP TOOL["description"] and SKILL.md frontmatter start with when to use & don't SSH first
+        mcp_mod = _load("agents_mcp_desc", HERE / "agents-mcp.py")
+        desc = mcp_mod.TOOL["description"]
+        first_sentence = desc.split("。", 1)[0]
+        self.assertIn("不要 ssh 过去看", first_sentence)
+        self.assertNotIn("/tools-status", first_sentence)
+
+        skill_text = (HERE.parent / "SKILL.md").read_text(encoding="utf-8")
+        fm = skill_text.split("---", 2)[1]
+        desc_line = [ln for ln in fm.splitlines() if ln.startswith("description:")][0]
+        skill_first_sentence = desc_line.split("。", 1)[0]
+        self.assertIn("不要 ssh 过去看", skill_first_sentence)
+        self.assertNotIn("/tools-status", skill_first_sentence)
+
+    def test_docs_661_stale_down_stale_faults_and_elapsed_recover_at(self):
+        checked_104m_ago = _iso_offset(-104 * 60)
+        long_fault = (
+            "sustained upstream 503 outage verified 104 minutes ago with zero successful probes "
+            "across primary and secondary gateways; operator ticket OPEN-661 awaiting manual "
+            "intervention before any requests can succeed again"
+        )
+        assert len(long_fault) > 150
+
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-30),
+            "freshness_seconds": 5400,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "wsl/stale-down",
+                    "host": "wsl",
+                    "harness": "stale-down",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "down",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": None,
+                    "login_status": "need_relogin",
+                    "active_issues": [],
+                    "models": [{"model": "sd-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "stale-down run"},
+                },
+                {
+                    "id": "wsl/stale-fault-ok",
+                    "host": "wsl",
+                    "harness": "stale-fault-ok",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "ok",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": None,
+                    "login_status": "logged_in",
+                    "active_issues": [long_fault],
+                    "models": [{"model": "sf-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "stale-fault-ok run"},
+                },
+                {
+                    "id": "wsl/recover-elapsed",
+                    "host": "wsl",
+                    "harness": "recover-elapsed",
+                    "monitored": True,
+                    "installed": True,
+                    "status": "down",
+                    "checked_at": checked_104m_ago,
+                    "recover_at": _iso_offset(-600),
+                    "login_status": "logged_in",
+                    "active_issues": ["previous rate limit window"],
+                    "models": [{"model": "re-model", "use": "direct", "purposes": ["coding_cheap"]}],
+                    "launch": {"command": "recover-elapsed run"},
+                },
+            ],
+            "retired": [],
+        }
+
+        # 1. Stale down (104m ago, no recover_at) stays down across ask, overview, resolve, and purpose
+        p_sd = self.run_cli("ask", "--", "wsl/stale-down")
+        self.assertEqual(p_sd.returncode, 0, p_sd.stderr)
+        self.assertIn("现在不能用", p_sd.stdout)
+        self.assertIn(checked_104m_ago, p_sd.stdout)
+        self.assertIn("已过期", p_sd.stdout)
+
+        p_res_sd = self.run_cli("resolve", "--json", "--", "wsl/stale-down")
+        self.assertEqual(p_res_sd.returncode, 1)
+        self.assertEqual(json.loads(p_res_sd.stdout)["state"], "down")
+
+        # 2. Stale unresolved active_issues (even status=ok, 104m ago) stays down & shows full fault + last checked + 已过期
+        p_sf = self.run_cli("ask", "--", "wsl/stale-fault-ok")
+        self.assertEqual(p_sf.returncode, 0, p_sf.stderr)
+        self.assertIn("现在不能用", p_sf.stdout)
+        self.assertIn(long_fault, p_sf.stdout)
+        self.assertIn(checked_104m_ago, p_sf.stdout)
+        self.assertIn("已过期", p_sf.stdout)
+
+        p_res_sf = self.run_cli("resolve", "--json", "--", "wsl/stale-fault-ok")
+        self.assertEqual(p_res_sf.returncode, 1)
+        d_sf = json.loads(p_res_sf.stdout)
+        self.assertEqual(d_sf["state"], "down")
+        self.assertIn(long_fault, d_sf["notice"])
+
+        # 3. Stale down with elapsed recover_at -> unknown, explicitly says 已到预计恢复时间 & 可以试一次
+        p_re = self.run_cli("ask", "--", "wsl/recover-elapsed")
+        self.assertEqual(p_re.returncode, 0, p_re.stderr)
+        self.assertIn("不知道现在能不能用", p_re.stdout)
+        self.assertIn("已到预计恢复时间", p_re.stdout)
+        self.assertIn("可以试一次", p_re.stdout)
+
+        p_res_re = self.run_cli("resolve", "--json", "--", "wsl/recover-elapsed")
+        self.assertEqual(p_res_re.returncode, 0, p_res_re.stderr)
+        d_re = json.loads(p_res_re.stdout)
+        self.assertEqual(d_re["state"], "unknown")
+        self.assertIn("已到预计恢复时间", d_re["notice"])
+        self.assertIn("可以试一次", d_re["notice"])
+
+        # 4. Overview and purpose stay consistent with effective_harness_status
+        p_ov = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        self.assertIn("wsl/stale-down：现在不能用", p_ov.stdout)
+        self.assertIn("wsl/stale-fault-ok：现在不能用", p_ov.stdout)
+        self.assertIn("wsl/recover-elapsed：不知道现在能不能用（已到预计恢复时间", p_ov.stdout)
+
+        p_purp = self.run_cli("ask", "--", "便宜写代码")
+        self.assertEqual(p_purp.returncode, 0, p_purp.stderr)
+        self.assertNotIn("wsl/stale-down:sd-model", p_purp.stdout)
+        self.assertNotIn("wsl/stale-fault-ok:sf-model", p_purp.stdout)
+        self.assertIn("wsl/recover-elapsed:re-model", p_purp.stdout)
+
+    def test_docs_670_both_down_stop_message_and_hook_deny_text(self):
+        stop_msg = (
+            "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+            "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
+            "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
+        )
+        models_down_msg = (
+            "现在查不到模型名单（/tools-status/models 不可用且无缓存），分不清哪些模型要先问；"
+            "宿主里标了「不用先问」且现在能用的，可以用；除此之外请停下来问用户，不要自己挑贵的，也不要一个个试。"
+        )
+        # (a) Both unreachable with NO cache -> CLI ask and MCP agents_ask both start with stop_msg
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 503
+        p_both = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_both.returncode, 2)
+        self.assertTrue(p_both.stderr.startswith(stop_msg + "\n"), f"unexpected stderr: {p_both.stderr!r}")
+        self.assertIn("模型状态：查不到", p_both.stderr)
+        self.assertIn("宿主状态：查不到", p_both.stderr)
+
+        mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
+        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST")}
+        try:
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            res = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
+            txt = res["result"]["content"][0]["text"]
+            self.assertTrue(res["result"].get("isError"))
+            self.assertTrue(txt.startswith(stop_msg + "\n"), f"unexpected MCP text: {txt!r}")
+            self.assertIn("模型状态：查不到", txt)
+            self.assertIn("宿主状态：查不到", txt)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # (b) Only models unreachable with NO cache (harnesses ok) -> Case 2 first sentence (CLI & MCP)
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 200
+        p_models_down = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_models_down.returncode, 0, p_models_down.stderr)
+        self.assertTrue(p_models_down.stdout.startswith(models_down_msg + "\n"), f"unexpected stdout: {p_models_down.stdout!r}")
+        self.assertNotIn(stop_msg, p_models_down.stdout)
+        self.assertIn("harnesses=live", p_models_down.stdout)
+
+        try:
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            res_m = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
+            txt_m = res_m["result"]["content"][0]["text"]
+            self.assertFalse(res_m["result"].get("isError"))
+            self.assertTrue(txt_m.startswith(models_down_msg + "\n"), f"unexpected MCP text: {txt_m!r}")
+            self.assertNotIn(stop_msg, txt_m)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # (c) Only harnesses unreachable (models ok) -> NEITHER stop sentence
+        (self.cache_dir / "harnesses.json").unlink(missing_ok=True)
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 503
+        p_harnesses_down = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_harnesses_down.returncode, 0, p_harnesses_down.stderr)
+        self.assertNotIn(stop_msg, p_harnesses_down.stdout)
+        self.assertNotIn(stop_msg, p_harnesses_down.stderr)
+        self.assertNotIn(models_down_msg, p_harnesses_down.stdout)
+        self.assertNotIn(models_down_msg, p_harnesses_down.stderr)
+
+        # (d) Both live endpoints unreachable, but cache exists -> NEITHER stop sentence
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 200
+        self.assertEqual(self.run_cli("ask", "--", "现在哪些能用").returncode, 0)
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 503
+        p_cached = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
+        self.assertNotIn(stop_msg, p_cached.stdout)
+        self.assertNotIn(stop_msg, p_cached.stderr)
+        self.assertNotIn(models_down_msg, p_cached.stdout)
+        self.assertNotIn(models_down_msg, p_cached.stderr)
+
+        # (e) guard_expensive_subagent.py deny message mentions other expensive models too
+        tp = Path(self.tmp.name) / "t.jsonl"
+        tp.write_text(json.dumps({"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "找个更强的模型"}}, ensure_ascii=False) + "\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(HOOK_SCRIPT)],
+            input=json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": str(tp)}),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        reason = json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("换成别的贵模型（opus、sonnet、fable 等）也一样要先问。", reason)
+
+
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.infile = Path(self.tmp.name) / "in.jsonl"
-        self.outfile = Path(self.tmp.name) / "out.jsonl"
-        self.infile.write_text('{"id": "1", "prompt": "hi"}\n', encoding="utf-8")
+        self.mock = _DualMockServer()
+        self.cache_dir = Path(self.tmp.name) / "cache"
+        self.in_file = Path(self.tmp.name) / "in.jsonl"
+        self.out_file = Path(self.tmp.name) / "out.jsonl"
+        self.in_file.write_text('{"id": "1", "prompt": "hi"}\n', encoding="utf-8")
 
     def tearDown(self):
+        self.mock.close()
         self.tmp.cleanup()
 
-    def run_llm(self, args, env_extra=None, local_flag=True):
-        env = {"PATH": os.environ.get("PATH", ""), "OPENAI_LOCAL_8317_TOKEN": "fake-test-token"}
-        if env_extra:
-            env.update(env_extra)
-        cmd = [sys.executable, "-B", str(HERE / "llm-call.py"), "--in", str(self.infile), "--out", str(self.outfile)]
-        if local_flag:
-            cmd += ["--local-dir", str(REAL_LOCAL)]
-        cmd += args
-        return subprocess.run(cmd, env=env, cwd=self.tmp.name, capture_output=True, text=True, timeout=15)
-
-    def test_ask_first_models_blocked_without_approval(self):
-        blocked = [
-            ("cpa-suige", "suige/gpt-6.3-astra"),
-            ("cpa-yf", "yf/claude-opus-5-6"),
-            ("cpa-fh", "fh/gpt-6.3-astra"),
-            ("cpa-wb", "wb/glm-5.3-flash"),
-            # Unlisted prefix fallback cases
-            ("cpa-yf", "yf/claude-opus-99"),
-            ("cpa-wb", "wb/kimi-99"),
-            ("cpa-suige", "suige/new-unlisted"),
-            ("cpa-fh", "fh/new-unlisted"),
-            ("cpa-zzz", "zzz/new-unlisted"),
-            ("cpa-auto-interactive", "auto-interactive/new-unlisted"),
-            ("cpa-auto-batch", "auto-batch/new-unlisted"),
+    def run_llm(self, *args, api="cpa-boyue", cpa_base=None):
+        env = dict(os.environ)
+        for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR"):
+            env.pop(k, None)
+        env["AGENTS_CPA_BASE_URL"] = cpa_base if cpa_base is not None else self.mock.base_url
+        env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        cmd = [
+            sys.executable, "-B", str(HERE / "llm-call.py"),
+            "--in", str(self.in_file),
+            "--out", str(self.out_file),
         ]
-        for api, model in blocked:
-            with self.subTest(api=api, model=model):
-                if self.outfile.exists():
-                    self.outfile.unlink()
-                proc = self.run_llm(["--api", api, "--model", model, "--dry-run"])
-                self.assertEqual(proc.returncode, 2, proc.stderr)
-                self.assertIn("[已拦截]", proc.stderr)
-                self.assertIn("--user-approval", proc.stderr)
-                self.assertFalse(self.outfile.exists())
+        if api is not None:
+            cmd.extend(["--api", api])
+        cmd.extend(args)
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
+
+    def test_cpa_boyue_backward_compat_and_direct_models_allowed(self):
+        for model in ("boyue/gpt-6-luna", "yf/deepseek-flash"):
+            p = self.run_llm("--model", model, "--dry-run", api="cpa-boyue")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn(self.mock.base_url + "/v1", p.stderr)
+            self.assertIn(model, p.stdout)
+
+    def test_ask_first_gated_prefixes_and_high_cost_bare_names_blocked(self):
+        blocked_cases = (
+            "yf/claude-opus-4-6",
+            "suige/gpt-6.3-astra",
+            "yf/unlisted-model",
+            "wb/unlisted-model",
+            "suige/unlisted",
+            "fh/unlisted",
+            "zzz/unlisted",
+            "auto-interactive/unlisted",
+            "auto-batch/unlisted",
+            "opus",
+            "sonnet",
+            "fable",
+            "astra",
+            "luna",
+            "sol",
+        )
+        for model in blocked_cases:
+            p = self.run_llm("--model", model, "--dry-run")
+            self.assertEqual(p.returncode, 2, f"expected exit 2 for {model}, got {p.returncode}: {p.stderr}")
+            self.assertIn("--user-approval", p.stderr, model)
+
+        # Short approval still rejected
+        p_short = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", "a", "--dry-run")
+        self.assertEqual(p_short.returncode, 2)
+
+        # Valid approval allows dry-run
+        p_ok = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", "用 opus 复核", "--dry-run")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertIn("ask_first 已放行", p_ok.stderr)
+
+    def test_ag_not_allowed_and_retired_hard_denied_even_with_approval(self):
+        p_ag = self.run_llm("--model", "ag/gemini-4-neon", "--user-approval", "我同意", "--dry-run")
+        self.assertEqual(p_ag.returncode, 2)
+        self.assertNotIn("ask_first 已放行", p_ag.stderr)
+
+        p_cpa_ag = self.run_llm("--model", "boyue/gpt-6-luna", "--user-approval", "我同意", "--dry-run", api="cpa-ag")
+        self.assertEqual(p_cpa_ag.returncode, 2)
+
+        # Model marked not_allowed in payload (even without ag/ prefix)
+        custom = _sample_models_payload()
+        custom["data"].append({
+            "id": "custom/banned",
+            "status": "ok",
+            "usage_policy": {"billing": "free", "use": "not_allowed"},
+            "note": "测试禁用",
+        })
+        self.mock.models_payload = custom
+        p_ban = self.run_llm("--model", "custom/banned", "--user-approval", "我同意", "--dry-run")
+        self.assertEqual(p_ban.returncode, 2)
+        self.assertIn("not_allowed", p_ban.stderr)
+
+        p_ret = self.run_llm("--model", "vela", "--user-approval", "我同意", "--dry-run")
+        self.assertEqual(p_ret.returncode, 2)
+        self.assertIn("已下线", p_ret.stderr)
+        self.assertIn("d3-ultra", p_ret.stderr)
 
     def test_short_or_blank_approval_still_blocked(self):
-        for quote in (" ", "x"):
-            proc = self.run_llm(["--api", "cpa-suige", "--model", "suige/gpt-6.3-astra", "--user-approval", quote, "--dry-run"])
-            self.assertEqual(proc.returncode, 2, proc.stderr)
-            self.assertIn("[已拦截]", proc.stderr)
+        for bad_approval in ("", "   ", "a"):
+            p = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", bad_approval, "--dry-run", api="cpa")
+            self.assertEqual(p.returncode, 2, f"expected exit 2 for approval={bad_approval!r}")
+            self.assertNotIn("ask_first 已放行", p.stderr)
 
-    def test_valid_user_approval_allows_dry_run(self):
-        proc = self.run_llm(["--api", "cpa-suige", "--model", "suige/gpt-6.3-astra", "--user-approval", "文浩说用 astra", "--dry-run"])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("[ask_first 已放行]", proc.stderr)
-        self.assertIn("文浩说用 astra", proc.stderr)
-
-    def test_direct_authorized_models_allowed_without_approval(self):
-        direct = [
-            ("cpa-boyue", "boyue/gpt-6-luna"),
-            ("cpa-yf", "yf/deepseek-flash"),
-            ("cpa-wb", "wb/deepseek-flash"),
-            ("cpa-auto-free", "auto-free/deepseek-flash"),
-        ]
-        for api, model in direct:
-            with self.subTest(api=api, model=model):
-                proc = self.run_llm(["--api", api, "--model", model, "--dry-run"])
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertNotIn("[已拦截]", proc.stderr)
-
-    def test_ag_hard_denied_even_with_approval(self):
-        proc = self.run_llm(["--api", "cpa-ag", "--model", "ag/gemini-helium-low", "--user-approval", "用户同意", "--dry-run"])
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("仅限原生 agy/agy-min 客户端", proc.stderr)
-
-    def test_agents_local_dir_env_supported_and_retired_blocked(self):
-        data = json.loads((REAL_LOCAL / "targets.json").read_text(encoding="utf-8"))
-        data["targets"].append({
-            "id": "boyue/old-model",
-            "aliases": ["boyue/old-model"],
-            "kind": "cpa-v1",
-            "api_id": "cpa-boyue",
-            "model": "boyue/old-model",
-            "ask_first": False,
-            "state": "unavailable",
-            "replacement": "boyue/gpt-6-luna",
-        })
-        local = _write_minimal_local(self.tmp.name, data)
-        proc = self.run_llm(
-            ["--api", "cpa-boyue", "--model", "boyue/old-model", "--dry-run"],
-            env_extra={"AGENTS_LOCAL_DIR": str(local)},
-            local_flag=False,
-        )
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("已下线，禁止静默替换", proc.stderr)
-
-    def test_targets_priority_by_api_and_id_plus_bare_high_cost_names(self):
-        data = json.loads((REAL_LOCAL / "targets.json").read_text(encoding="utf-8"))
-        # Shared alias across two channels: direct boyue vs ask_first suige
-        data["targets"].insert(0, {
-            "id": "boyue/shared-entry",
-            "aliases": ["shared-entry", "boyue/shared-entry"],
-            "kind": "cpa-v1",
-            "api_id": "cpa-boyue",
-            "model": "boyue/shared-entry",
-            "ask_first": False,
-            "state": "available",
-        })
-        data["targets"].append({
-            "id": "suige/shared-entry",
-            "aliases": ["shared-entry", "suige/shared-entry"],
-            "kind": "cpa-v1",
-            "api_id": "cpa-suige",
-            "model": "suige/shared-entry",
-            "ask_first": True,
-            "ask_first_reason": "收费 suige 通道",
-            "state": "available",
-        })
-        # Exact id on cpa-boyue beats alias hit on another cpa-boyue target
-        data["targets"].insert(0, {
-            "id": "boyue/alias-first",
-            "aliases": ["boyue/exact-id-target"],
-            "kind": "cpa-v1",
-            "api_id": "cpa-boyue",
-            "model": "boyue/alias-first",
-            "ask_first": True,
-            "ask_first_reason": "should lose to exact id",
-            "state": "available",
-        })
-        data["targets"].append({
-            "id": "boyue/exact-id-target",
-            "aliases": ["boyue/exact-id-target"],
-            "kind": "cpa-v1",
-            "api_id": "cpa-boyue",
-            "model": "boyue/exact-id-target",
-            "ask_first": False,
-            "state": "available",
-        })
-        local = _write_minimal_local(self.tmp.name, data)
-        # Same alias picks matching api_id instead of breaking on first entry
-        p_suige = self.run_llm(["--local-dir", str(local), "--api", "cpa-suige", "--model", "shared-entry", "--dry-run"], local_flag=False)
-        self.assertEqual(p_suige.returncode, 2, p_suige.stderr)
-        self.assertIn("[已拦截]", p_suige.stderr)
-        p_boyue = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", "shared-entry", "--dry-run"], local_flag=False)
-        self.assertEqual(p_boyue.returncode, 0, p_boyue.stderr)
-        p_exact = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", "boyue/exact-id-target", "--dry-run"], local_flag=False)
-        self.assertEqual(p_exact.returncode, 0, p_exact.stderr)
-
-        # Bare unlisted high-cost model names blocked via --api or local 8317 --base-url
-        for model in ("claude-opus-5-6", "claude-fable-5-6", "claude-sonnet-5-6", "gpt-6.3-astra"):
-            with self.subTest(via="api", model=model):
-                p = self.run_llm(["--local-dir", str(local), "--api", "cpa-boyue", "--model", model, "--dry-run"], local_flag=False)
-                self.assertEqual(p.returncode, 2, p.stderr)
-                self.assertIn("[已拦截]", p.stderr)
-            for base in ("http://127.0.0.1:8317/v1", "http://localhost:8317/v1"):
-                with self.subTest(via=base, model=model):
-                    p = self.run_llm(
-                        ["--local-dir", str(local), "--base-url", base, "--key-env", "TEST_KEY", "--model", model, "--dry-run"],
-                        env_extra={"TEST_KEY": "x"},
-                        local_flag=False,
-                    )
-                    self.assertEqual(p.returncode, 2, p.stderr)
-                    self.assertIn("[已拦截]", p.stderr)
-        p_ok = self.run_llm(
-            ["--local-dir", str(local), "--base-url", "http://127.0.0.1:8317/v1", "--key-env", "TEST_KEY", "--model", "claude-opus-5-6", "--user-approval", "文浩说用 opus", "--dry-run"],
-            env_extra={"TEST_KEY": "x"},
-            local_flag=False,
-        )
+    def test_valid_user_approval_allows_dry_run_and_api_eq_flag_cannot_bypass(self):
+        # Valid approval allows ask_first model dry-run
+        p_ok = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", "用 opus 复核", "--dry-run", api="cpa")
         self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
-        self.assertIn("[ask_first 已放行]", p_ok.stderr)
+        self.assertIn("ask_first 已放行", p_ok.stderr)
+
+        # --api=cpa cannot bypass ask_first or retired gates
+        for model in ("yf/claude-opus-4-6", "vela"):
+            env = dict(os.environ)
+            for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR"):
+                env.pop(k, None)
+            env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+            p_eq = subprocess.run(
+                [sys.executable, "-B", str(HERE / "llm-call.py"),
+                 "--api=cpa", "--model", model, "--in", str(self.in_file), "--out", str(self.out_file), "--dry-run"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p_eq.returncode, 2, f"--api=cpa bypassed gate for {model}: {p_eq.stderr}")
+
+        # Even with valid approval, retired & ag/ stay hard-denied on --api=cpa and --api cpa
+        for model in ("vela", "ag/gemini-4-neon"):
+            p_hard = self.run_llm("--model", model, "--user-approval", "我同意改用", "--dry-run", api="cpa")
+            self.assertEqual(p_hard.returncode, 2)
+            self.assertNotIn("ask_first 已放行", p_hard.stderr)
+
+    def test_fail_closed_when_models_endpoint_and_cache_unavailable(self):
+        self.mock.models_status = 503
+        for model in ("yf/new-model", "suige/x", "opus", "luna", "sol"):
+            p = self.run_llm("--model", model, "--user-approval", "我同意", "--dry-run")
+            self.assertEqual(p.returncode, 2, f"expected fail-closed for {model}: {p.stderr}")
+            self.assertIn("fail-closed", p.stderr)
+
+        # Populate cache then return 503 -> falls back to cache and notifies stderr
+        self.mock.models_status = 200
+        self.assertEqual(self.run_llm("--model", "boyue/gpt-6-luna", "--dry-run").returncode, 0)
+        self.mock.models_status = 503
+        p_cached = self.run_llm("--model", "boyue/gpt-6-luna", "--dry-run")
+        self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
+        self.assertIn("使用缓存于", p_cached.stderr)
+
+    def test_user_approval_must_name_target_model(self):
+        expected_msg = (
+            "这句话没有点名 suige/gpt-6.3-astra（型号名、系列名或登记别名），不算同意；"
+            "请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。"
+        )
+        # 1. Generic approval without model name -> rejected, zero chat HTTP requests
+        for generic in (
+            "想找个更厉害的模型",
+            "我同意",
+            "用 suige 跑一下",
+            "用 gpt 复核",
+            "astronomy",
+        ):
+            p = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", generic)
+            self.assertEqual(p.returncode, 2, f"expected exit 2 for {generic!r}: {p.stderr}")
+            self.assertIn(expected_msg, p.stderr)
+            self.assertIn("--user-approval", p.stderr)
+            self.assertNotIn("ask_first 已放行", p.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        # 2. Approval naming another model (opus) while calling astra -> rejected, zero chat HTTP requests
+        p_wrong = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "同意用 opus 复核")
+        self.assertEqual(p_wrong.returncode, 2, p_wrong.stderr)
+        self.assertIn(expected_msg, p_wrong.stderr)
+        self.assertNotIn("ask_first 已放行", p_wrong.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        # 3. Approval naming astra (ASCII adjacent to Chinese, uppercase, separator variant, full ID) -> allowed
+        for good in (
+            "同意用astra",
+            "能不能用astra？",
+            "用 ASTRA",
+            "用 gpt 6.3 astra 复核",
+            "用 suige/gpt-6.3-astra",
+            "问：能不能用 astra？答：同意",
+        ):
+            p_ok = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", good, "--dry-run")
+            self.assertEqual(p_ok.returncode, 0, f"expected exit 0 for {good!r}: {p_ok.stderr}")
+            self.assertIn("ask_first 已放行", p_ok.stderr)
+
+        # 4. Family extraction still works even when model entry has empty aliases (e.g., yf/claude-opus-4-6)
+        payload = _sample_models_payload()
+        for item in payload["data"]:
+            if item["id"] == "yf/claude-opus-4-6":
+                item["aliases"] = []
+        payload["data"].append({
+            "id": "gemini4-carbon-ask",
+            "aliases": ["碳", "gemini", "gemini web"],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "ok",
+            "usage_policy": {"billing": "paid", "use": "ask_first"},
+            "endpoints": ["chat"],
+        })
+        self.mock.models_payload = payload
+
+        for bad_opus in ("octopus", "用 opuscule"):
+            p_opus_bad = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", bad_opus)
+            self.assertEqual(p_opus_bad.returncode, 2, f"expected exit 2 for {bad_opus!r}: {p_opus_bad.stderr}")
+            self.assertNotIn("ask_first 已放行", p_opus_bad.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        for good_opus in ("同意用opus", "用 opus4.6"):
+            p_opus_ok = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", good_opus, "--dry-run")
+            self.assertEqual(p_opus_ok.returncode, 0, f"expected exit 0 for {good_opus!r}: {p_opus_ok.stderr}")
+            self.assertIn("ask_first 已放行", p_opus_ok.stderr)
+
+        # Non-ASCII alias works via substring match, while generic alias "gemini"/"gemini web" is filtered out
+        for bad_gem in ("用 gemini", "用 gemini web"):
+            p_gem_bad = self.run_llm("--model", "gemini4-carbon-ask", "--user-approval", bad_gem)
+            self.assertEqual(p_gem_bad.returncode, 2, f"expected exit 2 for {bad_gem!r}: {p_gem_bad.stderr}")
+            self.assertNotIn("ask_first 已放行", p_gem_bad.stderr)
+        self.assertEqual(self.mock.chat_calls, 0)
+
+        p_gem_ok = self.run_llm("--model", "gemini4-carbon-ask", "--user-approval", "同意用碳复核", "--dry-run")
+        self.assertEqual(p_gem_ok.returncode, 0, p_gem_ok.stderr)
+        self.assertIn("ask_first 已放行", p_gem_ok.stderr)
 
     def test_all_failed_emits_stop_ask_hint(self):
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fail400Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}/v1"
-            proc = self.run_llm(
-                ["--base-url", url, "--key-env", "TEST_KEY", "--model", "mock-free", "--attempts", "1"],
-                env_extra={"TEST_KEY": "x"},
-                local_flag=False,
-            )
-            self.assertEqual(proc.returncode, 1, proc.stderr)
-            self.assertIn("ok 0, failed 1", proc.stderr)
-            self.assertIn(LLM_FAIL_HINT, proc.stderr)
-        finally:
-            server.shutdown()
-            server.server_close()
+        p = self.run_llm("--model", "boyue/gpt-6-luna", "--attempts", "1")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(LLM_FAIL_HINT, p.stderr)
+        self.assertGreaterEqual(self.mock.chat_calls, 1)
 
 
 class GuardExpensiveSubagentHookTests(unittest.TestCase):
@@ -412,6 +1830,21 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
                 with self.subTest(tool=tool, model=model):
                     proc = self.run_hook({"tool_name": tool, "tool_input": {"model": model}, "transcript_path": tp})
                     self.assert_denied(proc, model)
+
+    def test_generic_approval_or_other_model_named_stays_denied(self):
+        for text in ("想找个更厉害的模型", "我同意"):
+            tp = self.make_transcript([
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": text}},
+            ])
+            with self.subTest(text=text):
+                self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp}), "astra")
+                self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}), "opus")
+
+        tp_other = self.make_transcript([
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus 复核"}},
+        ])
+        self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_other}))
+        self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp_other}), "astra")
 
     def test_user_explicitly_named_opus_allowed(self):
         tp = self.make_transcript([

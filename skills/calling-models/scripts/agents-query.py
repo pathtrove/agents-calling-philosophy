@@ -1,1571 +1,1606 @@
 #!/usr/bin/env python3
-"""Query the current model entry table in the private agents-local repository."""
+"""Query live CPA 8317 model status and harness status endpoints."""
 
 import argparse
 import difflib
-import fnmatch
 import importlib.util
 import json
-import locale
-import math
 import os
 from pathlib import Path
+import platform
 import re
-import signal
-import subprocess
+import socket
 import sys
-import tempfile
 import time
 import unicodedata
-import urllib.error
-import urllib.parse
-import urllib.request
 
+GATEWAY_POINTER = (
+    "网关使用说明已迁至 pathtrove-docs/网关使用说明.md（`usage_policy_source: pathtrove-docs/网关使用说明.md#模型通道`）。\n"
+    "请调用 ptknow MCP 的 `pt_ask` 查询「网关使用说明」（模型通道、价格、授权与限流口径）。"
+)
 
-REMOTE = "git@github.com:DearCaat/agents-local.git"
-REMOTE_HTTPS = "https://github.com/DearCaat/agents-local.git"  # SSH 不通的机器（只配了 https Git 认证）
-SOURCE = "https://github.com/DearCaat/agents-local/blob"
-TABLES = {
-    "entries": "local/entries.md",
-    "routes": "local/api-routes.tsv",
-    "harnesses": "local/harnesses.md",
-    "gateway": "local/gateway.md",
-    "targets": "local/targets.json",
+STOP_ASK_FALLBACK = "若免问通道均不可用或报错，立即停下问用户，勿擅自改用 ask_first 模型或高价子代理。"
+BOTH_DOWN_STOP_MSG = (
+    "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+    "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
+    "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
+)
+MODELS_DOWN_STOP_MSG = (
+    "现在查不到模型名单（/tools-status/models 不可用且无缓存），分不清哪些模型要先问；"
+    "宿主里标了「不用先问」且现在能用的，可以用；除此之外请停下来问用户，不要自己挑贵的，也不要一个个试。"
+)
+
+_GATEWAY_EXACT = {
+    "gateway",
+    "gateway.md",
+    "show gateway",
+    "网关",
+    "网关说明",
+    "网关文档",
+    "网关使用说明",
+    "模型通道",
+    "模型通道说明",
 }
-DEFAULT_LIVE_TIMEOUT = 5.0
 
+_PURPOSE_PATTERNS = (
+    ("pdf_parse", re.compile(r"(解析\s*pdf|文档解析|解析文档|解析论文|\bpdf\b|\bmineru\b|\boxr\b|\bocr\b|pdf_parse)", re.I)),
+    ("judge", re.compile(r"(批量判定|判定器|批量分类|批量筛选|判别|分类|筛选|打分|\bjudge\b|\bjev\b)", re.I)),
+    ("vision", re.compile(r"(看图|读图|识图|图像理解|图片|视觉|多模态|切片图|\bvision\b)", re.I)),
+    ("coding_cheap", re.compile(r"(便宜.*代码|写代码|改代码|编码|\bcoding\b|coding_cheap|便宜子代理|便宜代理|杂活|小改动)", re.I)),
+    ("strong_review", re.compile(r"(强模型|复核|审查|推理|更强|最强|比我强|比\s*deepseek.*强|strong_review|\breview\b|设计审查|审方案)", re.I)),
+    ("overview", re.compile(r"(现在哪些能用|哪些能用|哪些可用|能用哪些|有什么能用|什么能用|全部模型|全部入口|总览|概览|\boverview\b|\bstatus\b|健康|状态)", re.I)),
+)
 
-class MissingFile(RuntimeError):
-    """The fetched commit has no file at the requested path (checked with git ls-tree)."""
+_PURPOSE_LABELS = {
+    "strong_review": "强模型 / 复核",
+    "vision": "看图 / 多模态",
+    "judge": "批量判定",
+    "pdf_parse": "解析 PDF",
+    "coding_cheap": "便宜写代码 / 子代理",
+    "overview": "总览",
+}
 
+_MODEL_STATUS_LABELS = {
+    "ok": "可用",
+    "degraded": "降级",
+    "down": "不可用",
+    "unknown": "近期没用过，可以试",
+}
 
-def _kill_tree(process):
-    """Kill the process and everything it started (its process group, or its tree on Windows), then reap it.
-    Bounded to about one second in total, so that the next transport still gets most of its share."""
-    try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.7)
-        else:
-            os.killpg(process.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        process.kill()
-    except OSError:
-        pass
-    try:
-        process.wait(timeout=0.3)
-    except subprocess.TimeoutExpired:
-        pass
+_STATUS_LABELS = {
+    "ok": "可用",
+    "degraded": "降级",
+    "down": "不可用",
+    "unknown": "未知",
+}
 
+_LOGIN_LABELS = {
+    "logged_in": "已登录",
+    "need_relogin": "要重新登录",
+    "unknown": "未知",
+}
 
-def _newlines(text):
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+_USE_LABELS = {
+    "direct": "不用先问",
+    "ask_first": "须先问文浩",
+    "not_allowed": "禁止直调 API (not_allowed)",
+}
 
+_UNKNOWN_HARNESS_CONCLUSION = "不知道现在能不能用（近期没有证据；可以试一次，试成之前不要说能用）"
+_UNMONITORED_HARNESS_CONCLUSION = "不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）"
+_RESOLVED_ISSUE_STATUSES = {"resolved", "closed", "fixed"}
+_ISSUE_DICT_FIELDS = ("title", "summary", "message", "detail", "reason", "note", "url")
+_HOST_ALL_QUERIES = {"overview", "all", "全部", "所有"}
 
-def _run(args, *, timeout, env, check=True, encoding="utf-8"):
-    """subprocess.run for Git steps. Output goes to temporary files, not pipes, so a descendant that keeps a
-    handle open cannot hold the caller past the timeout; on timeout or interrupt (Ctrl-C) the whole process
-    tree is killed. Output is decoded only after the command finished, so a timeout is always reported as
-    TimeoutExpired. Returns CompletedProcess with text stdout/stderr."""
-    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        process = subprocess.Popen(args, env=env, stdout=out, stderr=err, **group)
-        try:
-            process.wait(timeout=timeout)
-        except BaseException:  # TimeoutExpired, KeyboardInterrupt
-            _kill_tree(process)
-            raise
-        out.seek(0)
-        err.seek(0)
-        # same newline handling as text=True (universal newlines): \r\n and \r become \n
-        stdout = _newlines(out.read().decode(encoding))
-        stderr = _newlines(err.read().decode(encoding, "replace"))
-    if check and process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, args, stdout, stderr)
-    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
-
-
-def read_tables(paths, deadline=None):
-    """Return (commit, {path: text}). deadline is a time.monotonic() value bounding all Git steps together;
-    SSH may use at most half of what is left, so https still gets a chance when SSH hangs."""
-
-    def left(share=1.0):
-        if deadline is None:
-            return 20
-        remain = deadline - time.monotonic()
-        if remain <= 0:
-            raise subprocess.TimeoutExpired("git", 0)
-        return min(20, remain * share)
-
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    ssh_config = next(
-        (
-            Path(env[key]) / ".git/config"
-            for key in ("AGENTS_DATA_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA", "GROK_PLUGIN_DATA")
-            if env.get(key)
-        ),
-        None,
-    )
-    if "GIT_SSH_COMMAND" not in env and "GIT_SSH" not in env and ssh_config and ssh_config.is_file():
-        # Reuse the configured Git authentication without opening the local inventory.
-        ssh = _run(
-            ["git", "config", "--file", str(ssh_config), "--get", "core.sshCommand"],
-            env=env, timeout=min(5, left()), check=False,
-            encoding=locale.getpreferredencoding(False),  # git config prints values in the local encoding
-        )
-        if ssh.returncode == 0 and ssh.stdout.strip():
-            env["GIT_SSH_COMMAND"] = ssh.stdout.strip()
-    if "GIT_SSH" not in env:
-        env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=5")
-
-    with tempfile.TemporaryDirectory(prefix="agents-query-") as directory:
-        git = ["git", "--git-dir", directory]
-        _run(git + ["init", "--bare", "--quiet"], env=env, timeout=left())
-        try:
-            _run(git + ["fetch", "--quiet", "--depth=1", "--no-tags", REMOTE, "refs/heads/main"],
-                 env=env, timeout=left(0.5))
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            _run(git + ["fetch", "--quiet", "--depth=1", "--no-tags", REMOTE_HTTPS, "refs/heads/main"],
-                 env=env, timeout=left())
-        commit = _run(git + ["rev-parse", "FETCH_HEAD"], env=env, timeout=left()).stdout.strip()
-        listed = _run(git + ["ls-tree", "--name-only", commit, "--", *paths], env=env, timeout=left()).stdout
-        listed_paths = {line.strip() for line in listed.splitlines() if line.strip()}
-        tables = {}
-        for path in paths:
-            if path not in listed_paths:
-                raise MissingFile(f"该提交里没有这个文件。\n{SOURCE}/{commit}/{path}")
-            try:
-                tables[path] = _run(git + ["show", f"{commit}:{path}"], env=env, timeout=left()).stdout
-            except subprocess.CalledProcessError:
-                raise RuntimeError(f"无法读取该提交中的文件。\n{SOURCE}/{commit}/{path}") from None
-    return commit, tables
-
-
-def read_table(path, deadline=None):
-    """Return (commit, text). See read_tables() for deadline and transport rules."""
-    commit, tables = read_tables([path], deadline=deadline)
-    return commit, tables[path]
-
-
-_ORIG_READ_TABLE = read_table
-
-
-_QUOTE_CHARS = " \t\r\n「」『』\"'\u201c\u201d\u2018\u2019"
-
-
-def normalize(value):
-    value = unicodedata.normalize("NFKC", value).casefold().strip()
-    value = value.strip(_QUOTE_CHARS)
-    value = re.sub(r"[、,;；]+", ", ", value)
-    value = re.sub(r"\s*,\s*", ", ", value)
-    return re.sub(r"[\s-]+", " ", value).strip(" ,")
-
-
-def matching_entries(table, query):
-    heading = ""
-    fields = []
-    has_entries = False
-    for number, line in enumerate(table.splitlines(), 1):
-        if line.startswith("## "):
-            heading = line.removeprefix("## ")
-            fields = []
-        if not line.startswith("|"):
-            continue
-        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip("|"))]
-        if cells[0] == "说法":
-            fields = cells
-            continue
-        if not fields or re.fullmatch(r"[:\-]+", cells[0]):
-            continue
-        aliases = [quoted or code for quoted, code in re.findall(r"「([^」]+)」|`([^`]+)`", cells[0])]
-        if len(cells) != len(fields) or not aliases:
-            raise RuntimeError(f"入口表第 {number} 行格式无法识别。")
-        has_entries = True
-        if query in {normalize(alias) for alias in aliases}:
-            yield number, heading, dict(zip(fields, cells))
-    if not has_entries:
-        raise RuntimeError("入口表缺少可识别的登记行。")
-
-
-def matching_pending_notes(table, query):
-    in_pending_section = False
-    for number, line in enumerate(table.splitlines(), 1):
-        if line.startswith("## "):
-            in_pending_section = line == "## 待核"
-        if not in_pending_section or not line.startswith("- "):
-            continue
-        label, separator, detail = line[2:].partition("：")
-        if separator and normalize(label.removesuffix(" 裸名").strip("`「」")) == query:
-            yield number, detail.strip()
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+_VISION_BAN_RE = re.compile(r"(看不到图|不能看图|不支持看图|无视觉)")
+_KNOWN_FAMILY_TOKENS = {"opus", "fable", "sonnet", "haiku", "luna", "astra", "sol"}
+_CLAUDE_NATIVE_FAMILIES = {"opus", "fable", "sonnet", "haiku"}
+_CLAUDE_NATIVE_RE = re.compile(r"^claude[-_\s]?(opus|fable|sonnet|haiku)\b", re.I)
+_CLAUDE_NATIVE_NOTE = "Claude Code 原生子代理：opus/fable/sonnet 须先问文浩，haiku 免问直用"
+_STATUS_RANK = {"ok": 0, "unknown": 1, "degraded": 2, "down": 3}
+_DEFAULT_HOST_FALLBACKS = ("71", "wsl", "cc-docker", "docker3", "macmini", "cc-clean", "cc-docker2", "nku_3090", "nku_3090_g2a")
 
 
 def _load_routes_module():
-    path = Path(__file__).resolve().with_name("routes.py")
-    spec = importlib.util.spec_from_file_location("agents_routes", path)
+    path = Path(__file__).with_name("routes.py")
+    spec = importlib.util.spec_from_file_location("agents_routes", str(path))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _read_local_file(path, label):
+def normalize(value):
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    text = text.strip("`\"'“”‘’「」『』（）()")
+    return re.sub(r"\s+", " ", text).casefold()
+
+
+def _compact_key(value):
+    return re.sub(r"[\s_-]+", "", normalize(value))
+
+
+def _short_note(text, limit=96):
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= limit:
+        return s
+    return s[: limit - 1] + "…"
+
+
+def _is_gateway_query(raw_query):
+    norm = normalize(raw_query)
+    if norm in _GATEWAY_EXACT:
+        return True
+    if "网关使用说明" in norm or "gateway.md" in norm or norm.startswith("show gateway"):
+        return True
+    return False
+
+
+def _read_hostname():
     try:
-        return Path(path).read_bytes().decode("utf-8")
-    except FileNotFoundError:
-        if os.path.lexists(path):
-            raise RuntimeError(f"{label} is not readable: {path} (link target missing)") from None
-        raise RuntimeError(f"{label} is missing: {path}") from None
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(f"{label} is not readable: {path} ({type(exc).__name__})") from None
-
-
-def _parse_targets_json(text, source_label):
+        text = Path("/etc/hostname").read_text(encoding="utf-8", errors="ignore").strip()
+        if text:
+            return text.splitlines()[0].strip()
+    except OSError:
+        pass
     try:
-        data = json.loads(text)
-    except ValueError as exc:
-        raise RuntimeError(f"invalid targets.json ({source_label}): {exc}") from None
-    if not isinstance(data, dict) or not isinstance(data.get("targets"), list):
-        raise RuntimeError(f"invalid targets.json ({source_label}): missing targets list")
-    return data
+        return socket.gethostname().strip()
+    except OSError:
+        return ""
 
 
-def _parse_routes_text(routes_mod, text, source_label):
-    rows = routes_mod.parse(text)
-    if not routes_mod.usable(rows):
-        raise RuntimeError(f"route registry is not usable: {source_label}")
-    return rows
+def _alias_map(host_aliases):
+    mapping = {}
+    if isinstance(host_aliases, dict):
+        for canon, aliases in host_aliases.items():
+            if not isinstance(canon, str) or not canon.strip():
+                continue
+            c = canon.strip()
+            mapping[c.casefold()] = c
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    if isinstance(alias, str) and alias.strip():
+                        mapping[alias.strip().casefold()] = c
+    return mapping
 
 
-def targets_cache_path(routes_mod=None):
+def normalize_host(raw, host_aliases=None):
+    key = normalize(raw)
+    if not key:
+        return "unknown"
+    amap = _alias_map(host_aliases)
+    return amap.get(key, key)
+
+
+def detect_current_host(host_aliases=None):
+    """Detect the current machine host and normalize via host_aliases."""
+    amap = _alias_map(host_aliases)
+    env_host = os.environ.get("AGENTS_HOST", "").strip()
+    if env_host:
+        return normalize_host(env_host, host_aliases)
+
+    raw_host = _read_hostname()
+    if raw_host:
+        low = raw_host.casefold()
+        if low in amap:
+            return amap[low]
+        short = low.split(".", 1)[0]
+        if short in amap:
+            return amap[short]
+
+    if platform.system() == "Darwin":
+        return amap.get("macmini", "macmini")
+
+    try:
+        proc_ver = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+        if "microsoft" in proc_ver.casefold():
+            return amap.get("wsl", "wsl")
+    except OSError:
+        pass
+
+    home_name = Path.home().name.strip().casefold()
+    if home_name in amap:
+        return amap[home_name]
+    if home_name in ("docker3", "cc-docker", "cc-clean", "cc-docker2"):
+        return home_name
+
+    if raw_host:
+        return normalize_host(raw_host.split(".", 1)[0], host_aliases)
+    return "unknown"
+
+
+def _known_host_tokens(harnesses_payload):
+    tokens = set(_DEFAULT_HOST_FALLBACKS)
+    if isinstance(harnesses_payload, dict):
+        ha = harnesses_payload.get("host_aliases")
+        if isinstance(ha, dict):
+            for canon, aliases in ha.items():
+                if isinstance(canon, str) and canon.strip():
+                    tokens.add(canon.strip())
+                if isinstance(aliases, list):
+                    for a in aliases:
+                        if isinstance(a, str) and a.strip():
+                            tokens.add(a.strip())
+        for h in harnesses_payload.get("harnesses") or []:
+            if isinstance(h, dict) and isinstance(h.get("host"), str) and h["host"].strip():
+                tokens.add(h["host"].strip())
+    return sorted(tokens, key=len, reverse=True)
+
+
+def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None):
+    """Extract a leading/bounded host mention from a natural-language query.
+
+    Returns (normalized_host_or_None, remaining_query).
+    """
+    text = str(raw_query or "").strip()
+    if not text:
+        return None, ""
+    tokens = _known_host_tokens(harnesses_payload)
+    if "/" in text and " " not in text:
+        return None, text
+    norm = normalize(text)
+    for tok in tokens:
+        t_low = tok.casefold()
+        m_all_lead = re.compile(
+            r"^(?:all|全部|所有)\s+(?<![a-z0-9_-])" + re.escape(t_low) + r"(?=$)",
+            re.I | re.ASCII,
+        ).match(norm)
+        if m_all_lead:
+            return normalize_host(tok, host_aliases), "all"
+        pattern = re.compile(
+            r"(?:^|(?<=[\s，,]))(?<![a-z0-9_-])"
+            + re.escape(t_low)
+            + r"(?:(?:\s*上的|\s*上|\s+)|(?=$))",
+            re.I | re.ASCII,
+        )
+        m = pattern.match(norm)
+        if m:
+            rest = norm[m.end():].strip()
+            return normalize_host(tok, host_aliases), rest or "overview"
+        m_mid = re.search(
+            r"(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*上的?(?:\s*|$)",
+            norm,
+            re.I | re.ASCII,
+        )
+        if m_mid:
+            rest = (norm[: m_mid.start()] + " " + norm[m_mid.end():]).strip()
+            return normalize_host(tok, host_aliases), rest or "overview"
+    return None, text
+
+
+def _has_checked_at(entry):
+    raw = entry.get("checked_at") if isinstance(entry, dict) else None
+    return isinstance(raw, str) and bool(raw.strip())
+
+
+def _unresolved_active_issues(entry):
+    """Return list of full untruncated unresolved active_issues strings."""
+    raw_issues = entry.get("active_issues") if isinstance(entry, dict) else None
+    if not isinstance(raw_issues, list):
+        return []
+    result = []
+    for item in raw_issues:
+        if item is None:
+            continue
+        if isinstance(item, str):
+            text = re.sub(r"\s+", " ", item).strip()
+            if text:
+                result.append(text)
+        elif isinstance(item, dict):
+            if item.get("resolved") is True:
+                continue
+            status = str(item.get("status") or "").strip().casefold()
+            if status in _RESOLVED_ISSUE_STATUSES:
+                continue
+            parts = []
+            for key in _ISSUE_DICT_FIELDS:
+                val = item.get(key)
+                if val is not None:
+                    s = re.sub(r"\s+", " ", str(val)).strip()
+                    if s and s not in parts:
+                        parts.append(s)
+            if parts:
+                result.append(" | ".join(parts))
+            else:
+                result.append(json.dumps(item, ensure_ascii=False))
+        else:
+            text = re.sub(r"\s+", " ", str(item)).strip()
+            if text:
+                result.append(text)
+    return result
+
+
+def effective_harness_status(entry, generated_at, freshness_seconds, now_ts=None, routes_mod=None):
+    """Compute (effective_status, zh_label, stale_reason) as single source of truth.
+
+    Implements the 3-rule harness classification (docs#659 + #659#issuecomment-7961687456):
+    1. raw_status == "down" -> "down" (even if stale, unless recover_at has elapsed per docs#661).
+    2. raw_status != "down" AND checked_at is non-empty AND unresolved active_issues -> "down"
+       (even if stale, unless recover_at has elapsed per docs#661).
+    3. raw_status != "down" AND checked_at is empty -> "unknown" (unmonitored / no check evidence),
+       regardless of active_issues contents.
+    """
     if routes_mod is None:
         routes_mod = _load_routes_module()
-    return Path(routes_mod.cache_path()).parent / "targets.json"
-
-
-def _read_targets_cache(routes_mod, path):
-    """Return (record, problem) for cached targets+routes; record is None when missing or invalid."""
+    if now_ts is None:
+        now_ts = time.time()
     try:
-        rec = json.loads(Path(path).read_bytes().decode("utf-8"))
-    except FileNotFoundError:
-        return None, None
-    except (OSError, ValueError, UnicodeDecodeError) as exc:
-        return None, f"cache {path} unreadable ({type(exc).__name__})"
+        fresh_s = float(freshness_seconds)
+        if fresh_s <= 0:
+            fresh_s = float(routes_mod.DEFAULT_FRESHNESS_SECONDS)
+    except (TypeError, ValueError):
+        fresh_s = float(routes_mod.DEFAULT_FRESHNESS_SECONDS)
 
-    ok = (
-        isinstance(rec, dict)
-        and isinstance(rec.get("commit"), str)
-        and routes_mod.COMMIT_RE.fullmatch(rec["commit"])
-        and isinstance(rec.get("targets_text"), str)
-        and isinstance(rec.get("routes_text"), str)
-        and isinstance(rec.get("fetched_at"), (int, float))
-        and not isinstance(rec["fetched_at"], bool)
-    )
-    if ok:
-        try:
-            ok = math.isfinite(float(rec["fetched_at"]))
-        except OverflowError:
-            ok = False
-    if ok:
-        try:
-            _parse_targets_json(rec["targets_text"], str(path))
-            _parse_routes_text(routes_mod, rec["routes_text"], str(path))
-        except RuntimeError:
-            ok = False
-    if not ok:
-        return None, f"cache {path} incomplete or invalid"
-    return rec, None
+    raw_status = str(entry.get("status") or "").strip().casefold()
+    if raw_status not in _STATUS_LABELS:
+        raw_status = "unknown"
 
+    has_checked = _has_checked_at(entry)
+    unresolved = _unresolved_active_issues(entry)
+    checked_faults = bool(has_checked and unresolved)
 
-def _fetch_remote_tables(deadline):
-    if read_table is _ORIG_READ_TABLE:
-        commit, tables = read_tables((TABLES["targets"], TABLES["routes"]), deadline=deadline)
-        return commit, tables[TABLES["targets"]], tables[TABLES["routes"]]
-    t_commit, targets_text = read_table(TABLES["targets"], deadline=deadline)
-    r_commit, routes_text = read_table(TABLES["routes"], deadline=deadline)
-    if r_commit != t_commit:
-        raise RuntimeError(
-            f"remote targets and routes came from different commits ({t_commit[:7]} vs {r_commit[:7]})"
-        )
-    return t_commit, targets_text, routes_text
+    gen_ts = routes_mod.parse_iso_timestamp(generated_at)
+    chk_ts = routes_mod.parse_iso_timestamp(entry.get("checked_at"))
+    last_checked_str = str(entry.get("checked_at") or generated_at or "").strip()
 
+    recover_at = entry.get("recover_at")
+    recover_ts = routes_mod.parse_iso_timestamp(recover_at) if recover_at else None
+    recover_elapsed = recover_ts is not None and now_ts >= recover_ts
 
-def _remote_failure_note(exc):
-    if isinstance(exc, subprocess.TimeoutExpired):
-        return "remote agents-local timed out"
-    if isinstance(exc, subprocess.CalledProcessError):
-        return "remote agents-local unreadable"
-    if isinstance(exc, FileNotFoundError):
-        return "git not found"
-    return str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    stale_cause = None
+    if gen_ts is None:
+        stale_cause = "generated_at 缺失或无效"
+    elif (now_ts - gen_ts) > fresh_s:
+        stale_cause = "generated_at 已过期"
+    elif chk_ts is None:
+        if raw_status in ("ok", "degraded"):
+            stale_cause = "checked_at 缺失"
+    elif (now_ts - chk_ts) > fresh_s:
+        stale_cause = "checked_at 已过期"
 
-
-def _parse_remote_bundle(routes_mod, commit, targets_text, routes_text):
-    source_str = f"{SOURCE}/{commit}/{TABLES['targets']}"
-    targets_data = _parse_targets_json(targets_text, source_str)
-    route_rows = _parse_routes_text(routes_mod, routes_text, f"{SOURCE}/{commit}/{TABLES['routes']}")
-    return targets_data, route_rows, source_str
-
-
-def load_targets_data(source=None, local_root=None, refresh=False):
-    """Load (targets_data, route_rows, source_str) from local override or cached remote origin/main."""
-    if source not in (None, "local", "remote"):
-        raise RuntimeError(f"unsupported source: {source}")
-    routes_mod = _load_routes_module()
-    script_dir = Path(__file__).resolve().parent
-    skill_dir = script_dir.parent
-    override = routes_mod.local_override_dir()
-    use_local = source == "local" or (source is None and (local_root is not None or override is not None))
-
-    if use_local:
-        local_dir = Path(local_root) if local_root is not None else Path(routes_mod.local_dir(str(skill_dir)))
-        targets_path = local_dir / "targets.json"
-        routes_path = local_dir / "api-routes.tsv"
-        targets_text = _read_local_file(targets_path, "targets.json")
-        source_str = str(targets_path)
-        targets_data = _parse_targets_json(targets_text, source_str)
-        routes_text = _read_local_file(routes_path, "api-routes.tsv")
-        route_rows = _parse_routes_text(routes_mod, routes_text, str(routes_path))
-        return targets_data, route_rows, source_str
-
-    cache_file = targets_cache_path(routes_mod)
-    now = time.time()
-    rec, cache_problem = _read_targets_cache(routes_mod, cache_file)
-    if not refresh and rec is not None and 0 <= now - rec["fetched_at"] < routes_mod.CACHE_TTL:
-        commit = rec["commit"]
-        bundle = _parse_remote_bundle(routes_mod, commit, rec["targets_text"], rec["routes_text"])
-        print(
-            f"agents-query: target registry from cache {cache_file} "
-            f"(agents-local@{commit[:7]}, {routes_mod._age_text(rec, now)})",
-            file=sys.stderr,
-        )
-        return bundle
-
-    try:
-        commit, targets_text, routes_text = _fetch_remote_tables(
-            deadline=time.monotonic() + routes_mod.DISCOVERY_TIMEOUT
-        )
-        bundle = _parse_remote_bundle(routes_mod, commit, targets_text, routes_text)
-    except Exception as exc:
-        if rec is not None:
-            commit = rec["commit"]
-            bundle = _parse_remote_bundle(routes_mod, commit, rec["targets_text"], rec["routes_text"])
-            print(
-                f"agents-query: target registry from STALE cache {cache_file} "
-                f"(agents-local@{commit[:7]}, {routes_mod._age_text(rec, now)}); "
-                f"{_remote_failure_note(exc)}",
-                file=sys.stderr,
+    if stale_cause is not None:
+        last_part = f"上次核验：{last_checked_str}，" if last_checked_str else ""
+        if recover_at and recover_elapsed:
+            reason = (
+                f"已到预计恢复时间 {recover_at}（{last_part}已过期；{stale_cause}），"
+                "可以试一次，试成之前不要说能用"
             )
-            return bundle
-        if cache_problem:
-            if isinstance(exc, RuntimeError):
-                raise RuntimeError(f"{exc}; {cache_problem}") from None
-            print(f"agents-query: {cache_problem}", file=sys.stderr)
-        raise
-
-    record = {
-        "commit": commit,
-        "targets_text": targets_text,
-        "routes_text": routes_text,
-        "fetched_at": now,
-    }
-    try:
-        routes_mod._write_cache(str(cache_file), record, prefix=".targets_")
-    except OSError as exc:
-        print(
-            f"agents-query: target registry from agents-local@{commit[:7]} "
-            f"(not cached: {cache_file}: {type(exc).__name__})",
-            file=sys.stderr,
+            return "unknown", "未知（已到预计恢复时间）", reason
+        if raw_status == "down" or checked_faults:
+            reason = f"{last_part}已过期（{stale_cause}）"
+            return "down", _STATUS_LABELS["down"], reason
+        reason = (
+            f"{stale_cause}（上次核验：{last_checked_str}）"
+            if last_checked_str
+            else stale_cause
         )
-    return bundle
+        return "unknown", "未知（已过期）", reason
+
+    if raw_status == "down":
+        return "down", _STATUS_LABELS["down"], None
+    if checked_faults:
+        return "down", _STATUS_LABELS["down"], None
+    if not has_checked:
+        return "unknown", _STATUS_LABELS["unknown"], None
+    return raw_status, _STATUS_LABELS[raw_status], None
 
 
-def resolve_credential_value(ref, plugin_dir=None):
-    """Resolve a credential_ref cleanly without failing or printing secrets."""
-    if not isinstance(ref, str):
-        return None
-    ref = ref.strip()
-    if not ref or ref in ("-", "host-managed", "managed-session") or any(ch.isspace() for ch in ref):
-        return None
-    if ref.startswith("file:"):
-        path = os.path.expanduser(os.path.expandvars(ref[len("file:"):]))
-        try:
-            value = Path(path).read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        return value or None
-
-    name = ref[len("env:"):] if ref.startswith("env:") else ref
-    env_val = os.environ.get(name, "").strip()
-    if env_val:
-        return env_val
-
-    routes_mod = _load_routes_module()
-    if plugin_dir is None:
-        plugin_dir = Path(__file__).resolve().parents[3]
-    creds_path = routes_mod.credentials_file(str(plugin_dir))
-    try:
-        with open(creds_path, encoding="utf-8") as handle:
-            for line in handle:
-                match = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
-                if match and match.group(1) == name:
-                    value = match.group(2).strip()
-                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-                        value = value[1:-1]
-                    if value:
-                        return value
-    except OSError:
-        return None
-    return None
+def _harness_conclusion(eff_st, entry, unresolved_issues, stale_reason=None):
+    """Return unambiguous Chinese conclusion matching effective_harness_status."""
+    has_checked = _has_checked_at(entry)
+    if eff_st == "down":
+        reasons = []
+        if has_checked and unresolved_issues:
+            reasons.append("存在未恢复故障")
+        elif unresolved_issues and entry.get("installed") is not False and str(entry.get("login_status") or "").strip().casefold() != "need_relogin":
+            reasons.append("存在未恢复故障")
+        else:
+            if entry.get("installed") is False:
+                reasons.append("未安装")
+            if str(entry.get("login_status") or "").strip().casefold() == "need_relogin":
+                reasons.append("要重新登录")
+        if stale_reason:
+            reasons.append(stale_reason)
+        if reasons:
+            return f"现在不能用（{'；'.join(reasons)}）"
+        return "现在不能用"
+    if eff_st == "ok":
+        return "现在能用"
+    if eff_st == "degraded":
+        if stale_reason:
+            return f"现在降级异常（原因：{stale_reason}）"
+        return "现在降级异常"
+    if stale_reason:
+        if stale_reason.startswith("已到预计恢复时间"):
+            return f"不知道现在能不能用（{stale_reason}）"
+        return f"不知道现在能不能用（未知（已过期）：{stale_reason}；可以试一次，试成之前不要说能用）"
+    if not has_checked:
+        if entry.get("monitored") is False:
+            return _UNMONITORED_HARNESS_CONCLUSION
+        return _UNKNOWN_HARNESS_CONCLUSION
+    return _UNKNOWN_HARNESS_CONCLUSION
 
 
-def redact_token(text, token):
-    if token and isinstance(text, str):
-        return text.replace(token, "[REDACTED]")
-    return text
+def _login_label(value):
+    key = str(value or "").strip().casefold()
+    return _LOGIN_LABELS.get(key, "未知")
 
 
-def fetch_live_json(url, *, token=None, user_agent=None, timeout=DEFAULT_LIVE_TIMEOUT):
-    """GET JSON bypassing ambient proxies and redirects; returns (status, data, error)."""
-    headers = {"Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    if user_agent:
-        headers["User-Agent"] = user_agent
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            raw = resp.read()
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        try:
-            raw = exc.read()
-        except OSError:
-            raw = b""
-        finally:
-            exc.close()
-        detail = raw.decode("utf-8", "replace").strip()
-        try:
-            parsed = json.loads(detail)
-            if isinstance(parsed, dict):
-                detail = json.dumps(
-                    parsed.get("error") or parsed.get("message") or parsed.get("detail") or parsed,
-                    ensure_ascii=False,
-                )
-        except ValueError:
-            pass
-        msg = f"HTTP {status}" + (f": {detail}" if detail else "")
-        return status, None, redact_token(msg, token)[:600]
-    except urllib.error.URLError as exc:
-        return None, None, redact_token(str(exc.reason), token)[:600]
-    except OSError as exc:
-        return None, None, redact_token(str(exc), token)[:600]
-
-    text = raw.decode("utf-8", "replace")
-    try:
-        return status, json.loads(text), None
-    except ValueError as exc:
-        return status, None, redact_token(f"invalid JSON: {exc}", token)[:600]
-
-
-def extract_models_list(payload):
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        if isinstance(payload.get("data"), list):
-            return payload["data"]
-        if isinstance(payload.get("models"), list):
-            return payload["models"]
-    return None
-
-
-def compare_tool_model(target, live_models):
-    """Compare target capabilities against live /models records -> (verified, mismatches, error)."""
-    model_id = target.get("model")
-    if not model_id:
-        return True, [], None
-    rec = None
-    for item in live_models:
-        if item == model_id:
-            rec = item
-            break
-        if isinstance(item, dict) and item.get("id") == model_id:
-            rec = item
-            break
-    if rec is None:
-        return False, [], f"model {model_id!r} not found in live /models"
-    if not isinstance(rec, dict):
-        return True, [], None
-
-    mismatches = []
-    checks = (
-        ("allowed_modes", "modes", True),
-        ("allowed_efforts", "efforts", True),
-        ("default_effort", "default_effort", False),
-        ("timeout_s", "timeout_s", False),
-    )
-    for target_key, live_key, is_list in checks:
-        if target.get(target_key) is None:
-            continue
-        expected = target[target_key]
-        actual = rec.get(live_key)
-        if is_list:
-            if not isinstance(actual, list) or sorted(map(str, expected)) != sorted(map(str, actual)):
-                mismatches.append(f"{target_key}: target={expected} live={actual}")
-        elif actual != expected:
-            mismatches.append(f"{target_key}: target={expected!r} live={actual!r}")
-    return len(mismatches) == 0, mismatches, None
-
-
-def _compact_dict(data, keep_keys=("id", "kind", "state", "ask_first", "source")):
-    out = {}
-    for key, value in data.items():
-        if isinstance(value, dict):
-            nested = _compact_dict(value, keep_keys=())
-            if nested or key in keep_keys:
-                out[key] = nested
-            continue
-        if key in keep_keys or value not in (None, "", [], {}):
-            out[key] = value
-    return out
-
-
-def _routes_index(route_rows):
-    index = {}
-    for row in route_rows:
-        if not row or row[0] == "api_id":
-            continue
-        index.setdefault(row[0], row)
-    return index
-
-
-def _verify_cpa_tool_live(resolved, timeout):
-    tool_base = resolved.get("tool_base_url")
-    if resolved.get("kind") != "cpa-tool" or not tool_base:
-        return None
-    token = resolve_credential_value(resolved.get("credential_ref"))
-    status, payload, error = fetch_live_json(f"{tool_base}/models", token=token, timeout=timeout)
-    if error is not None:
-        return {"verified": False, "error": error}
-    models = extract_models_list(payload)
-    if models is None:
-        return {"verified": False, "error": "live /models response missing models list"}
-    verified, mismatches, cmp_error = compare_tool_model(resolved, models)
-    live = {"verified": verified}
-    if resolved.get("model"):
-        live["model"] = resolved["model"]
-    else:
-        live["models_count"] = len(models)
-    if mismatches:
-        live["mismatches"] = mismatches
-    if cmp_error:
-        live["error"] = cmp_error
-    return _compact_dict(live, keep_keys=("verified",))
-
-
-def _enrich_target(target, routes_by_id, source_str=None):
-    resolved = dict(target)
-    resolved["ask_first"] = bool(target.get("ask_first", False))
-    route = routes_by_id.get(target.get("api_id"))
-    if route and len(route) >= 7:
-        base_url = route[1].strip()
-        wire = route[2].strip()
-        cred_ref = route[3].strip()
-        auth_scheme = route[5].strip()
-        route_state = route[6].strip()
-        if base_url and base_url != "-":
-            resolved["base_url"] = base_url
-            if target.get("kind") == "cpa-tool" and target.get("tool"):
-                resolved["tool_base_url"] = f"{base_url.rstrip('/')}/{target['tool']}"
-        if wire and wire != "-":
-            resolved["wire_protocol"] = wire
-        if cred_ref and cred_ref != "-":
-            resolved["credential_ref"] = cred_ref
-        if auth_scheme and auth_scheme != "-":
-            resolved["auth_scheme"] = auth_scheme
-        if route_state and route_state != "-":
-            resolved["route_state"] = route_state
-    if target.get("state") == "unavailable":
-        resolved["notice"] = _retired_notice(target)
-    if source_str is not None:
-        resolved["source"] = source_str
-    return _compact_dict(resolved)
-
-
-def _targets_by_id(targets_data):
-    out = {}
-    for target in targets_data.get("targets") or []:
-        if isinstance(target, dict) and isinstance(target.get("id"), str) and target["id"].strip():
-            out[target["id"]] = target
-    return out
-
-
-def _match_family(targets_data, query):
-    families = targets_data.get("families")
-    if not isinstance(families, dict) or not query:
-        return None
-    for fkey, fobj in families.items():
-        if not isinstance(fkey, str) or not isinstance(fobj, dict):
-            continue
-        keys = {normalize(fkey)}
-        for alias in fobj.get("aliases") or []:
-            if isinstance(alias, str) and alias.strip():
-                keys.add(normalize(alias))
-        if query in keys:
-            return fkey, fobj
-    return None
-
-
-def _candidate_summary(target, routes_by_id):
-    enriched = _enrich_target(target, routes_by_id)
-    keep = (
-        "id",
-        "model",
-        "kind",
-        "client",
-        "state",
-        "ask_first",
-        "ask_first_reason",
-        "api_id",
-        "base_url",
-        "tool_base_url",
-        "invoke",
-        "machines",
-        "replacement",
-        "notice",
-        "reason",
-        "notes",
-    )
-    return _compact_dict({k: enriched.get(k) for k in keep}, keep_keys=("id", "state", "ask_first"))
-
-
-def _short_note(text, limit=120):
-    if not isinstance(text, str):
-        return ""
-    clean = re.sub(r"\s+", " ", text).strip()
-    if len(clean) <= limit:
-        return clean
-    return clean[: limit - 1].rstrip() + "…"
-
-
-def _tokenize(text):
-    return {tok for tok in re.split(r"[\s/_.:,;()\[\]]+", text) if tok}
-
-
-def _fuzzy_suggestions(targets_data, raw_query, limit=5):
-    """Return up to `limit` closest target/family suggestions for a missed query."""
-    raw_clean = unicodedata.normalize("NFKC", raw_query or "").casefold().strip(_QUOTE_CHARS)
-    query = normalize(raw_query or "")
-    if not raw_clean and not query:
+def _iter_aliases(entry):
+    raw = entry.get("aliases") if isinstance(entry, dict) else None
+    if not isinstance(raw, list):
         return []
-
-    is_glob = ("*" in raw_clean) or ("?" in raw_clean)
-    glob_norm = raw_clean.replace("，", ",").replace("、", ",")
-    glob_stem = re.sub(r"[*?]+", "", glob_norm).strip()
-    q_tokens = _tokenize(query)
-
-    entries = []
-    all_key_owners = {}
-    for target in targets_data.get("targets") or []:
-        if not isinstance(target, dict):
-            continue
-        tid = target.get("id")
-        if not isinstance(tid, str) or not tid.strip():
-            continue
-        keys = set()
-        raw_keys = set()
-        for val in [tid, target.get("model"), *(target.get("aliases") or [])]:
-            if isinstance(val, str) and val.strip():
-                raw_keys.add(unicodedata.normalize("NFKC", val).casefold().strip(_QUOTE_CHARS))
-                keys.add(normalize(val))
-        item = {"id": tid, "kind": target.get("kind"), "state": target.get("state")}
-        if target.get("model"):
-            item["model"] = target["model"]
-        note = _short_note(target.get("notes") or target.get("reason") or "")
-        if note:
-            item["notes"] = note
-        entries.append((tid, item, keys, raw_keys))
-        for k in keys:
-            all_key_owners.setdefault(k, []).append(tid)
-
-    families = targets_data.get("families")
-    if isinstance(families, dict):
-        for fkey, fobj in families.items():
-            if not isinstance(fkey, str) or not isinstance(fobj, dict):
-                continue
-            fid = f"family:{fkey}"
-            keys = {normalize(fkey)}
-            raw_keys = {unicodedata.normalize("NFKC", fkey).casefold().strip(_QUOTE_CHARS)}
-            for alias in fobj.get("aliases") or []:
-                if isinstance(alias, str) and alias.strip():
-                    raw_keys.add(unicodedata.normalize("NFKC", alias).casefold().strip(_QUOTE_CHARS))
-                    keys.add(normalize(alias))
-            item = {"id": fid, "kind": "family", "state": "ambiguous"}
-            note = _short_note(fobj.get("note") or "")
-            if note:
-                item["notes"] = note
-            entries.append((fid, item, keys, raw_keys))
-            for k in keys:
-                all_key_owners.setdefault(k, []).append(fid)
-
-    close_keys = set(difflib.get_close_matches(query, list(all_key_owners), n=limit * 4, cutoff=0.55)) if query else set()
-    scored = []
-    for entry_id, item, keys, raw_keys in entries:
-        best = 0.0
-        if is_glob:
-            for rk in raw_keys:
-                if fnmatch.fnmatchcase(rk, glob_norm) or (glob_stem and rk.startswith(glob_stem)):
-                    best = max(best, 100.0 - len(rk) * 0.01)
-        if query:
-            for k in keys:
-                if k == query:
-                    best = max(best, 95.0)
-                elif len(query) >= 2 and k.startswith(query):
-                    best = max(best, 80.0 - len(k) * 0.01)
-                elif len(query) >= 2 and query in k:
-                    best = max(best, 65.0 - len(k) * 0.01)
-                elif len(k) >= 3 and k in query:
-                    best = max(best, 55.0 + len(k) * 0.1)
-        if q_tokens:
-            max_overlap = 0
-            for k in keys:
-                ov = len(q_tokens & _tokenize(k))
-                if ov > max_overlap:
-                    max_overlap = ov
-            if max_overlap:
-                best = max(best, 40.0 + max_overlap * 10.0)
-        if query:
-            for k in keys:
-                if k in close_keys:
-                    ratio = difflib.SequenceMatcher(None, query, k).ratio()
-                    best = max(best, 20.0 + ratio * 30.0)
-        if best > 0.0:
-            avail_bonus = 0.5 if item.get("state") == "available" else 0.0
-            scored.append((-(best + avail_bonus), entry_id, item))
-
-    scored.sort(key=lambda row: (row[0], row[1]))
-    return [_compact_dict(row[2], keep_keys=("id", "state")) for row in scored[:limit]]
+    return [a.strip() for a in raw if isinstance(a, str) and a.strip()]
 
 
-def _md_cell(value):
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "是" if value else "否"
-    if isinstance(value, list):
-        text = "、".join(str(v) for v in value if v not in (None, ""))
-    else:
-        text = str(value)
-    text = re.sub(r"\r?\n+", " ", text).strip()
-    return text.replace("|", "\\|")
+def _model_use(entry):
+    policy = entry.get("usage_policy")
+    if isinstance(policy, dict):
+        use = str(policy.get("use") or "").strip().casefold()
+        if use in _USE_LABELS:
+            return use
+    return "ask_first"
 
 
-def _fmt_aliases_cell(target):
-    aliases = [a for a in (target.get("aliases") or []) if isinstance(a, str) and a.strip()]
-    if not aliases:
-        return ""
-    return "、".join(f"`{_md_cell(a)}`" for a in aliases)
+def _harness_model_use(model_entry):
+    if not isinstance(model_entry, dict):
+        return "ask_first"
+    use = str(model_entry.get("use") or "").strip().casefold()
+    if use in _USE_LABELS:
+        return use
+    return "ask_first"
 
 
-def _fmt_entry_cell(target, routes_by_id):
-    api_id = target.get("api_id") or ""
-    route = routes_by_id.get(api_id)
-    parts = []
-    if api_id:
-        parts.append(f"`{_md_cell(api_id)}`")
-    if route and len(route) >= 7:
-        base_url = route[1].strip()
-        if base_url and base_url != "-":
-            if target.get("kind") == "cpa-tool" and target.get("tool"):
-                parts.append(f"`{base_url.rstrip('/')}/{target['tool']}`")
-            else:
-                parts.append(f"`{base_url}`")
-    if target.get("client"):
-        parts.append(f"client={_md_cell(target['client'])}")
-    return " ".join(parts)
-
-
-def _fmt_ask_cell(target):
-    if not target.get("ask_first"):
-        return "否"
-    reason = _md_cell(target.get("ask_first_reason") or "")
-    return f"是（{reason}）" if reason else "是"
-
-
-def _fmt_say_cell(primary, aliases):
-    seen = set()
-    items = []
-    for raw in [primary, *(aliases or [])]:
-        if not isinstance(raw, str):
-            continue
-        val = raw.strip()
-        if not val or val in seen:
-            continue
-        seen.add(val)
-        items.append(f"`{_md_cell(val)}`")
-    return "、".join(items)
-
-
-_TABLE2_STATE_LABELS = {
-    "unavailable": "【已下线/不可用】",
-    "restricted": "【受限】",
-    "unverified": "【待核】",
-}
-
-
-def _retired_notice(target):
-    replacement = target.get("replacement")
-    if isinstance(replacement, str) and replacement.strip():
-        return f"已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 {replacement.strip()}，不要自己换。"
-    return "已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。"
-
-
-def render_entries_markdown(targets_data, route_rows):
-    """Deterministically render local/entries.md from targets.json + api-routes.tsv.
-
-    Every table uses Column 0 == `说法` with backticked id + aliases so older
-    agents 0.3.0 `matching_entries()` callers remain 100% compatible.
-    """
-    routes_by_id = _routes_index(route_rows)
-    targets = [t for t in (targets_data.get("targets") or []) if isinstance(t, dict)]
-    available = sorted([t for t in targets if t.get("state") == "available"], key=lambda t: t.get("id", ""))
-    non_available = sorted(
-        [t for t in targets if t.get("state") in ("restricted", "unverified", "unavailable")],
-        key=lambda t: ({"unavailable": 0, "restricted": 1, "unverified": 2}.get(t.get("state"), 9), t.get("id", "")),
-    )
-
-    updated_at = targets_data.get("updated_at") or ""
-    lines = [
-        "<!-- GENERATED FROM local/targets.json + local/api-routes.tsv; DO NOT HAND-EDIT -->",
-        "",
-        "# 入口表",
-        "",
-        "本表由 `local/targets.json` + `local/api-routes.tsv` 自动生成（勿手改）。"
-        + (f"数据日期：`{updated_at}`。" if updated_at else "")
-        + "查询请用 `agents-query.py ask <名字>` 或 `agents-query.py resolve <名字> --json`；"
-        "修改 `targets.json` / `api-routes.tsv` 后运行 `agents-query.py render-entries --write` 并用 `check-drift.py` 核验。",
-        "",
-        "## 表一：可用入口",
-        "",
-        "| 说法 | ID | 模型 | 类型 | 入口 / 通道 | 机器 | 怎么调 | 先问？ | 最近核验 | 备注 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for t in available:
-        row = [
-            _fmt_say_cell(t.get("id", ""), t.get("aliases")),
-            f"`{_md_cell(t.get('id', ''))}`",
-            f"`{_md_cell(t['model'])}`" if t.get("model") else "",
-            _md_cell(t.get("kind", "")),
-            _fmt_entry_cell(t, routes_by_id),
-            _md_cell(t.get("machines", "")),
-            _md_cell(t.get("invoke", "")),
-            _fmt_ask_cell(t),
-            _md_cell(t.get("verified_at", "")),
-            _md_cell(t.get("notes", "")),
-        ]
-        lines.append("| " + " | ".join(row) + " |")
-
-    lines.extend([
-        "",
-        "## 表二：受限 / 待核 / 已下线",
-        "",
-        "| 说法 | ID | 状态 | 替代 | 原因 / 备注 |",
-        "|---|---|---|---|---|",
-    ])
-    for t in non_available:
-        details = []
-        if t.get("state") == "unavailable":
-            details.append(_md_cell(_retired_notice(t)))
-        if t.get("reason"):
-            details.append(_md_cell(t["reason"]))
-        if t.get("notes"):
-            details.append(_md_cell(t["notes"]))
-        if t.get("invoke") and t.get("state") != "unavailable":
-            details.append(f"调用：{_md_cell(t['invoke'])}")
-        if t.get("ask_first"):
-            details.append(f"先问：{_fmt_ask_cell(t)}")
-        row = [
-            _fmt_say_cell(t.get("id", ""), t.get("aliases")),
-            f"`{_md_cell(t.get('id', ''))}`",
-            _TABLE2_STATE_LABELS.get(t.get("state"), _md_cell(t.get("state", ""))),
-            f"`{_md_cell(t['replacement'])}`" if t.get("replacement") else "",
-            "；".join(details),
-        ]
-        lines.append("| " + " | ".join(row) + " |")
-
-    families = targets_data.get("families")
-    if isinstance(families, dict) and families:
-        lines.extend([
-            "",
-            "## 表三：多候选家族（请按场景选择）",
-            "",
-            "| 说法 | 候选列表 | 说明 |",
-            "|---|---|---|",
-        ])
-        for fkey in sorted(families):
-            fobj = families[fkey]
-            if not isinstance(fobj, dict):
-                continue
-            cands = "、".join(f"`{_md_cell(c)}`" for c in (fobj.get("candidates") or []) if isinstance(c, str) and c.strip())
-            lines.append("| " + " | ".join([
-                _fmt_say_cell(fkey, fobj.get("aliases")),
-                cands,
-                _md_cell(fobj.get("note", "")),
-            ]) + " |")
-
-    pending_items = []
-    for t in sorted(targets, key=lambda item: item.get("id", "")):
-        pn = t.get("pending_note")
-        if isinstance(pn, str) and pn.strip():
-            pending_items.append(f"- `{_md_cell(t.get('id', ''))}`：{_md_cell(pn)}")
-    for item in targets_data.get("pending_notes") or []:
-        if isinstance(item, str) and item.strip():
-            pending_items.append(f"- {_md_cell(item)}")
-    if pending_items:
-        lines.extend(["", "## 待核", ""])
-        lines.extend(pending_items)
-
-    return "\n".join(lines).rstrip("\n") + "\n"
-
-_FALLBACK_STOP_ASK_LINE = "兜底：若上述免问通道均不通，直接向用户说明哪些通道不通并停下来询问是否改用须批准通道，不要轮番空试。"
-_LIVE_STATUS_URL = "http://127.0.0.1:8317/tools-status/models"
-
-_PURPOSE_PATTERNS = (
-    ("strong_review", re.compile(r"(强模型|比.*强|更强|复核|审查|深.{0,2}推理|深度分析|\breview\b|\bstrong\b)", re.I)),
-    ("vision", re.compile(r"(看图|识图|读图|图片|视觉|多模态|\bvision\b|\bimage\b)", re.I)),
-    ("judge", re.compile(r"(批量判定|判定|分类|打分|筛查|\bjudge\b|\bnoul\b|\bchoice\b|\bscore\b)", re.I)),
-    ("pdf_parse", re.compile(r"(pdf|论文解析|文档解析|解析|\bparse\b)", re.I)),
-    ("coding_cheap", re.compile(r"(写代码|看代码|代码|便宜|廉价|杂事|低成本|免费|省钱|\bcheap\b|\bfree\b|\bcoding\b)", re.I)),
-    ("overview", re.compile(r"(哪些.{0,4}(?:能用|可用)|能用什么|有什么.{0,4}模型|什么能用|模型列表|可用模型|入口表|清单|\bgateway\b|\bavailable\b|\blist\b)", re.I)),
-)
-
-_PURPOSE_SPECS = {
-    "strong_review": {
-        "title": "强模型 / 复核 / 深度推理",
-        "direct": ("gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash"),
-        "ask_first": ("gpt-6.3-astra", "claude-opus", "claude-fable", "claude-sonnet"),
-    },
-    "vision": {
-        "title": "看图 / 多模态",
-        "direct": ("gemini4-h", "gemini4-carbon", "jev", "pj-lab/glm-5.3-flash"),
-        "ask_first": ("gpt-6.3-astra", "claude-opus", "claude-sonnet"),
-    },
-    "judge": {
-        "title": "批量判定 / 分类 / 打分",
-        "direct": ("jev",),
-        "ask_first": (),
-    },
-    "pdf_parse": {
-        "title": "PDF / 文档解析",
-        "direct": ("mineru", "oxr"),
-        "ask_first": (),
-    },
-    "coding_cheap": {
-        "title": "写代码 / 便宜子代理 / 免费低成本",
-        "direct": ("codex", "ag/gemini-helium", "auto-free/deepseek-flash", "yf/deepseek-flash"),
-        "ask_first": (),
-    },
-}
-
-_PURPOSE_TAGS = {
-    "gemini4-carbon": "免费网页深度推理",
-    "gemini4-h": "免费网页看图",
-    "boyue/gpt-6-luna": "已授权收费",
-    "yf/deepseek-flash": "已授权收费",
-    "auto-free/deepseek-flash": "免费",
-    "jev": "免费 d3-ultra",
-    "mineru": "免费",
-    "oxr": "免费",
-    "pj-lab/glm-5.3-flash": "免费能读图；勿用 wb/glm-5.3-flash，看不到图",
-    "codex": "默认 gpt-6-luna/max",
-    "ag/gemini-helium": "原生 agy-min，禁直调 API",
-}
-
-
-def _match_purpose(name):
-    raw = unicodedata.normalize("NFKC", name or "").strip()
-    if not raw:
-        return None
-    for key, pattern in _PURPOSE_PATTERNS:
-        if pattern.search(raw):
-            return key
+def _source_banner(label, meta):
+    src = meta.get("source")
+    if src == "cache":
+        ts = meta.get("cached_at") or "未知时间"
+        err = meta.get("error") or "实时接口不可用"
+        return f"{label}：使用缓存于 {ts}（实时不可用：{err}）"
+    if src == "unavailable":
+        err = meta.get("error") or "不可达"
+        return f"{label}：查不到（{err}）"
     return None
 
 
-def _short_source_label(source_str):
-    if not source_str:
-        return "targets.json"
-    m = re.search(r"/blob/([0-9a-f]{7,40})/", source_str)
-    if m:
-        return f"agents-local@{m.group(1)[:7]}"
-    p = Path(source_str)
-    if p.name:
-        return f"{p.parent.name}/{p.name}" if p.parent.name else p.name
-    return source_str
-
-
-def _bare_cmd(target):
-    invoke = str(target.get("invoke") or "").strip()
-    if not invoke:
-        return ""
-    tid = target.get("id") or ""
-    if tid == "codex":
-        m = re.search(r"(codex exec\b[^；]+)", invoke)
-        cmd = m.group(1).strip() if m else invoke.split("；", 1)[0].strip()
+def _retired_lines(item, source_label):
+    rid = str(item.get("id") or "")
+    rep = str(item.get("replacement") or "").strip()
+    lines = [f"已下线：{rid}（来源：{source_label}）"]
+    aliases = _iter_aliases(item)
+    if aliases:
+        lines.append("别名：" + ", ".join(aliases))
+    if rep:
+        lines.append(f"禁止静默替换：先告诉用户它已下线，问要不要换成 {rep}，不要自己换。")
     else:
-        cmd = invoke.split("（", 1)[0].split("；", 1)[0].strip()
-    cmd = re.sub(r"(?:/[A-Za-z0-9._-]+)+/(?=(?:cpa-gemini|llm-call\.py|tool-call\.py|codex|agy-min)\b)", "", cmd)
-    cmd = cmd.replace("--in <jsonl>", "--in <in.jsonl>").replace("--out <jsonl>", "--out <out.jsonl>")
-    if cmd.startswith("llm-call.py") and "--in " not in cmd:
-        cmd += " --in <in.jsonl> --out <out.jsonl>"
-    return cmd
+        lines.append("禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。")
+    if item.get("retired_at"):
+        lines.append(f"下线时间：{item['retired_at']}")
+    if item.get("note"):
+        lines.append(f"备注：{item['note']}")
+    return lines
 
 
-def _purpose_tag(tid, target, purpose):
-    if tid == "gemini4-carbon" and purpose == "vision":
-        return "免费网页看图"
-    if tid == "jev":
-        sc = target.get("suggested_concurrency")
-        if purpose == "judge":
-            return f"免费双 H100，建议并发 {sc}" if sc is not None else "免费双 H100"
-        return "免费 d3-ultra，支持 image 判定"
-    if tid in ("mineru", "oxr"):
-        sc = target.get("suggested_concurrency")
-        return f"免费，建议并发 {sc}" if sc is not None else "免费"
-    return _PURPOSE_TAGS.get(tid, "")
+def _match_retired(query, models_payload, harnesses_payload):
+    q_norm = normalize(query)
+    q_comp = _compact_key(query)
+    if not q_norm:
+        return []
+    merged = {}
+    order = []
+    for label, payload in (("models", models_payload), ("harnesses", harnesses_payload)):
+        if not isinstance(payload, dict):
+            continue
+        for item in payload.get("retired") or []:
+            if not isinstance(item, dict):
+                continue
+            keys = set()
+            rid = item.get("id")
+            rid_str = rid.strip() if isinstance(rid, str) else ""
+            if rid_str:
+                keys.add(normalize(rid_str))
+                keys.add(_compact_key(rid_str))
+                if "/" in rid_str:
+                    short = rid_str.rsplit("/", 1)[-1]
+                    keys.add(normalize(short))
+                    keys.add(_compact_key(short))
+            aliases = _iter_aliases(item)
+            for alias in aliases:
+                keys.add(normalize(alias))
+                keys.add(_compact_key(alias))
+            if q_norm not in keys and not (q_comp and q_comp in keys):
+                continue
+            canon_key = normalize(rid_str) if rid_str else tuple(sorted(keys))
+            if canon_key not in merged:
+                merged[canon_key] = {
+                    "sources": [label],
+                    "item": {
+                        "id": rid_str,
+                        "aliases": list(aliases),
+                        "retired_at": str(item.get("retired_at") or "").strip(),
+                        "replacement": str(item.get("replacement") or "").strip(),
+                        "note": str(item.get("note") or "").strip(),
+                    },
+                }
+                order.append(canon_key)
+                continue
+            rec = merged[canon_key]
+            if label not in rec["sources"]:
+                rec["sources"].append(label)
+            cur = rec["item"]
+            if not cur["id"] and rid_str:
+                cur["id"] = rid_str
+            seen_aliases = {normalize(a) for a in cur["aliases"]}
+            for a in aliases:
+                an = normalize(a)
+                if an not in seen_aliases:
+                    seen_aliases.add(an)
+                    cur["aliases"].append(a)
+            for field in ("retired_at", "replacement", "note"):
+                if not cur[field]:
+                    val = str(item.get(field) or "").strip()
+                    if val:
+                        cur[field] = val
+    return [(", ".join(merged[k]["sources"]), merged[k]["item"]) for k in order]
 
 
-def _fetch_live_status_line(timeout=1.5):
-    if os.environ.get("AGENTS_DISABLE_LIVE_STATUS") == "1":
-        return "- 实时健康(8317)：已跳过"
-    _, payload, err = fetch_live_json(_LIVE_STATUS_URL, token=None, timeout=timeout)
-    if err is not None:
-        return f"- 实时健康(8317)：暂不可达（{_short_note(err, 60)}）"
-    models = extract_models_list(payload)
-    if models is None:
-        return "- 实时健康(8317)：返回格式异常"
-    ok_count = 0
-    degraded = []
-    other = []
-    for item in models:
+def _family_tokens(text):
+    return {tok for tok in re.split(r"[/_\-\s.:]+", normalize(text)) if tok}
+
+
+_HARNESS_ONLY_SUBSTR_SKIP = {"claude", "codex", "agy", "dsh", "grok", "gemini"}
+
+
+def _match_model_entries(query, models_payload):
+    if not isinstance(models_payload, dict):
+        return []
+    q_norm = normalize(query)
+    q_comp = _compact_key(query)
+    if not q_norm:
+        return []
+    exact_hits = []
+    family_hits = []
+    substr_hits = []
+    allow_substr = len(q_norm) >= 4 and " " not in q_norm and q_norm not in _HARNESS_ONLY_SUBSTR_SKIP
+    for item in models_payload.get("data") or []:
         if not isinstance(item, dict):
             continue
-        st = str(item.get("status") or "").strip().lower()
-        mid = str(item.get("id") or "?")
-        if st == "ok":
-            ok_count += 1
-        elif st == "degraded":
-            degraded.append(mid)
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            continue
+        mid_norm = normalize(mid)
+        exact_keys = {mid_norm, _compact_key(mid)}
+        if "/" in mid:
+            short = mid.rsplit("/", 1)[-1]
+            exact_keys.add(normalize(short))
+            exact_keys.add(_compact_key(short))
+        aliases = _iter_aliases(item)
+        for alias in aliases:
+            exact_keys.add(normalize(alias))
+            exact_keys.add(_compact_key(alias))
+        if q_norm in exact_keys or (q_comp and q_comp in exact_keys):
+            exact_hits.append(item)
+            continue
+        if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mid):
+            family_hits.append(item)
+            continue
+        if allow_substr and (q_norm in mid_norm or any(q_norm in normalize(a) for a in aliases)):
+            substr_hits.append(item)
+    if exact_hits:
+        return exact_hits
+    if family_hits:
+        return family_hits
+    return substr_hits
+
+
+def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, host_scoped=False):
+    """Return list of (harness_entry, matched_model_entry_or_None, matched_by_harness_name)."""
+    if not isinstance(harnesses_payload, dict):
+        return []
+    q_norm = normalize(query)
+    q_comp = _compact_key(query)
+    if not q_norm:
+        return []
+    items = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+
+    if "/" in q_norm:
+        left, right = q_norm.split("/", 1)
+        left_norm = normalize_host(left, host_aliases)
+        direct = []
+        for h in items:
+            hid = normalize(h.get("id") or "")
+            h_host = normalize_host(h.get("host") or "", host_aliases)
+            h_name = normalize(h.get("harness") or "")
+            if hid == q_norm or (h_host == left_norm and h_name == right):
+                direct.append((h, None, True))
+        if direct:
+            return direct
+
+    results = []
+    for h in items:
+        h_host = normalize_host(h.get("host") or "", host_aliases)
+        if h_host != target_host:
+            continue
+        h_keys = set()
+        for raw_k in (h.get("id"), h.get("harness")):
+            if isinstance(raw_k, str) and raw_k.strip():
+                h_keys.add(normalize(raw_k))
+                h_keys.add(_compact_key(raw_k))
+        for alias in _iter_aliases(h):
+            h_keys.add(normalize(alias))
+            h_keys.add(_compact_key(alias))
+        if q_norm in h_keys or (q_comp and q_comp in h_keys):
+            results.append((h, None, True))
+            continue
+
+        matched_models = []
+        for m in h.get("models") or []:
+            if not isinstance(m, dict):
+                continue
+            mname = str(m.get("model") or "").strip()
+            if not mname:
+                continue
+            m_keys = {normalize(mname), _compact_key(mname)}
+            if "/" in mname:
+                short = mname.rsplit("/", 1)[-1]
+                m_keys.add(normalize(short))
+                m_keys.add(_compact_key(short))
+            for alias in _iter_aliases(m):
+                m_keys.add(normalize(alias))
+                m_keys.add(_compact_key(alias))
+            if q_norm in m_keys or (q_comp and q_comp in m_keys):
+                matched_models.append(m)
+            elif q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+                matched_models.append(m)
+        if matched_models:
+            for m in matched_models:
+                results.append((h, m, False))
+            continue
+
+        def_model = h.get("default_model")
+        if isinstance(def_model, str) and def_model.strip():
+            dm_keys = {normalize(def_model), _compact_key(def_model)}
+            if q_norm in dm_keys or (q_comp and q_comp in dm_keys):
+                results.append((h, {"model": def_model, "use": "ask_first", "note": "未在 models 列表单列，默认须先问文浩"}, False))
+    return results
+
+
+def _match_multi_harness_tokens(query, harnesses_payload, target_host, host_aliases, host_is_explicit=False):
+    """Match multiple space/comma-separated harness names/aliases on target_host."""
+    if not isinstance(harnesses_payload, dict):
+        return []
+    tokens = [t.strip() for t in re.split(r"[\s,，、]+", normalize(query)) if t.strip()]
+    if len(tokens) < 2:
+        return []
+    items = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+    host_items = [h for h in items if normalize_host(h.get("host") or "", host_aliases) == target_host]
+    if not host_items:
+        return []
+    matched = []
+    seen_ids = set()
+    matched_token_count = 0
+    for tok in tokens:
+        t_comp = _compact_key(tok)
+        tok_hits = []
+        for h in host_items:
+            h_keys = set()
+            for raw_k in (h.get("id"), h.get("harness")):
+                if isinstance(raw_k, str) and raw_k.strip():
+                    h_keys.add(normalize(raw_k))
+                    h_keys.add(_compact_key(raw_k))
+            for alias in _iter_aliases(h):
+                h_keys.add(normalize(alias))
+                h_keys.add(_compact_key(alias))
+            if tok in h_keys or (t_comp and t_comp in h_keys):
+                tok_hits.append(h)
+        if tok_hits:
+            matched_token_count += 1
+            for h in tok_hits:
+                hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+                if hid not in seen_ids:
+                    seen_ids.add(hid)
+                    matched.append((h, None, True))
+    if matched and (matched_token_count == len(tokens) or (host_is_explicit and matched_token_count >= 2)):
+        return matched
+    return []
+
+
+def _extract_tool_name(entry):
+    for ep in entry.get("endpoints") or []:
+        if isinstance(ep, str) and ep.strip().casefold().startswith("/tool/"):
+            parts = [part for part in ep.strip().split("/") if part]
+            if len(parts) >= 2 and parts[0].casefold() == "tool":
+                return parts[1].casefold()
+    mid = str(entry.get("id") or "").strip()
+    return mid.rsplit("/", 1)[-1].casefold()
+
+
+def _model_bare_cmd(entry):
+    mid = str(entry.get("id") or "").strip()
+    kind = str(entry.get("entry_kind") or entry.get("type") or "").strip().casefold()
+    ep_low = [str(e).strip().casefold() for e in (entry.get("endpoints") or []) if isinstance(e, str)]
+    if entry.get("command"):
+        return str(entry["command"]).strip()
+    if kind == "tool_gemini_web" or any(e.startswith("/tool/gemini") for e in ep_low):
+        return f'cpa-gemini --model {mid} -p "<prompt>"'
+    if kind == "tool":
+        tool = _extract_tool_name(entry)
+        if tool == "jev":
+            return f"tool-call.py jev --model {mid} --in <in.jsonl> --out <out.jsonl>"
+        return f"tool-call.py {tool} --file <path> --out <out.jsonl> --out-dir ./parsed"
+    if "messages" in ep_low and "chat" not in ep_low:
+        return f"llm-call.py --api cpa --protocol messages --model {mid} --in <in.jsonl> --out <out.jsonl>"
+    if "responses" in ep_low and "chat" not in ep_low and "messages" not in ep_low:
+        return f"POST /v1/responses (model={mid}; llm-call.py 暂仅支持 chat/messages)"
+    return f"llm-call.py --api cpa --model {mid} --in <in.jsonl> --out <out.jsonl>"
+
+
+def _format_model_line(entry):
+    mid = str(entry.get("id") or "")
+    st = str(entry.get("status") or "unknown").strip().casefold()
+    st_label = _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试")
+    use = _model_use(entry)
+    use_label = _USE_LABELS[use]
+    if use == "not_allowed":
+        bits = [f"- {mid} [{use_label}]"]
+    else:
+        bits = [f"- {mid} [{st_label} | {use_label}]"]
+    if st in ("degraded", "down") and entry.get("recover_at"):
+        bits.append(f"恢复={entry['recover_at']}")
+    if use != "not_allowed":
+        bits.append(f"命令: `{_model_bare_cmd(entry)}`")
+    conc = entry.get("suggested_concurrency")
+    if conc is not None:
+        bits.append(f"建议并发={conc}")
+    if entry.get("note"):
+        bits.append(f"备注: {_short_note(entry['note'], 90)}")
+    if entry.get("detail") and st in ("degraded", "down"):
+        bits.append(f"详情: {_short_note(entry['detail'], 60)}")
+    return " | ".join(bits)
+
+
+def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts):
+    gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
+    fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
+    eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+    has_checked = _has_checked_at(h)
+    unresolved = _unresolved_active_issues(h)
+    conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
+    hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+    login = _login_label(h.get("login_status"))
+    mon_tag = " | 未监控" if h.get("monitored") is False else ""
+    ver = f" v{h['version']}" if h.get("version") else ""
+    lines = [f"- {hid}{ver}：{conclusion} | 登录：{login}{mon_tag}"]
+    if unresolved:
+        if eff_st == "down" or has_checked:
+            for issue in unresolved:
+                lines.append(f"  未恢复故障：{issue}")
         else:
-            other.append(f"{mid}:{st or '?'}")
-    parts = [f"ok {ok_count}"]
-    if degraded:
-        shown = ", ".join(degraded[:3]) + (f" 等{len(degraded)}个" if len(degraded) > 3 else "")
-        parts.append(f"degraded {len(degraded)}（{shown}）")
-    if other:
-        shown = ", ".join(other[:2]) + (f" 等{len(other)}个" if len(other) > 2 else "")
-        parts.append(f"异常 {len(other)}（{shown}）")
-    return "- 实时健康(8317)：" + " / ".join(parts)
+            for issue in unresolved:
+                lines.append(f"  备注：{issue}")
+    if h.get("recover_at") and eff_st in ("degraded", "down"):
+        lines.append(f"  预计恢复：{h['recover_at']}")
+    if h.get("model_windows") is not None:
+        lines.append("  窗口：" + _short_note(json.dumps(h["model_windows"], ensure_ascii=False), 100))
+
+    if matched_model is not None:
+        use = _harness_model_use(matched_model)
+        note = f"（{_short_note(matched_model['note'], 70)}）" if matched_model.get("note") else ""
+        lines.append(f"  模型：{matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
+    else:
+        listed = h.get("models") or []
+        if listed:
+            m_parts = []
+            for m in listed:
+                if not isinstance(m, dict):
+                    continue
+                u = _harness_model_use(m)
+                m_parts.append(f"{m.get('model')}({_USE_LABELS[u]})")
+            if m_parts:
+                lines.append("  模型：" + ", ".join(m_parts))
+        lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+
+    launch = h.get("launch")
+    if isinstance(launch, dict):
+        if launch.get("command"):
+            lines.append(f"  启动：`{launch['command']}`")
+        lims = launch.get("limitations") or []
+        if lims:
+            lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))
+        ver_status = str(launch.get("verification") or "").strip().casefold()
+        ver_at = str(launch.get("verified_at") or "").strip()
+        if ver_status == "verified":
+            lines.append(f"  启动命令核过：{ver_at}" if ver_at else "  启动命令核过")
+        elif ver_status == "unverified":
+            lines.append(f"  启动命令未核验（{ver_at}）" if ver_at else "  启动命令未核验")
+        elif ver_status:
+            lines.append(f"  启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"  启动命令状态：{launch['verification']}")
+        elif ver_at:
+            lines.append(f"  启动命令核过：{ver_at}")
+    return lines
 
 
-def _format_purpose_output(purpose, targets_data, source_str):
-    by_id = _targets_by_id(targets_data)
-    avail = {tid: t for tid, t in by_id.items() if t.get("state") == "available"}
-    src = _short_source_label(source_str)
+def _sort_harnesses_by_availability(harnesses, harnesses_payload, routes_mod, now_ts):
+    gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
+    fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
+    ranked = []
+    for h in harnesses:
+        eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        ranked.append((_STATUS_RANK.get(eff_st, 2), h))
+    ranked.sort(key=lambda pair: pair[0])
+    return [h for _, h in ranked]
 
-    if purpose == "overview":
-        def pick_free(ids):
-            return [tid for tid in ids if tid in avail and not avail[tid].get("ask_first")]
 
-        def pick_ask(ids):
-            return [tid for tid in ids if tid in avail and avail[tid].get("ask_first")]
+def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None):
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    lines = [f"指定机器：{target_host}"]
+    for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+        if b:
+            lines.append(b)
+    lines.append(f"【派 agent / 宿主（{target_host}）】")
+    if harnesses_payload is None:
+        lines.append("  （宿主状态查不到）")
+        return "\n".join(lines)
+    if matched_entries is not None:
+        for h, m_entry, _ in matched_entries:
+            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts))
+        return "\n".join(lines)
+    all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+    host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
+    if not host_h:
+        known = sorted({normalize_host(h.get("host") or "", host_aliases) for h in all_h if h.get("host")})
+        known_txt = ", ".join(known) if known else "无"
+        lines.append(f"  （{target_host} 暂无宿主记录；已知机器：{known_txt}）")
+        return "\n".join(lines)
+    for h in _sort_harnesses_by_availability(host_h, harnesses_payload, routes_mod, now_ts):
+        lines.extend(_format_harness_block(h, None, harnesses_payload, routes_mod, now_ts))
+    return "\n".join(lines)
 
-        sr = pick_free(("gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash"))
-        vis = pick_free(("gemini4-h", "gemini4-carbon", "jev", "pj-lab/glm-5.3-flash"))
-        jdg = pick_free(("jev",))
-        pdf = pick_free(("mineru", "oxr"))
-        cod = pick_free(("codex", "ag/gemini-helium", "auto-free/deepseek-flash", "yf/deepseek-flash"))
-        ask_list = pick_ask((
-            "gpt-6.3-astra", "claude-opus", "claude-fable", "claude-sonnet",
-            "gemini4-carbon", "boyue/gpt-6-luna", "yf/deepseek-flash", "pj-lab/glm-5.3-flash",
-        ))
-        vela_note = "；vela 已下线" if by_id.get("vela", {}).get("state") == "unavailable" else ""
-        jdg_sc = avail["jev"].get("suggested_concurrency") if "jev" in avail else None
-        jdg_txt = f"jev（tool-call.py jev --model d3-ultra{f'，并发 {jdg_sc}' if jdg_sc is not None else ''}{vela_note}）" if jdg else f"无可用免问入口{vela_note}"
-        pdf_parts = [f"{tid}（并发 {avail[tid]['suggested_concurrency']}）" if avail[tid].get("suggested_concurrency") is not None else tid for tid in pdf]
-        cod_parts = []
-        for tid in cod:
-            if tid == "codex":
-                cod_parts.append("codex（codex exec -m gpt-6-luna）")
-            elif tid == "ag/gemini-helium":
-                cod_parts.append("ag/gemini-helium（agy-min）")
+
+def _match_purpose(query):
+    text = str(query or "").strip()
+    if not text:
+        return None
+    for name, pat in _PURPOSE_PATTERNS:
+        if pat.search(text):
+            return name
+    return None
+
+
+def _render_overview(target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    lines = [
+        f"{'指定机器' if host_is_explicit else '当前机器'}：{target_host}"
+        f" | models={models_meta['source']} | harnesses={harnesses_meta['source']}"
+    ]
+    for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+        if b:
+            lines.append(b)
+
+    lines.append(f"【宿主 / Harness（{target_host}）】")
+    if harnesses_payload is None:
+        lines.append("  （宿主状态查不到）")
+    else:
+        gen_at = harnesses_payload.get("generated_at")
+        fresh_s = harnesses_payload.get("freshness_seconds")
+        all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+        host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
+        if not host_h:
+            known = sorted({normalize_host(h.get("host") or "", host_aliases) for h in all_h if h.get("host")})
+            known_txt = ", ".join(known) if known else "无"
+            lines.append(f"  （{target_host} 暂无宿主记录；已知机器：{known_txt}）")
+        else:
+            for h in _sort_harnesses_by_availability(host_h, harnesses_payload, routes_mod, now_ts):
+                eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+                has_checked = _has_checked_at(h)
+                unresolved = _unresolved_active_issues(h)
+                conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
+                hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+                login = _login_label(h.get("login_status"))
+                extra = []
+                if h.get("monitored") is False:
+                    extra.append("未监控")
+                if h.get("version"):
+                    extra.append(f"v{h['version']}")
+                if h.get("recover_at") and eff_st in ("degraded", "down"):
+                    extra.append(f"预计恢复：{h['recover_at']}")
+                if unresolved:
+                    if eff_st == "down" or has_checked:
+                        extra.append("未恢复故障：" + "；".join(unresolved))
+                    else:
+                        extra.append("备注：" + "；".join(unresolved))
+                ext_txt = " | " + " | ".join(extra) if extra else ""
+                lines.append(f"  - {hid}：{conclusion} | 登录：{login}{ext_txt}")
+
+    lines.append("【CPA 模型与工具（8317）】")
+    if models_payload is None:
+        lines.append("  （模型状态查不到）")
+    else:
+        data = [m for m in (models_payload.get("data") or []) if isinstance(m, dict)]
+        counts = {"ok": 0, "degraded": 0, "down": 0, "unknown": 0}
+        direct_ok = []
+        ask_ok = 0
+        ban_count = 0
+        degraded_items = []
+        for m in data:
+            st = str(m.get("status") or "unknown").strip().casefold()
+            if st not in counts:
+                st = "unknown"
+            counts[st] += 1
+            use = _model_use(m)
+            if use == "not_allowed":
+                ban_count += 1
+            elif st == "ok":
+                if use == "direct":
+                    direct_ok.append(str(m.get("id") or ""))
+                else:
+                    ask_ok += 1
+            if st in ("degraded", "down"):
+                tag = str(m.get("id") or "")
+                if m.get("recover_at"):
+                    tag += f"({m['recover_at']})"
+                degraded_items.append(tag)
+        retired_n = len(models_payload.get("retired") or [])
+        lines.append(
+            f"  状态：ok={counts['ok']} / degraded={counts['degraded']} / down={counts['down']} / 近期没用过(可试)={counts['unknown']}"
+            f" | 不用先问ok={len(direct_ok)} | 须先问ok={ask_ok} | 禁直调={ban_count} | 已下线={retired_n}"
+        )
+        if direct_ok:
+            shown = ", ".join(direct_ok[:6]) + (f" 等{len(direct_ok)}个" if len(direct_ok) > 6 else "")
+            lines.append(f"  不用先问(ok)：{shown}")
+        if degraded_items:
+            shown = ", ".join(degraded_items[:5]) + (f" 等{len(degraded_items)}个" if len(degraded_items) > 5 else "")
+            lines.append(f"  异常/降级：{shown}")
+    return "\n".join(lines)
+
+
+def _model_family_and_version(mid):
+    """Return ((prefix, family), semver_tuple, snapshot_date_int) for collapsing series."""
+    raw = str(mid or "").strip()
+    if "/" in raw:
+        prefix, bare = raw.split("/", 1)
+    else:
+        prefix, bare = "", raw
+    prefix_key = prefix.strip().casefold()
+    bare_key = bare.strip().casefold()
+    m = re.match(r"^(.*?)-(\d+(?:[.-]\d+)*)$", bare_key)
+    if m and m.group(1):
+        family = m.group(1)
+        parts = [part for part in re.split(r"[.-]", m.group(2)) if part.isdigit()]
+        date_int = 0
+        if len(parts) > 1 and len(parts[-1]) == 8 and parts[-1].startswith("20"):
+            date_int = int(parts.pop())
+        ver = tuple(int(part) for part in parts)
+        return (prefix_key, family), ver, date_int
+    return (prefix_key, bare_key), (), 0
+
+
+def _collapse_cpa_candidates(candidates):
+    """Pick 1 best representative per (prefix, family): healthiest status, then latest version."""
+    groups = {}
+    for cand in candidates:
+        fam_key, ver, date_int = _model_family_and_version(cand["id"])
+        cand["_ver"] = ver
+        cand["_date"] = date_int
+        groups.setdefault(fam_key, []).append(cand)
+    reps = []
+    for members in groups.values():
+        # Stable sorts: id asc -> (semver, snapshot_date) desc -> status rank asc
+        members.sort(key=lambda c: c["id"])
+        members.sort(key=lambda c: (c["_ver"], c["_date"]), reverse=True)
+        members.sort(key=lambda c: c["rank"])
+        best = dict(members[0])
+        if len(members) > 1:
+            best["line"] = f"{best['line']}（+{len(members) - 1}同系列）"
+        reps.append(best)
+    return reps
+
+
+def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    lines = [f"用途：{_PURPOSE_LABELS[purpose]}（{'指定机器' if host_is_explicit else '当前机器'}：{target_host}）"]
+    for b in (_source_banner("模型状态", models_meta), _source_banner("宿主状态", harnesses_meta)):
+        if b:
+            lines.append(b)
+
+    direct_cpa = []
+    ask_cpa = []
+    direct_harness = []
+    ask_harness = []
+    matched_ids = set()
+    vision_ban_ids = []
+
+    if isinstance(models_payload, dict):
+        for m in models_payload.get("data") or []:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "").strip()
+            if purpose == "vision" and isinstance(m.get("note"), str) and _VISION_BAN_RE.search(m["note"]):
+                if mid:
+                    vision_ban_ids.append(mid)
+            purposes = [str(p).strip().casefold() for p in (m.get("purposes") or []) if isinstance(p, str)]
+            if purpose not in purposes:
+                continue
+            use = _model_use(m)
+            if use == "not_allowed":
+                continue
+            matched_ids.add(normalize(mid))
+            if "/" in mid:
+                matched_ids.add(normalize(mid.rsplit("/", 1)[-1]))
+            st = str(m.get("status") or "unknown").strip().casefold()
+            if st not in _STATUS_RANK:
+                st = "unknown"
+            st_label = _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试")
+            conc = f" 并发{m['suggested_concurrency']}" if m.get("suggested_concurrency") is not None else ""
+            item_line = f"- {mid} [{st_label}]{conc} `{_model_bare_cmd(m)}`"
+            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line}
+            if use == "direct":
+                direct_cpa.append(cand)
             else:
-                cod_parts.append(tid)
-        cod_parts.append("Claude 原生 haiku")
-        lines = [
-            f"可用入口总览（来源：{src}；细分查 agents-query.py ask <用途>）",
-            f"- 强模型/复核（免问）：{'、'.join(sr) or '无'}（cpa-gemini / llm-call.py）",
-            f"- 看图（免问）：{'、'.join(vis) or '无'}（cpa-gemini / tool-call.py / llm-call.py）",
-            f"- 批量判定（免问）：{jdg_txt}",
-            f"- PDF/文档解析（免问）：{'、'.join(pdf_parts) or '无'}（tool-call.py）",
-            f"- 写代码/便宜（免问）：{'、'.join(cod_parts)}",
-            f"- 须先问用户（默认拦截，含原生子代理）：{'、'.join(ask_list) or '无'}",
-            _fetch_live_status_line(timeout=1.5),
-            _FALLBACK_STOP_ASK_LINE,
+                ask_cpa.append(cand)
+
+    if isinstance(harnesses_payload, dict):
+        gen_at = harnesses_payload.get("generated_at")
+        fresh_s = harnesses_payload.get("freshness_seconds")
+        any_declared = any(
+            isinstance(m, dict) and isinstance(m.get("purposes"), list) and m.get("purposes")
+            for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)
+            for m in (h.get("models") or [])
+        )
+        for h in harnesses_payload.get("harnesses") or []:
+            if not isinstance(h, dict):
+                continue
+            if h.get("installed") is False:
+                continue
+            if normalize_host(h.get("host") or "", host_aliases) != target_host:
+                continue
+            eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+            if eff_st == "down":
+                continue
+            hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+            st_rank = _STATUS_RANK.get(eff_st, 2)
+            if eff_st == "ok":
+                p_st_label = "现在能用"
+            elif eff_st == "degraded":
+                p_st_label = "现在降级异常"
+            else:
+                p_st_label = "不知道现在能不能用，可试一次，试成前别说能用"
+            for m in h.get("models") or []:
+                if not isinstance(m, dict):
+                    continue
+                use = _harness_model_use(m)
+                if use == "not_allowed":
+                    continue
+                m_purposes = [str(p).strip().casefold() for p in (m.get("purposes") or []) if isinstance(p, str)]
+                include = False
+                if m_purposes:
+                    include = purpose in m_purposes
+                elif not any_declared:
+                    if purpose == "coding_cheap" and use == "direct":
+                        include = True
+                    elif purpose == "strong_review" and use == "ask_first":
+                        include = True
+                if not include:
+                    continue
+                mon_note = " | 未监控" if h.get("monitored") is False and eff_st == "unknown" else ""
+                stale_note = f" | {stale_reason}" if stale_reason else ""
+                h_line = f"- {hid}:{m.get('model')} [{p_st_label}{stale_note}{mon_note}]"
+                cand = {"id": f"{hid}:{m.get('model')}", "rank": st_rank, "kind_rank": 0, "line": h_line}
+                if use == "direct":
+                    direct_harness.append(cand)
+                else:
+                    ask_harness.append(cand)
+
+    direct_all = sorted(
+        _collapse_cpa_candidates(direct_cpa) + direct_harness,
+        key=lambda c: (c["rank"], c["kind_rank"], c["id"]),
+    )
+    ask_all = sorted(
+        _collapse_cpa_candidates(ask_cpa) + ask_harness,
+        key=lambda c: (c["rank"], c["kind_rank"], c["id"]),
+    )
+
+    def _cap(items, limit=4):
+        texts = [c["line"] for c in items]
+        if len(texts) <= limit:
+            return texts
+        return texts[:limit] + [f"- ...另 {len(texts) - limit} 项"]
+
+    if direct_all:
+        lines.append("不用先问（direct）：")
+        lines.extend(_cap(direct_all, 4))
+    else:
+        lines.append("不用先问（direct）：无")
+
+    if ask_all:
+        lines.append("须先问文浩（ask_first）：")
+        lines.extend(_cap(ask_all, 4))
+
+    if vision_ban_ids:
+        lines.append("注意：备注标明看不到图、勿用于看图：" + ", ".join(vision_ban_ids[:4]))
+
+    if isinstance(models_payload, dict):
+        retired_notes = []
+        for r in models_payload.get("retired") or []:
+            if not isinstance(r, dict):
+                continue
+            rep = normalize(r.get("replacement") or "")
+            if rep and rep in matched_ids:
+                retired_notes.append(f"{r.get('id')}→{r.get('replacement')}")
+        if retired_notes:
+            lines.append("已下线提醒：" + ", ".join(retired_notes[:3]) + "（禁止静默替换）")
+
+    lines.append(STOP_ASK_FALLBACK)
+    return "\n".join(lines)
+
+def _fuzzy_suggestions(raw_query, models_payload, harnesses_payload, target_host, host_aliases, limit=5):
+    q = normalize(raw_query)
+    candidates = []
+    seen = set()
+
+    def add(name, label, extra=""):
+        key = (label, name)
+        if not name or key in seen:
+            return
+        seen.add(key)
+        score = difflib.SequenceMatcher(None, q, normalize(name)).ratio()
+        if q and (q in normalize(name) or normalize(name) in q):
+            score = max(score, 0.72)
+        candidates.append((score, name, label, extra))
+
+    if isinstance(models_payload, dict):
+        for m in models_payload.get("data") or []:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or "")
+            st_key = str(m.get("status") or "unknown").strip().casefold()
+            st_lbl = _MODEL_STATUS_LABELS.get(st_key, st_key)
+            add(mid, "CPA", st_lbl)
+            for a in _iter_aliases(m):
+                add(mid, "CPA", f"{st_lbl}, 别名={a}")
+        for r in models_payload.get("retired") or []:
+            if isinstance(r, dict):
+                add(str(r.get("id") or ""), "已下线", str(r.get("replacement") or ""))
+
+    if isinstance(harnesses_payload, dict):
+        for h in harnesses_payload.get("harnesses") or []:
+            if not isinstance(h, dict):
+                continue
+            hid = str(h.get("id") or "")
+            is_local = normalize_host(h.get("host") or "", host_aliases) == target_host
+            tag = "宿主-当前机" if is_local else "宿主"
+            add(hid, tag, str(h.get("status") or "unknown"))
+            for m in h.get("models") or []:
+                if isinstance(m, dict) and m.get("model"):
+                    use_lbl = _harness_model_use(m)
+                    add(f"{hid}:{m['model']}", tag, use_lbl)
+                    for alias in _iter_aliases(m):
+                        score = difflib.SequenceMatcher(None, q, normalize(alias)).ratio()
+                        if q and (q in normalize(alias) or normalize(alias) in q):
+                            score = max(score, 0.72)
+                        candidates.append((score, f"{hid}:{m['model']}", tag, f"{use_lbl}, 别名={alias}"))
+        for r in harnesses_payload.get("retired") or []:
+            if isinstance(r, dict):
+                add(str(r.get("id") or ""), "已下线", str(r.get("replacement") or ""))
+
+    candidates.sort(key=lambda x: (-x[0], x[1]))
+    dedup = []
+    seen_names = set()
+    for score, name, label, extra in candidates:
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        dedup.append({"id": name, "kind": label, "extra": extra, "score": round(score, 3)})
+        if len(dedup) >= limit:
+            break
+    return dedup
+
+
+def _fetch_both(base_url=None, cache_dir=None, timeout=None, routes_mod=None):
+    if routes_mod is None:
+        routes_mod = _load_routes_module()
+    t = routes_mod.DEFAULT_STATUS_TIMEOUT if timeout is None else timeout
+    models_payload, models_meta = routes_mod.fetch_status_endpoint(
+        "models", base_url=base_url, cache_dir=cache_dir, timeout=t
+    )
+    harnesses_payload, harnesses_meta = routes_mod.fetch_status_endpoint(
+        "harnesses", base_url=base_url, cache_dir=cache_dir, timeout=t
+    )
+    return models_payload, models_meta, harnesses_payload, harnesses_meta
+
+
+def _prepare_host_and_query(raw_query, explicit_host, harnesses_payload, host_aliases):
+    if explicit_host and str(explicit_host).strip():
+        return normalize_host(explicit_host, host_aliases), str(raw_query).strip(), True, False
+    extracted_host, rest = extract_host_from_query(raw_query, host_aliases=host_aliases, harnesses_payload=harnesses_payload)
+    if extracted_host is not None:
+        return extracted_host, rest, True, True
+    return detect_current_host(host_aliases), str(raw_query).strip(), False, False
+
+
+def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, now_ts=None):
+    """Return (text, exit_code) for `ask` / MCP `agents_ask`."""
+    if _is_gateway_query(name):
+        return GATEWAY_POINTER, 0
+
+    routes_mod = _load_routes_module()
+    models_payload, models_meta, harnesses_payload, harnesses_meta = _fetch_both(
+        base_url=base_url, cache_dir=cache_dir, timeout=timeout, routes_mod=routes_mod
+    )
+    if models_payload is None and harnesses_payload is None:
+        msg = (
+            f"{BOTH_DOWN_STOP_MSG}\n"
+            f"模型状态：查不到（{models_meta.get('error')}）\n"
+            f"宿主状态：查不到（{harnesses_meta.get('error')}）"
+        )
+        return msg, 2
+
+    text, rc = _render_ask_with_payloads(
+        name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+    )
+    if models_payload is None:
+        text = f"{MODELS_DOWN_STOP_MSG}\n{text}"
+    return text, rc
+
+
+def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
+
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    target_host, effective_query, host_is_explicit, host_from_text = _prepare_host_and_query(
+        name, host, harnesses_payload, host_aliases
+    )
+    if now_ts is None:
+        now_ts = time.time()
+
+    # Priority 1: retired match across both endpoints
+    retired_hits = _match_retired(effective_query, models_payload, harnesses_payload)
+    if not retired_hits and effective_query != str(name).strip():
+        retired_hits = _match_retired(name, models_payload, harnesses_payload)
+    if retired_hits:
+        lines = []
+        for b in (_source_banner("模型状态", models_meta), _source_banner("宿主状态", harnesses_meta)):
+            if b:
+                lines.append(b)
+        for src_label, item in retired_hits:
+            lines.extend(_retired_lines(item, src_label))
+        return "\n".join(lines), 0
+
+    # Explicit host-only or host + all query (e.g. "docker3", "docker3 all", "all docker3", "--host docker3 all")
+    if host_is_explicit and normalize(effective_query) in _HOST_ALL_QUERIES:
+        return _render_host_harnesses(
+            target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts
+        ), 0
+
+    # Priority 2: exact ID / alias / harness-model / family match across both endpoints
+    harness_hits = _match_harness_entries(effective_query, harnesses_payload, target_host, host_aliases, host_scoped=host_from_text)
+    if not harness_hits:
+        multi_hits = _match_multi_harness_tokens(
+            effective_query, harnesses_payload, target_host, host_aliases, host_is_explicit=host_is_explicit
+        )
+        if multi_hits:
+            return _render_host_harnesses(
+                target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=multi_hits
+            ), 0
+    matched_by_harness_name = any(by_h for _, _, by_h in harness_hits)
+    model_hits = _match_model_entries(effective_query, models_payload)
+    if host_from_text and matched_by_harness_name:
+        q_norm = normalize(effective_query)
+        model_hits = [
+            m for m in model_hits
+            if q_norm == normalize(m.get("id") or "")
+            or q_norm in {normalize(a) for a in _iter_aliases(m)}
         ]
-        return "\n".join(lines[:10])
 
-    spec = _PURPOSE_SPECS[purpose]
-    direct_items = []
-    ask_items = []
-    for tid in spec["direct"]:
-        t = avail.get(tid)
-        if t is None:
-            continue
-        if t.get("ask_first"):
-            ask_items.append(tid)
-        else:
-            direct_items.append((tid, t))
-    for tid in spec["ask_first"]:
-        t = avail.get(tid)
-        if t is not None and t.get("ask_first") and tid not in ask_items:
-            ask_items.append(tid)
+    q_norm_eff = normalize(effective_query)
+    is_claude_native = q_norm_eff in _CLAUDE_NATIVE_FAMILIES or bool(_CLAUDE_NATIVE_RE.match(q_norm_eff))
+    if harness_hits or model_hits or is_claude_native:
+        shown_host = target_host
+        exact_harness = next(
+            (h for h, _, by_h in harness_hits if by_h and normalize(h.get("id") or "") == q_norm_eff),
+            None,
+        )
+        if exact_harness is not None:
+            shown_host = normalize_host(exact_harness.get("host") or target_host, host_aliases)
+            host_is_explicit = True
+        lines = [f"{'指定机器' if host_is_explicit else '当前机器'}：{shown_host}"]
+        for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+            if b:
+                lines.append(b)
+        if harness_hits or is_claude_native:
+            lines.append(f"【派 agent / 宿主（{shown_host}）】")
+            if is_claude_native:
+                lines.append(f"- {_CLAUDE_NATIVE_NOTE}")
+            for h, m_entry, _ in harness_hits:
+                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts))
+        if model_hits:
+            lines.append("【直接调 API / 模型（CPA 8317）】")
+            for m in model_hits:
+                lines.append(_format_model_line(m))
+        return "\n".join(lines), 0
 
-    lines = [f"用途：{spec['title']}（来源：{src}）", "可直接用（免问）："]
-    if purpose == "vision" and "gemini4-h" in [k for k, _ in direct_items] and "gemini4-carbon" in [k for k, _ in direct_items]:
-        h_cmd = _bare_cmd(avail["gemini4-h"])
-        lines.append(f"- gemini4-h / gemini4-carbon（免费网页看图）：{h_cmd}")
-        direct_items = [(k, v) for k, v in direct_items if k not in ("gemini4-h", "gemini4-carbon")]
-    for tid, t in direct_items:
-        tag = _purpose_tag(tid, t, purpose)
-        cmd = _bare_cmd(t)
-        label = f"{tid}（{tag}）" if tag else tid
-        lines.append(f"- {label}：{cmd}" if cmd else f"- {label}")
-    if purpose == "coding_cheap":
-        lines.append("- Claude 原生 haiku 子代理（免问；API yf/claude-haiku-* 及原生 opus/fable/sonnet 须先问）")
-    if len(lines) == 2:
-        lines.append("- （当前 targets.json 无可用免问入口）")
+    # Priority 3: dynamic purpose match
+    purpose = _match_purpose(effective_query)
+    if purpose == "overview":
+        return _render_overview(
+            target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+        ), 0
+    if purpose is not None:
+        return _render_purpose(
+            purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+        ), 0
 
-    if purpose == "judge" and by_id.get("vela", {}).get("state") == "unavailable":
-        lines.append("提示：vela 已下线不可静默替换；通用大模型须先问用户，不可擅自顶替。")
-    if ask_items:
-        lines.append(f"须先问用户（未问严禁调用，含宿主原生子代理；llm-call.py 默认拦截）：{'、'.join(ask_items)}。")
-    lines.append(_FALLBACK_STOP_ASK_LINE)
-    return "\n".join(lines[:10])
+    # Priority 4: fuzzy top-5 suggestions
+    suggestions = _fuzzy_suggestions(effective_query, models_payload, harnesses_payload, target_host, host_aliases, limit=5)
+    lines = [f"未匹配：{name}（{'指定机器' if host_is_explicit else '当前机器'}：{target_host}）"]
+    for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+        if b:
+            lines.append(b)
+    if suggestions:
+        lines.append("相近候选：")
+        for s in suggestions:
+            extra = f" ({s['extra']})" if s.get("extra") else ""
+            lines.append(f"- {s['id']} [{s['kind']}]{extra}")
+    else:
+        lines.append("（无相近候选；可查 `agents-query.py show models` / `show harnesses` / `show gateway`）")
+    return "\n".join(lines), 1
 
 
-def _resolve_with_bundle(name, targets_data, route_rows, source_str, *, live=False, timeout=DEFAULT_LIVE_TIMEOUT):
-    routes_by_id = _routes_index(route_rows)
-    query = normalize(name)
+def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=None, now_ts=None):
+    """Structured dual-endpoint resolution for callers and `agents-query.py resolve`."""
+    routes_mod = _load_routes_module()
+    models_payload, models_meta, harnesses_payload, harnesses_meta = _fetch_both(
+        base_url=base_url, cache_dir=cache_dir, timeout=timeout, routes_mod=routes_mod
+    )
+    if models_payload is None and harnesses_payload is None:
+        raise RuntimeError(
+            f"{BOTH_DOWN_STOP_MSG}\n"
+            f"模型状态与宿主状态均不可用：models={models_meta.get('error')}; harnesses={harnesses_meta.get('error')}"
+        )
 
-    family_hit = _match_family(targets_data, query)
-    if family_hit is not None:
-        fkey, fobj = family_hit
-        by_id = _targets_by_id(targets_data)
-        cand_ids = [c for c in (fobj.get("candidates") or []) if isinstance(c, str) and c.strip()]
-        candidates = [_candidate_summary(by_id[c], routes_by_id) for c in cand_ids if c in by_id]
-        result = {
-            "status": "ambiguous",
-            "family": fkey,
-            "matches": cand_ids,
-            "source": source_str,
-        }
-        if fobj.get("note"):
-            result["note"] = fobj["note"]
-        if candidates:
-            result["candidates"] = candidates
-        return result
+    host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
+    target_host, effective_query, _, host_from_text = _prepare_host_and_query(name, host, harnesses_payload, host_aliases)
+    if now_ts is None:
+        now_ts = time.time()
+    cpa_base = routes_mod.cpa_base_url(base_url)
+    source_meta = {"models": models_meta["source"], "harnesses": harnesses_meta["source"]}
 
-    matches = []
-    for target in targets_data["targets"]:
-        if not isinstance(target, dict):
-            continue
-        candidates = set()
-        if isinstance(target.get("id"), str) and target["id"].strip():
-            candidates.add(normalize(target["id"]))
-        for alias in target.get("aliases") or []:
-            if isinstance(alias, str) and alias.strip():
-                candidates.add(normalize(alias))
-        if query and query in candidates:
-            matches.append(target)
-
-    if not matches:
-        result = {"status": "not_found", "source": source_str}
-        suggestions = _fuzzy_suggestions(targets_data, name)
-        if suggestions:
-            result["suggestions"] = suggestions
-        return result
-    if len(matches) > 1:
+    retired_hits = _match_retired(effective_query, models_payload, harnesses_payload)
+    if retired_hits:
+        src_label, item = retired_hits[0]
+        rep = item.get("replacement")
+        notice = (
+            f"已下线，禁止静默替换：先告诉用户它已下线，问要不要换成 {rep}，不要自己换。"
+            if rep else "已下线，禁止静默替换：无替代项，先告诉用户它已下线，不要自己换。"
+        )
+        src_list = [s.strip() for s in src_label.split(",") if s.strip()]
         return {
-            "status": "ambiguous",
-            "matches": [m.get("id", "") for m in matches],
-            "candidates": [_candidate_summary(m, routes_by_id) for m in matches],
-            "source": source_str,
+            "status": "unavailable",
+            "id": item.get("id"),
+            "kind": f"retired_{src_list[0]}" if src_list else "retired",
+            "sources": src_list,
+            "state": "unavailable",
+            "replacement": rep,
+            "notice": notice,
+            "note": item.get("note"),
+            "host": target_host,
+            "source": source_meta,
         }
 
-    resolved = _enrich_target(matches[0], routes_by_id, source_str)
-    if live:
-        live_info = _verify_cpa_tool_live(resolved, timeout)
-        if live_info is not None:
-            resolved["live"] = live_info
-    return _compact_dict(resolved)
+    harness_hits = _match_harness_entries(effective_query, harnesses_payload, target_host, host_aliases, host_scoped=host_from_text)
+    model_hits = _match_model_entries(effective_query, models_payload)
+    if host_from_text and any(by_h for _, _, by_h in harness_hits):
+        q_norm = normalize(effective_query)
+        model_hits = [
+            m for m in model_hits
+            if q_norm == normalize(m.get("id") or "")
+            or q_norm in {normalize(a) for a in _iter_aliases(m)}
+        ]
 
+    candidates = []
+    for h, m_entry, _ in harness_hits:
+        gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
+        fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
+        eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        has_checked = _has_checked_at(h)
+        unresolved = _unresolved_active_issues(h)
+        conclusion = _harness_conclusion(eff_st, h, unresolved, stale_reason=stale_reason)
+        use = _harness_model_use(m_entry) if m_entry is not None else "ask_first"
+        if eff_st == "down":
+            h_state = "down"
+            h_status_label = "现在不能用"
+            if has_checked and unresolved:
+                reasons = [f"存在未恢复故障：{'；'.join(unresolved)}"]
+                if stale_reason:
+                    reasons.append(stale_reason)
+                h_notice = f"现在不能用（{'；'.join(reasons)}）"
+            else:
+                h_notice = conclusion
+        elif eff_st == "ok":
+            h_state = "available"
+            h_status_label = "现在能用"
+            h_notice = None
+        elif eff_st == "degraded":
+            h_state = "degraded"
+            h_status_label = "现在降级异常"
+            h_notice = conclusion
+        else:
+            h_state = "unknown"
+            h_status_label = conclusion
+            h_notice = conclusion
+        h_cand = {
+            "id": h.get("id"),
+            "kind": "harness",
+            "host": normalize_host(h.get("host") or "", host_aliases),
+            "model": m_entry.get("model") if m_entry else h.get("default_model"),
+            "state": h_state,
+            "status_label": h_status_label,
+            "stale_reason": stale_reason,
+            "login_status": h.get("login_status") or "unknown",
+            "use": use,
+            "ask_first": use != "direct",
+            "command": (h.get("launch") or {}).get("command") if isinstance(h.get("launch"), dict) else None,
+            "note": m_entry.get("note") if m_entry else None,
+        }
+        if unresolved and (eff_st == "down" or has_checked):
+            h_cand["active_issues"] = unresolved
+        if h.get("recover_at") and eff_st in ("degraded", "down"):
+            h_cand["recover_at"] = h["recover_at"]
+        if h_notice:
+            h_cand["notice"] = h_notice
+        candidates.append(h_cand)
 
-def ask_target_or_purpose(name, *, source=None, refresh=False, local_root=None):
-    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
-    result = _resolve_with_bundle(name, targets_data, route_rows, source_str)
-    if result.get("status") == "not_found":
-        purpose = _match_purpose(name)
-        if purpose is not None:
-            return _format_purpose_output(purpose, targets_data, source_str), 0
-    return _format_ask_result(name, result)
+    for m in model_hits:
+        kind = str(m.get("entry_kind") or m.get("type") or "model")
+        st = str(m.get("status") or "unknown").strip().casefold()
+        use = _model_use(m)
+        if use == "not_allowed":
+            m_state = "not_allowed"
+            m_cmd = None
+            m_notice = "禁止直调 API (not_allowed)"
+        else:
+            m_state = "available" if st == "ok" else ("unavailable" if st == "down" else st)
+            m_cmd = _model_bare_cmd(m)
+            if st == "unknown":
+                m_notice = _UNKNOWN_HARNESS_CONCLUSION
+            elif st == "down":
+                m_notice = "现在不能用"
+            else:
+                m_notice = None
+        cand = {
+            "id": m.get("id"),
+            "kind": "tool" if kind == "tool" else "model",
+            "model": m.get("id"),
+            "state": m_state,
+            "status_label": _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试"),
+            "use": use,
+            "ask_first": use != "direct",
+            "api_id": "tool" if kind == "tool" else "cpa",
+            "base_url": f"{cpa_base}/tool" if kind == "tool" else f"{cpa_base}/v1",
+            "command": m_cmd,
+            "suggested_concurrency": m.get("suggested_concurrency"),
+            "note": m.get("note"),
+        }
+        if m_notice:
+            cand["notice"] = m_notice
+        candidates.append(cand)
 
-
-def resolve_target(name, *, source=None, live=False, refresh=False, timeout=DEFAULT_LIVE_TIMEOUT, local_root=None):
-    """Resolve a target by id, alias, or family and enrich it from api-routes.tsv."""
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
-        raise RuntimeError("--timeout must be a positive finite number")
-    targets_data, route_rows, source_str = load_targets_data(source=source, local_root=local_root, refresh=refresh)
-    return _resolve_with_bundle(name, targets_data, route_rows, source_str, live=live, timeout=timeout)
+    if not candidates:
+        return {
+            "status": "not_found",
+            "host": target_host,
+            "suggestions": _fuzzy_suggestions(effective_query, models_payload, harnesses_payload, target_host, host_aliases, limit=5),
+            "source": source_meta,
+        }
+    if len(candidates) == 1:
+        single = dict(candidates[0])
+        single["host"] = target_host
+        single["source"] = source_meta
+        return single
+    return {
+        "status": "ambiguous",
+        "matches": [str(c.get("id") or "") for c in candidates],
+        "candidates": candidates,
+        "host": target_host,
+        "source": source_meta,
+    }
 
 
 def _format_resolved_text(resolved):
     lines = []
-    for key, value in resolved.items():
-        if isinstance(value, (list, dict, bool)):
-            formatted = json.dumps(value, ensure_ascii=False)
-        else:
-            formatted = str(value)
-        lines.append(f"{key}  {formatted}")
+    for k, v in resolved.items():
+        if isinstance(v, (list, dict, bool)):
+            lines.append(f"{k}  {json.dumps(v, ensure_ascii=False)}")
+        elif v is not None:
+            lines.append(f"{k}  {v}")
     return "\n".join(lines)
 
 
-_STATE_LABELS = {
-    "available": "可用 (available)",
-    "restricted": "受限 (restricted)",
-    "unverified": "未验收 (unverified)",
-    "unavailable": "已下线/不可用 (unavailable)",
-}
-
-
-def _format_candidate_block(cand):
-    parts = [f"- {cand.get('id', '')}  [{_STATE_LABELS.get(cand.get('state'), cand.get('state', ''))}]"]
-    meta = []
-    if cand.get("model"):
-        meta.append(f"模型={cand['model']}")
-    if cand.get("kind"):
-        meta.append(f"类型={cand['kind']}")
-    if cand.get("client"):
-        meta.append(f"客户端={cand['client']}")
-    if cand.get("api_id"):
-        ep = cand.get("tool_base_url") or cand.get("base_url") or ""
-        meta.append(f"通道={cand['api_id']}" + (f" ({ep})" if ep else ""))
-    if cand.get("machines"):
-        meta.append(f"机器={cand['machines']}")
-    if cand.get("ask_first"):
-        reason = cand.get("ask_first_reason")
-        meta.append("先问文浩=是" + (f"（{reason}）" if reason else ""))
-    else:
-        meta.append("先问文浩=否")
-    if meta:
-        parts.append("  " + " | ".join(meta))
-    if cand.get("invoke"):
-        parts.append(f"  怎么调: {cand['invoke']}")
-    if cand.get("state") == "unavailable":
-        parts.append(f"  提示: {cand.get('notice') or _retired_notice(cand)}")
-    if cand.get("replacement"):
-        parts.append(f"  替代: {cand['replacement']}")
-    if cand.get("notes"):
-        parts.append(f"  备注: {cand['notes']}")
-    elif cand.get("reason"):
-        parts.append(f"  原因: {cand['reason']}")
-    return "\n".join(parts)
-
-
-def _format_ask_result(name, result):
-    status = result.get("status")
-    source = result.get("source", "")
-    if status == "not_found":
-        lines = [f"未精确登记：{name}"]
-        suggestions = result.get("suggestions") or []
-        if suggestions:
-            lines.append("最接近的候选：")
-            for item in suggestions:
-                bits = [f"- {item.get('id', '')}"]
-                if item.get("model"):
-                    bits.append(f"model={item['model']}")
-                if item.get("state"):
-                    bits.append(f"state={item['state']}")
-                if item.get("notes"):
-                    bits.append(item["notes"])
-                lines.append("  ".join(bits))
-        else:
-            lines.append("（无相近候选；可查 agents-query.py show targets、agentbus_peers 或问文浩）")
-        if source:
-            lines.append(f"来源  {source}")
-        return "\n".join(lines), 1
-
-    if status == "ambiguous":
-        lines = ["有多个候选，请按场景选择："]
-        if result.get("family"):
-            lines.append(f"家族  {result['family']}")
-        if result.get("note"):
-            lines.append(f"说明  {result['note']}")
-        candidates = result.get("candidates") or []
-        if candidates:
-            for cand in candidates:
-                lines.append(_format_candidate_block(cand))
-        else:
-            for mid in result.get("matches") or []:
-                lines.append(f"- {mid}")
-        if source:
-            lines.append(f"来源  {source}")
-        return "\n".join(lines), 0
-
-    state = result.get("state")
-    if state == "unavailable":
-        lines = [
-            f"状态  {_STATE_LABELS['unavailable']}",
-            f"名称/ID  {result.get('id', '')}",
-            f"提示  {result.get('notice') or _retired_notice(result)}",
-        ]
-        if result.get("model"):
-            lines.append(f"模型  {result['model']}")
-        lines.append(f"原因  {result.get('reason') or '已下线/不可用'}")
-        if result.get("replacement"):
-            lines.append(f"替代  {result['replacement']}")
-        if result.get("notes"):
-            lines.append(f"备注  {result['notes']}")
-        if source:
-            lines.append(f"来源  {source}")
-        return "\n".join(lines), 0
-
-    lines = [
-        f"名称/ID  {result.get('id', '')}",
-        f"状态  {_STATE_LABELS.get(state, state)}",
-    ]
-    if result.get("aliases"):
-        lines.append(f"别名  {', '.join(result['aliases'])}")
-    if result.get("model"):
-        lines.append(f"模型  {result['model']}")
-    entry_parts = []
-    if result.get("api_id"):
-        entry_parts.append(result["api_id"])
-    ep = result.get("tool_base_url") or result.get("base_url")
-    if ep:
-        entry_parts.append(ep)
-    if result.get("wire_protocol"):
-        entry_parts.append(result["wire_protocol"])
-    if result.get("client"):
-        entry_parts.append(f"client={result['client']}")
-    if entry_parts:
-        lines.append(f"通道/入口  {' / '.join(entry_parts)}")
-    if result.get("machines"):
-        lines.append(f"机器  {result['machines']}")
-    if result.get("invoke"):
-        lines.append(f"怎么调  {result['invoke']}")
-    if result.get("ask_first"):
-        reason = result.get("ask_first_reason")
-        lines.append("先问文浩？  是" + (f"（{reason}）" if reason else ""))
-    else:
-        lines.append("先问文浩？  否")
-    if result.get("suggested_concurrency") is not None:
-        lines.append(f"建议并发  {result['suggested_concurrency']}")
-    if result.get("verified_at"):
-        lines.append(f"最近核验  {result['verified_at']}")
-    if result.get("reason"):
-        lines.append(f"原因  {result['reason']}")
-    if result.get("replacement"):
-        lines.append(f"替代  {result['replacement']}")
-    if result.get("notes"):
-        lines.append(f"备注  {result['notes']}")
-    if result.get("pending_note"):
-        lines.append(f"待核  {result['pending_note']}")
-    if source:
-        lines.append(f"来源  {source}")
-    return "\n".join(lines), 0
-
-
-def _run_resolve(args):
-    result = resolve_target(
-        args.name,
-        source=args.source,
-        live=args.live,
-        refresh=args.refresh,
-        timeout=args.timeout,
-    )
-    status = result.get("status")
-    if status == "not_found":
-        msg_lines = [f"未找到目标：{args.name}"]
-        for item in result.get("suggestions") or []:
-            msg_lines.append(f"  相近候选: {item.get('id', '')} ({item.get('state', '')})")
-        msg_lines.append(result["source"])
-        print("\n".join(msg_lines), file=sys.stderr)
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        return 1
-    if status == "ambiguous":
-        head = f"名称对应多个目标：{', '.join(result['matches'])}"
-        if result.get("family"):
-            head = f"名称命中家族 {result['family']}：{', '.join(result['matches'])}"
-        lines = [head]
-        if result.get("note"):
-            lines.append(f"说明：{result['note']}")
-        for cand in result.get("candidates") or []:
-            lines.append(f"  - {cand.get('id', '')}: state={cand.get('state', '')}, model={cand.get('model', '')}")
-        lines.append(result["source"])
-        print("\n".join(lines), file=sys.stderr)
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        return 1
-
-    if result.get("state") != "available":
-        reason = result.get("reason") or f"state={result.get('state')}"
-        replacement = result.get("replacement")
-        if result.get("state") == "unavailable":
-            msg = f"目标不可用 (unavailable): {result.get('notice') or _retired_notice(result)} 原因: {reason}"
-        else:
-            msg = f"目标不可用 ({result.get('state')}): {reason}"
-        if replacement:
-            msg += f" -> replacement={replacement}"
-        print(msg, file=sys.stderr)
-        if args.json:
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            print(_format_resolved_text(result))
-        return 1
-
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False))
-    else:
-        print(_format_resolved_text(result))
-    return 0
-
-
-def _run_render_entries(args):
-    routes_mod = _load_routes_module()
-    local_root = args.local_dir
-    if args.write and local_root is None:
-        override = routes_mod.local_override_dir()
-        if override is None:
-            raise RuntimeError("--write requires --local-dir or AGENTS_LOCAL_ROOT")
-        local_root = override
-    if local_root is not None:
-        targets_data, route_rows, _ = load_targets_data(source="local", local_root=local_root)
-    else:
-        targets_data, route_rows, _ = load_targets_data(source=None)
-    rendered = render_entries_markdown(targets_data, route_rows)
-    if args.write:
-        target_path = Path(local_root) / "entries.md"
-        fd, tmp_name = tempfile.mkstemp(prefix=".entries_", suffix=".tmp", dir=str(target_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(rendered)
-            os.replace(tmp_name, target_path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        print(f"wrote {target_path}", file=sys.stderr)
-    else:
-        print(rendered, end="")
-    return 0
-
-
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    ask = commands.add_parser("ask", help="look up a registered name, alias, or family from targets.json")
-    ask.add_argument("name")
-    ask.add_argument(
-        "--source",
-        choices=("remote", "local"),
-        default=None,
-        help="where to read targets.json and api-routes.tsv (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
-    )
-    ask.add_argument("--refresh", action="store_true", help="bypass the 300s remote cache")
-    show = commands.add_parser("show", help="read a reference table")
-    show.add_argument("table", choices=TABLES)
-    show.add_argument(
-        "--source",
-        choices=("remote", "local"),
-        default=None,
-        help="where to read the table (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
-    )
-    resolve = commands.add_parser("resolve", help="resolve a target from targets.json and api-routes.tsv")
-    resolve.add_argument("name")
-    resolve.add_argument("--json", action="store_true", help="emit compact JSON to stdout")
-    resolve.add_argument("--live", action="store_true", help="verify cpa-tool targets against live /models")
-    resolve.add_argument(
-        "--source",
-        choices=("remote", "local"),
-        default=None,
-        help="where to read targets.json and api-routes.tsv (default: local if AGENTS_LOCAL_ROOT is set, else remote)",
-    )
-    resolve.add_argument(
-        "--refresh",
-        action="store_true",
-        help="bypass the 300s remote cache and fetch live origin/main",
-    )
-    resolve.add_argument(
-        "--timeout",
-        type=float,
-        default=DEFAULT_LIVE_TIMEOUT,
-        help=f"HTTP timeout in seconds for --live (default: {DEFAULT_LIVE_TIMEOUT})",
-    )
-    render = commands.add_parser("render-entries", help="render local/entries.md from targets.json and api-routes.tsv")
-    render.add_argument("--local-dir", default=None, help="directory containing targets.json and api-routes.tsv")
-    render.add_argument("--write", action="store_true", help="atomically write <local-dir>/entries.md")
-    args = parser.parse_args()
 
+    ask = commands.add_parser("ask", help="query live models/harnesses status, purpose routing, or gateway pointer")
+    ask.add_argument("name")
+    ask.add_argument("--host", default=None, help="override target host (default: auto-detect current machine)")
+    ask.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds")
+
+    show = commands.add_parser("show", help="show gateway pointer or raw live status JSON")
+    show.add_argument("table", choices=("gateway", "models", "harnesses"))
+    show.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds")
+
+    resolve = commands.add_parser("resolve", help="resolve a model, tool, or harness against live endpoints")
+    resolve.add_argument("name")
+    resolve.add_argument("--host", default=None, help="override target host (default: auto-detect current machine)")
+    resolve.add_argument("--json", action="store_true", help="emit compact JSON to stdout")
+    resolve.add_argument("--live", action="store_true", help="accepted for compatibility (endpoints are live by default)")
+    resolve.add_argument("--refresh", action="store_true", help="accepted for compatibility (live fetch runs first)")
+    resolve.add_argument("--timeout", type=float, default=None, help="HTTP timeout in seconds")
+
+    args = parser.parse_args(argv)
     try:
-        if args.command == "resolve":
-            return _run_resolve(args)
-        if args.command == "render-entries":
-            return _run_render_entries(args)
         if args.command == "ask":
-            text, rc = ask_target_or_purpose(args.name, source=args.source, refresh=args.refresh)
+            text, rc = ask_query(args.name, host=args.host, timeout=args.timeout)
             print(text, file=(sys.stdout if rc == 0 else sys.stderr))
             return rc
 
-        path = TABLES[args.table]
-        routes_mod = _load_routes_module()
-        override = routes_mod.local_override_dir()
-        use_local = args.source == "local" or (args.source is None and override is not None)
-        if use_local:
-            local_dir = Path(override) if override is not None else Path(routes_mod.local_dir(str(Path(__file__).resolve().parent.parent)))
-            file_path = local_dir / Path(path).name
-            table = _read_local_file(file_path, Path(path).name)
-            print(str(file_path), file=sys.stderr)
-            print(table, end="")
+        if args.command == "show":
+            if args.table == "gateway":
+                print(GATEWAY_POINTER)
+                return 0
+            routes_mod = _load_routes_module()
+            t = routes_mod.DEFAULT_STATUS_TIMEOUT if args.timeout is None else args.timeout
+            payload, meta = routes_mod.fetch_status_endpoint(args.table, timeout=t)
+            if payload is None:
+                print(f"{args.table} 状态查不到（{meta.get('error')}）", file=sys.stderr)
+                return 2
+            if meta["source"] == "cache":
+                print(f"{args.table}: cache ({meta.get('cached_at')}; live failed: {meta.get('error')})", file=sys.stderr)
+            else:
+                print(f"{args.table}: live ({meta.get('url')})", file=sys.stderr)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
-        commit, table = read_table(path)
-        source = f"{SOURCE}/{commit}/{path}"
-        print(source, file=sys.stderr)
-        print(table, end="")
-        return 0
-    except FileNotFoundError:
-        print("当前环境找不到 Git，无法查询入口表。", file=sys.stderr)
-    except subprocess.TimeoutExpired:
-        print("读取入口表超时。", file=sys.stderr)
-    except subprocess.CalledProcessError as error:
-        if "Permission denied (publickey)" in (error.stderr or ""):
-            print("GitHub SSH 认证失败。请检查私有仓库的读取授权。", file=sys.stderr)
-        else:
-            print("读取 GitHub 私有仓库失败。请检查网络和仓库读取授权。", file=sys.stderr)
-    except UnicodeError:
-        print("入口表无法按 UTF-8 读取。", file=sys.stderr)
-    except RuntimeError as error:
-        print(error, file=sys.stderr)
+
+        if args.command == "resolve":
+            result = resolve_target(args.name, host=args.host, timeout=args.timeout)
+            st = result.get("status")
+            if st == "not_found":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                print(f"未找到目标：{args.name}", file=sys.stderr)
+                return 1
+            if st == "ambiguous":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                print(f"名称对应多个目标：{', '.join(result.get('matches') or [])}", file=sys.stderr)
+                return 1
+            state = result.get("state")
+            if state == "unknown":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(_format_resolved_text(result))
+                print(result.get("notice") or _UNKNOWN_HARNESS_CONCLUSION, file=sys.stderr)
+                return 0
+            if state != "available":
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False))
+                else:
+                    print(_format_resolved_text(result))
+                reason = result.get("notice") or result.get("stale_reason") or f"state={state}"
+                if state in ("down", "unavailable"):
+                    print(reason if str(reason).startswith(("现在不能用", "已下线")) else f"现在不能用 ({state}): {reason}", file=sys.stderr)
+                elif state == "degraded":
+                    print(reason if str(reason).startswith("现在降级异常") else f"现在降级异常 ({state}): {reason}", file=sys.stderr)
+                else:
+                    print(f"目标不可用 ({state}): {reason}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                print(_format_resolved_text(result))
+            return 0
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     return 2
 
 

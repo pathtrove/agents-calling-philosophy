@@ -5,11 +5,11 @@
   tool-call.py [--api tool] <tool> --schema | --health | --list-models
   tool-call.py [--api tool] --list                                    enabled tools (GET /tool/)
 
-Tools (jev, vela, mineru, oxr, gemini) are modules in tools/; this file holds no tool-specific fields
+Tools (jev, mineru, oxr, gemini) are modules in tools/; this file holds no tool-specific fields
 or rules. An input line is one JSON object with an "id" and the tool's own fields. Results
 are appended to --out as each item finishes; on rerun, ids that already have ok=true there
-are skipped. The route comes from --api in local/api-routes.tsv (wire cpa-tool); without a local copy it is
-read from the private agents-local repository and cached (see routes.py). Requests
+are skipped. By default --api resolves to AGENTS_CPA_BASE_URL (default http://127.0.0.1:8317/tool,
+wire cpa-tool); when AGENTS_LOCAL_ROOT is explicitly set, api-routes.tsv is read strictly (see routes.py). Requests
 bypass environment proxies. Credentials are never printed.
 """
 import argparse
@@ -522,7 +522,23 @@ def build_parser():
 
 def main(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == '--':
+            break
+        if tok == '--api':
+            i += 2
+            continue
+        if tok.startswith('-'):
+            i += 1
+            continue
+        if tok in tools.RETIRED_MESSAGES:
+            print('error: ' + tools.RETIRED_MESSAGES[tok], file=sys.stderr)
+            return 2
+        break
+    args = parser.parse_args(raw_argv)
     try:
         if args.list:
             if args.tool:

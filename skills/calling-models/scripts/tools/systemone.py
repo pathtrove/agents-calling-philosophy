@@ -1,4 +1,4 @@
-"""Request building shared by the judgment tools (jev, vela): systemone bodies and images.
+"""Request building for the jev judgment tool: systemone bodies and images.
 
 A body is {"model", "state", "questions"} with optional "images" (file paths or image data
 URIs, converted here to base64 data URIs). Refusals raise ToolError before any request.

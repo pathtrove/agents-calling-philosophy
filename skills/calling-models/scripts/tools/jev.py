@@ -1,15 +1,15 @@
-"""Tool jev: judgment (systemone) through the jev-* gateways, for models that are not vela models.
+"""Tool jev: judgment (systemone) through the jev-* gateways.
 
 Input line: {"id", "state": "<text>", "questions": {...}, "model"?: "<id>", "images"?: [<path or data URI>]}.
-Object states and span questions are refused here; the vela tool serves them.
+Object states and span questions are refused here (the retired vela tool is no longer available).
 """
 from tools import ToolError
 from tools import systemone
 
 NAME = 'jev'
-DESCRIPTION = 'judgment through the jev-* gateways (models that are not vela models)'
+DESCRIPTION = 'judgment through the jev-* gateways'
 PATH = '/jev/systemone'
-DEFAULT_CONCURRENCY = 1024
+DEFAULT_CONCURRENCY = 128
 DEFAULT_TIMEOUT = 160.0
 
 
@@ -24,15 +24,16 @@ def check_args(args):
 def prepare(item, args):
     state = item.get('state')
     if isinstance(state, dict):
-        raise ToolError('object states (context/answer) are supported only by the vela tool; '
-                        'send these items with: tool-call.py vela')
+        raise ToolError('object states (context/answer) are rejected by /tool/jev/systemone '
+                        '(vela has been retired); flatten context and answer into a single string "state" '
+                        'and call: tool-call.py jev --model d3-ultra')
     if not isinstance(state, str) or not state.strip():
         raise ToolError('needs a nonempty string "state"')
     questions = item.get('questions')
     systemone.check_questions(questions)
     if any(isinstance(q, dict) and q.get('type') == 'span' for q in questions.values()):
-        raise ToolError('span questions are supported only by the vela tool; '
-                        'send these items with: tool-call.py vela')
+        raise ToolError('span questions are rejected by /tool/jev/systemone '
+                        '(vela has been retired); there is no drop-in replacement for extractive span tasks')
     model, body = systemone.judgment_body(item, args, state, questions)
     return {'model': model, 'body': body, 'preview': body}
 

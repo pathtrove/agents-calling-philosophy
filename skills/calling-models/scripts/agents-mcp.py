@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expose the agents-local entry query as a read-only MCP tool."""
+"""Expose the live CPA + harness entry query as a read-only MCP tool."""
 
 import json
 from pathlib import Path
@@ -9,10 +9,13 @@ import sys
 
 TOOL = {
     "name": "agents_ask",
-    "description": "按登记名或别名查 agents-local 最新入口，返回调用信息和原表位置。",
+    "description": "想知道哪个模型、哪台机器上的哪个 agent 现在能不能用、怎么调，先问它，不要 ssh 过去看。支持按用途、模型名、宿主名或机器名（可选 host）查实时状态、授权口径、下线提醒与启动命令。",
     "inputSchema": {
         "type": "object",
-        "properties": {"name": {"type": "string", "minLength": 1}},
+        "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "host": {"type": "string", "minLength": 1},
+        },
         "required": ["name"],
         "additionalProperties": False,
     },
@@ -24,32 +27,45 @@ PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 
 def call_tool(params):
     arguments = params.get("arguments", {})
+    allowed = {"name", "host"}
     if (
         params.get("name") != TOOL["name"]
         or not isinstance(arguments, dict)
-        or set(arguments) != {"name"}
+        or "name" not in arguments
+        or not set(arguments).issubset(allowed)
         or not isinstance(arguments["name"], str)
+        or ("host" in arguments and not isinstance(arguments["host"], str))
     ):
-        return {"error": {"code": -32602, "message": "agents_ask 需要一个字符串参数 name。"}}
+        return {"error": {"code": -32602, "message": "agents_ask 需要字符串参数 name，可选字符串参数 host。"}}
     name = arguments["name"]
+    host = arguments.get("host")
     if not name.strip() or "\0" in name:
         return {"result": {
-            "content": [{"type": "text", "text": "请填写有效的登记名或别名。"}],
+            "content": [{"type": "text", "text": "请填写有效的登记名、别名或用途。"}],
+            "isError": True,
+        }}
+    if host is not None and (not host.strip() or "\0" in host):
+        return {"result": {
+            "content": [{"type": "text", "text": "host 参数不能为空。"}],
             "isError": True,
         }}
 
     cli = Path(__file__).with_name("agents-query.py")
+    cmd = [sys.executable, str(cli), "ask"]
+    if host is not None:
+        cmd.extend(["--host", host.strip()])
+    cmd.extend(["--", name])
     try:
         query = subprocess.run(
-            [sys.executable, str(cli), "ask", "--", name],
-            capture_output=True, text=True, encoding="utf-8", timeout=40,
+            cmd,
+            capture_output=True, text=True, encoding="utf-8", timeout=25,
         )
         output = (query.stdout if query.returncode == 0 else query.stderr).strip()
-        result = {"content": [{"type": "text", "text": output or "查询入口表失败。"}]}
+        result = {"content": [{"type": "text", "text": output or "查询入口失败。"}]}
         if query.returncode:
             result["isError"] = True
     except (OSError, subprocess.TimeoutExpired):
-        result = {"content": [{"type": "text", "text": "调用入口表查询程序失败。"}],
+        result = {"content": [{"type": "text", "text": "调用入口查询程序失败。"}],
                   "isError": True}
     return {"result": result}
 
@@ -62,7 +78,7 @@ def dispatch(method, params):
         return {"result": {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "agents", "version": "0.3.1"},
+            "serverInfo": {"name": "agents", "version": "0.4.0"},
         }}
     if method == "tools/list":
         return {"result": {"tools": [TOOL]}}

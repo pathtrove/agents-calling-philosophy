@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,14 +79,20 @@ def start_mock():
 
         def answer(self, method, path, query, body):
             if method == 'GET' and path == '/tool/':
-                return self.reply(200, {'object': 'list', 'data': [{'id': 'jev'}, {'id': 'vela'}, {'id': 'mineru'}, {'id': 'oxr'}]})
+                return self.reply(200, {'object': 'list', 'data': [{'id': 'jev'}, {'id': 'mineru'}, {'id': 'oxr'}]})
             if method == 'GET' and path == '/tool/jev/schema':
                 return self.reply(200, {'tool': 'jev', 'endpoints': []})
             if method == 'GET' and path == '/tool/jev/health':
                 return self.reply(200, {'status': 'ok'})
             if method == 'GET' and path == '/tool/jev/models':
                 return self.reply(500, {'error': 'upstream refused token ' + KEY})
-            if method == 'POST' and path in ('/tool/jev/systemone', '/tool/vela/systemone'):
+            if method == 'GET' and path == '/tool/gemini/healthz':
+                return self.reply(200, {'status': 'ok'})
+            if method == 'GET' and path == '/tool/gemini/models':
+                return self.reply(200, {'object': 'list', 'data': [{'id': 'gemini4-carbon'}]})
+            if method == 'GET' and path == '/tool/gemini/schema':
+                return self.reply(200, {'tool': 'gemini', 'endpoints': []})
+            if method == 'POST' and path == '/tool/jev/systemone':
                 return self.judge(body)
             if path.startswith('/tool/oxr/'):
                 return self.oxr(method, path, body)
@@ -277,7 +284,7 @@ class ToolCallTests(unittest.TestCase):
     def posts(self, path):
         return [c for c in self.mock.calls if c['method'] == 'POST' and c['path'] == path]
 
-    # jev and vela
+    # jev (and retired vela)
 
     def test_jev_judgment_goes_to_the_tool_path(self):
         self.write_rows([self.row('j1', 'normal')])
@@ -294,7 +301,7 @@ class ToolCallTests(unittest.TestCase):
         self.write_rows([self.row('ok1', 'normal'), self.row('obj', {'context': 'a', 'answer': 'b'})])
         result = self.batch('jev', '--model', 'm1')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('vela', result.stderr)
+        self.assertIn('d3-ultra', result.stderr)
         self.assertEqual(self.mock.calls, [])
         self.assertFalse(self.output.exists())
 
@@ -314,22 +321,20 @@ class ToolCallTests(unittest.TestCase):
         self.assertIn('upstream prefix', result.stderr)
         self.assertEqual(self.mock.calls, [])
 
-    def test_vela_accepts_object_state_and_span_question(self):
-        row = self.row('v1', {'context': 'Paris is in France.', 'answer': 'Paris is in Germany.'})
-        row['questions'] = {'s': {'type': 'span', 'criteria': ['unsupported']}}
-        self.write_rows([row])
-        result = self.batch('vela', '--model', 'vm')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.output_rows()[0]['ok'])
-        call, = self.posts('/tool/vela/systemone')
-        body = json.loads(call['body'])
-        self.assertEqual(body['state'], {'context': 'Paris is in France.', 'answer': 'Paris is in Germany.'})
-
-    def test_vela_needs_a_model(self):
-        self.write_rows([self.row('v2', 'normal')])
-        result = self.batch('vela')
+    def test_vela_is_retired_with_migration_hint(self):
+        self.write_rows([self.row('v1', 'normal')])
+        result = self.batch('vela', '--model', 'd3-ultra')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('model', result.stderr)
+        self.assertIn('retired', result.stderr)
+        self.assertIn('d3-ultra', result.stderr)
+        self.assertEqual(self.mock.calls, [])
+
+    def test_vela_retired_detected_after_api_flag(self):
+        for argv in (('--api', 'tool', 'vela', '--list-models'), ('--api=tool', 'vela', '--health')):
+            result = self.run_tool(*argv)
+            self.assertEqual(result.returncode, 2, argv)
+            self.assertIn('retired', result.stderr, argv)
+            self.assertIn('d3-ultra', result.stderr, argv)
         self.assertEqual(self.mock.calls, [])
 
     def test_429_is_retried_after_retry_after(self):
@@ -634,6 +639,171 @@ class ToolCallTests(unittest.TestCase):
         self.assertIn('200 MiB', too_big.stderr)
         self.assertEqual(self.mock.calls, [])
         self.assertFalse(self.output.exists())
+
+
+class ToolCallGeminiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='gemini-tool-test-')
+        self.root = Path(self.tmp.name)
+        self.local = self.root / 'local'
+        self.local.mkdir()
+        self.server, self.thread, self.mock = start_mock()
+        self.origin = 'http://127.0.0.1:%d' % self.server.server_address[1]
+        self.key_file = self.root / 'cred.txt'
+        self.key_file.write_text(KEY + '\n', encoding='utf-8')
+        (self.local / 'api-routes.tsv').write_text(
+            'api_id\tbase_url\twire_protocol\tcredential_ref\tmodels_path\tauth_scheme\tstate\tnotes\n'
+            'tool\t%s/tool\tcpa-tool\tfile:%s\t/\tbearer\tavailable\tmock\n' % (self.origin, self.key_file),
+            encoding='utf-8',
+        )
+        self.stub_log = self.root / 'stub_calls.jsonl'
+        self.stub_bin = self.root / 'cpa-gemini'
+        self.stub_bin.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, os, sys\n'
+            'prompt = sys.stdin.read()\n'
+            'args = sys.argv[1:]\n'
+            'tok_idx = args.index("--token-env")\n'
+            'tok_var = args[tok_idx + 1]\n'
+            'tok_val = os.environ.get(tok_var, "")\n'
+            'log = os.environ["STUB_LOG"]\n'
+            'with open(log, "a", encoding="utf-8") as f:\n'
+            '    f.write(json.dumps({"argv": args, "prompt": prompt, "token_env": tok_var, "has_token": bool(tok_val)}) + "\\n")\n'
+            'if "CONFIRM" in prompt:\n'
+            '    print(json.dumps({"session_id": "s-conf", "request_id": "r-conf", "status": "confirmation_required", "reply": None, "confirmation": {"prompt": "Proceed?"}, "error": {"code": "confirmation_required", "detail": "Proceed?"}}))\n'
+            '    sys.exit(2)\n'
+            'if "LEAK" in prompt:\n'
+            '    sys.stderr.write("boom token=" + tok_val + "\\n")\n'
+            '    sys.exit(1)\n'
+            'print(json.dumps({"session_id": "s-1", "request_id": "r-1", "status": "complete", "reply": "echo:" + prompt.strip(), "external_url": "https://gemini.google.com/app/abc"}))\n',
+            encoding='utf-8',
+        )
+        self.stub_bin.chmod(self.stub_bin.stat().st_mode | stat.S_IXUSR)
+        self.env = dict(os.environ)
+        self.env['AGENTS_LOCAL_ROOT'] = str(self.local)
+        self.env['STUB_LOG'] = str(self.stub_log)
+        for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
+            self.env.pop(k, None)
+        self.out = self.root / 'out.jsonl'
+        self.inp = self.root / 'in.jsonl'
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.tmp.cleanup()
+
+    def run_tool(self, *args, stdin=None, env=None):
+        return subprocess.run(
+            [sys.executable, '-B', str(SCRIPT), *args],
+            env=env or self.env,
+            text=True,
+            capture_output=True,
+            input=stdin,
+            timeout=30,
+        )
+
+    def test_health_list_models_and_schema(self):
+        health = self.run_tool('gemini', '--health')
+        self.assertEqual(health.returncode, 0, health.stderr)
+        self.assertEqual(json.loads(health.stdout)['status'], 'ok')
+        self.assertIn('/tool/gemini/healthz', [c['path'] for c in self.mock.calls])
+
+        jev_health = self.run_tool('jev', '--health')
+        self.assertEqual(jev_health.returncode, 0, jev_health.stderr)
+        self.assertIn('/tool/jev/health', [c['path'] for c in self.mock.calls])
+
+        models = self.run_tool('gemini', '--list-models')
+        self.assertEqual(models.returncode, 0, models.stderr)
+        self.assertIn('gemini4-carbon', models.stdout)
+
+        schema = self.run_tool('gemini', '--schema')
+        self.assertEqual(schema.returncode, 0, schema.stderr)
+        self.assertEqual(json.loads(schema.stdout)['tool'], 'gemini')
+
+    def test_single_shot_prompt_and_stdin_delegates_without_token_in_argv(self):
+        attach_file = self.root / 'note.txt'
+        attach_file.write_text('hello', encoding='utf-8')
+
+        res = self.run_tool(
+            'gemini',
+            '--cpa-gemini-bin', str(self.stub_bin),
+            '--prompt', 'hi carbon',
+            '--model', 'gemini4-carbon',
+            '--effort', 'high',
+            '--attach', str(attach_file),
+            '--out', str(self.out),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rows = [json.loads(line) for line in self.out.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]['ok'])
+        self.assertEqual(rows[0]['reply'], 'echo:hi carbon')
+        self.assertEqual(rows[0]['tool_status'], 'complete')
+        self.assertEqual(rows[0]['session_id'], 's-1')
+
+        stub_call = json.loads(self.stub_log.read_text(encoding='utf-8').splitlines()[0])
+        self.assertTrue(stub_call['has_token'])
+        self.assertEqual(stub_call['prompt'], 'hi carbon')
+        self.assertNotIn(KEY, ' '.join(stub_call['argv']))
+        self.assertIn('%s/tool/gemini' % self.origin, stub_call['argv'])
+        self.assertIn('--attach', stub_call['argv'])
+
+        out2 = self.root / 'out2.jsonl'
+        res2 = self.run_tool(
+            'gemini',
+            '--cpa-gemini-bin', str(self.stub_bin),
+            '--prompt', '-',
+            '--out', str(out2),
+            stdin='from stdin\n',
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertEqual(json.loads(out2.read_text(encoding='utf-8').strip())['reply'], 'echo:from stdin')
+
+    def test_jsonl_batch_confirmation_required_and_redaction(self):
+        self.inp.write_text(
+            '\n'.join([
+                json.dumps({'id': 'ok1', 'prompt': 'normal', 'model': 'gemini4-carbon'}),
+                json.dumps({'id': 'conf1', 'prompt': 'CONFIRM me'}),
+                json.dumps({'id': 'leak1', 'prompt': 'LEAK'}),
+            ]) + '\n',
+            encoding='utf-8',
+        )
+        res = self.run_tool(
+            'gemini',
+            '--cpa-gemini-bin', str(self.stub_bin),
+            '--in', str(self.inp),
+            '--out', str(self.out),
+        )
+        self.assertEqual(res.returncode, 1)
+        rows = {json.loads(l)['id']: json.loads(l) for l in self.out.read_text(encoding='utf-8').splitlines()}
+        self.assertTrue(rows['ok1']['ok'])
+        self.assertFalse(rows['conf1']['ok'])
+        self.assertEqual(rows['conf1']['status'], 2)
+        self.assertEqual(rows['conf1']['tool_status'], 'confirmation_required')
+        self.assertEqual(rows['conf1']['confirmation'], {'prompt': 'Proceed?'})
+        self.assertFalse(rows['leak1']['ok'])
+        self.assertIn('[REDACTED]', rows['leak1']['error'])
+        self.assertNotIn(KEY, self.out.read_text(encoding='utf-8') + res.stderr)
+
+    def test_missing_binary_and_conflicting_prompt_in_exit_2(self):
+        clean_env = dict(self.env)
+        clean_env['PATH'] = str(self.root / 'empty_bin')
+        clean_env.pop('CPA_GEMINI_BIN', None)
+        res = self.run_tool('gemini', '--prompt', 'hi', '--out', str(self.out), env=clean_env)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn('cpa-gemini binary not found', res.stderr)
+
+        self.inp.write_text('{"id": "1", "prompt": "a"}\n', encoding='utf-8')
+        res_both = self.run_tool(
+            'gemini',
+            '--cpa-gemini-bin', str(self.stub_bin),
+            '--prompt', 'hi',
+            '--in', str(self.inp),
+            '--out', str(self.out),
+        )
+        self.assertEqual(res_both.returncode, 2)
+        self.assertIn('not both', res_both.stderr)
 
 
 if __name__ == '__main__':

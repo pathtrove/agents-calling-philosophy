@@ -1,6 +1,6 @@
 # agents-calling-philosophy
 
-Portable **model calling** plugin with `agents_ask` for cloud entry lookup, `llm-call.py` for direct LLM APIs, and `tool-call.py` for gateway tools (jev, vela, mineru, oxr, gemini). 默认以云端 `DearCaat/agents-local` `origin/main` 为入口与路由真源（300 秒缓存）；凭据与 Git 认证放在共享目录 `$AGENTS_DATA_ROOT`（需要本机清单覆盖时再显式设置 `AGENTS_LOCAL_ROOT`，见 README）。
+Portable **model calling** plugin with `agents_ask` for live dual-endpoint status lookup (`<CPA_BASE>/tools-status/models` and `<CPA_BASE>/tools-status/harnesses`, default `http://127.0.0.1:8317`), `llm-call.py` for direct LLM APIs, and `tool-call.py` for gateway tools (jev, mineru, oxr, gemini). 网关政策与模型通道说明见 `pathtrove-docs/网关使用说明.md`（经 `pt_ask` 查询）。凭据放在 `~/.config/agents/credentials.env` 或 `$AGENTS_DATA_ROOT/private/credentials.env`。
 
 调用模型时先读：`skills/calling-models/SKILL.md`。  
-数据根解析见 `skills/calling-models/SKILL.md` §3。
+路由与凭据解析见 `skills/calling-models/SKILL.md` §3。

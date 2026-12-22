@@ -204,6 +204,7 @@ def _deny(model):
         f"已拦截：当前会话中用户未点名或同意使用高价模型（{model}）。"
         "请勿未问就派高价原生子代理；若免问通道（如 gemini4-carbon / boyue/gpt-6-luna）均不通，"
         f"请先向用户说明哪些通道不通并停下来问用户是否同意改用 {model}，得到用户回复后再调用。"
+        "换成别的贵模型（opus、sonnet、fable 等）也一样要先问。"
     )
     payload = {
         "hookSpecificOutput": {
