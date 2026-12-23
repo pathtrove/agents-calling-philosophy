@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.4.2 (2026-12-23)
+
+### 主要变更
+
+- **性能与额度展示对齐（`agents-query.py`）**：
+  - 接入批量 `/tools-status/performance?window=24h`（服务端返回 HTTP 400 或不可用时静默降级，不报错）；对齐实测行字段顺序（上限、成功率、首字、速度、缓存、单价、样本与共享额度），去掉同一行重复的 `(24h)` 标记；未知状态文案与 `channel_quotas` 共享额度联动。
+  - **两层性能索引（精确 ID 优先）**：拆分精确 ID 索引与别名索引，防止带前缀条目的别名/后缀覆盖精确 ID 项（如裸名或路由池条目）。
+  - **宿主模型按通道查实测与上限**：当宿主 `quota` 指明 `channel` 或按模型映射 `channels_by_model`/`by_model`/`models` 时，优先查 `<channel>/<model>` 的实测行（禁用别名盲回退），并从 `/tools-status/models` 精确 ID 条目合并缺失的 `context_tokens`、`max_output_tokens`、`limits_note`。
+  - **支持宿主 `quota.label`**：当 `quota` 带有非空 `label` 且存在 `windows` 或未指定 `channel` 时，直接显示 `额度：<label>`，有窗口数值时附带剩余额度、百分比与重置时间。
+- **已下线匹配收敛与默认路由清理**：
+  - `_match_retired` 仅在精确命中完整 `id` 或显式 `aliases` 时短路拦截，防止带前缀下线条目（`<prefix>/<name>`）以裸后缀劫持仍在役的同名宿主或模型查询。
+  - 移除已退役渠道的默认路由并收紧策略文档与拦截规则。
+- **调用体验改进（`llm-call.py` / `routes.py`）**：
+  - 补充 `llm-call.py` 请求 `User-Agent` 标识，以及 `gemini4` 系列返回 400 时的排查提示。
+
+### 升级说明
+
+- 可直接从 `0.4.1` 升级至 `0.4.2`；升级或回滚时请保留本地凭据目录（credentials）。回滚目标版本为 `v0.4.1`。
+
 ## v0.4.1 (2026-12-23)
 
 ### 主要变更

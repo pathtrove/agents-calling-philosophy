@@ -1314,6 +1314,86 @@ class DualEndpointQueryTests(unittest.TestCase):
             self.assertEqual(p_ret.returncode, 0, f"{q}: {p_ret.stderr}")
             self.assertIn("已下线：host-a/toolx", p_ret.stdout)
 
+    def test_harness_quota_label_with_windows_and_label_only(self):
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "channel_quotas": {
+                "chan-a": {
+                    "limit": 300,
+                    "used": 100,
+                    "remaining": 200,
+                    "unit": "USD",
+                    "remaining_pct": 66.7,
+                    "reset_at": "2026-12-24T00:00:00+08:00",
+                    "shared": "chan-a 共享额度",
+                }
+            },
+            "data": [],
+            "retired": [],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/tool-win",
+                    "host": "host-a",
+                    "harness": "tool-win",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "monitored": True,
+                    "checked_at": _iso_offset(-10),
+                    "quota": {
+                        "channel": "chan-a",
+                        "label": "某通道另一份额度，每天 $100，分开计算",
+                        "windows": [
+                            {
+                                "id": "1d",
+                                "window": "1d",
+                                "remaining": 60,
+                                "limit": 100,
+                                "unit": "USD",
+                                "remaining_pct": 60.0,
+                                "reset_at": "2026-12-24T00:00:00+08:00",
+                            }
+                        ],
+                    },
+                    "models": [],
+                },
+                {
+                    "id": "host-a/tool-lbl",
+                    "host": "host-a",
+                    "harness": "tool-lbl",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "monitored": True,
+                    "checked_at": _iso_offset(-10),
+                    "quota": {
+                        "label": "独立账户额度，按月结算",
+                    },
+                    "models": [],
+                },
+            ],
+            "retired": [],
+        }
+
+        p_win = self.run_cli("ask", "--host", "host-a", "--", "tool-win")
+        self.assertEqual(p_win.returncode, 0, p_win.stderr)
+        self.assertIn(
+            "额度：某通道另一份额度，每天 $100，分开计算：余$60/$100(60.0%)，重置 2026-12-24T00:00:00+08:00",
+            p_win.stdout,
+        )
+
+        p_lbl = self.run_cli("ask", "--host", "host-a", "--", "tool-lbl")
+        self.assertEqual(p_lbl.returncode, 0, p_lbl.stderr)
+        self.assertIn("额度：独立账户额度，按月结算", p_lbl.stdout)
+
     def test_mcp_agents_ask_supports_optional_host_and_validation(self):
         mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
         schema = mcp_mod.TOOL["inputSchema"]

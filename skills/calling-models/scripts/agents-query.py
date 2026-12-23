@@ -1010,13 +1010,65 @@ def _model_quota_suffix(model_entry, perf_entry=None, channel_quotas=None):
     return None
 
 
+def _format_quota_label(q_obj):
+    if not isinstance(q_obj, dict):
+        return None
+    label = q_obj.get("label")
+    if not (isinstance(label, str) and label.strip()):
+        return None
+    label_s = label.strip()
+    raw_windows = q_obj.get("windows")
+    if isinstance(raw_windows, list):
+        win_list = [w for w in raw_windows if isinstance(w, dict)]
+    elif isinstance(raw_windows, dict):
+        win_list = [raw_windows]
+    else:
+        win_list = []
+    parts = []
+    for w in win_list:
+        rem = w.get("remaining")
+        lim = w.get("limit")
+        unit = w.get("unit")
+        pct = w.get("remaining_pct")
+        amt = None
+        if _is_num(rem) and _is_num(lim):
+            amt = f"余{_fmt_quota_amount(rem, unit)}/{_fmt_quota_amount(lim, unit)}"
+            if _is_num(pct):
+                amt += f"({float(pct):.1f}%)"
+            elif float(lim) > 0:
+                amt += f"({(float(rem) / float(lim)) * 100.0:.1f}%)"
+        elif _is_num(rem):
+            amt = f"余{_fmt_quota_amount(rem, unit)}"
+            if _is_num(pct):
+                amt += f"({float(pct):.1f}%)"
+        elif _is_num(pct):
+            amt = f"余{float(pct):.1f}%"
+        if not amt:
+            continue
+        reset_at = str(w.get("reset_at") or "").strip()
+        seg = f"{amt}，重置 {reset_at}" if reset_at else amt
+        if len(win_list) > 1:
+            w_tag = str(w.get("window") or w.get("id") or "").strip()
+            if w_tag:
+                seg = f"{w_tag} {seg}"
+        parts.append(seg)
+    if parts:
+        return f"{label_s}：{'; '.join(parts)}"
+    return label_s
+
+
 def _resolve_single_harness_quota(q_obj, channel_quotas=None):
     if isinstance(q_obj, str):
         return q_obj.strip() or None
     if not isinstance(q_obj, dict):
         return None
     ch = q_obj.get("channel")
-    if isinstance(ch, str) and ch.strip():
+    has_ch = isinstance(ch, str) and bool(ch.strip())
+    has_label = isinstance(q_obj.get("label"), str) and bool(q_obj.get("label").strip())
+    has_windows = bool(q_obj.get("windows"))
+    if has_label and (has_windows or not has_ch):
+        return _format_quota_label(q_obj)
+    if has_ch:
         ch_name = ch.strip()
         q_hit = (channel_quotas or {}).get(ch_name.casefold())
         if q_hit is not None:
@@ -1034,8 +1086,15 @@ def _format_harness_quota_lines(h, channel_quotas=None, matched_model=None):
     q = h.get("quota")
     if not isinstance(q, dict):
         return []
+    # Case 0: explicit quota.label with windows or without channel
+    has_ch = isinstance(q.get("channel"), str) and bool(q.get("channel").strip())
+    has_label = isinstance(q.get("label"), str) and bool(q.get("label").strip())
+    has_windows = bool(q.get("windows"))
+    if has_label and (has_windows or not has_ch):
+        txt = _format_quota_label(q)
+        return [f"  额度：{txt}"] if txt else []
     # Case 1: direct channel quota reference
-    if isinstance(q.get("channel"), str) and q.get("channel").strip():
+    if has_ch:
         txt = _resolve_single_harness_quota(q, channel_quotas=channel_quotas)
         return [f"  额度：{txt}"] if txt else []
     # Case 2: per-model mapping (either nested under by_model/models or direct model->obj dict)
@@ -1045,7 +1104,11 @@ def _format_harness_quota_lines(h, channel_quotas=None, matched_model=None):
             mapping = q.get(nested_key)
             break
     if mapping is None:
-        meta_keys = {"channel", "display", "note", "summary", "description", "text", "message", "status"}
+        meta_keys = {
+            "channel", "channels_by_model", "label", "windows", "account_group",
+            "shared_with", "source", "captured_at", "unavailable_reason",
+            "display", "note", "summary", "description", "text", "message", "status",
+        }
         if any(k not in meta_keys and isinstance(v, (dict, str)) for k, v in q.items()):
             mapping = {k: v for k, v in q.items() if k not in meta_keys and isinstance(v, (dict, str))}
     if mapping is not None:
