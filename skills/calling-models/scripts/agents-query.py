@@ -65,7 +65,7 @@ _MODEL_STATUS_LABELS = {
     "ok": "可用",
     "degraded": "降级",
     "down": "不可用",
-    "unknown": "近期没用过，可以试",
+    "unknown": "近 1 小时无实测，可以试",
 }
 
 _STATUS_LABELS = {
@@ -756,7 +756,7 @@ def _model_bare_cmd(entry):
     return f"llm-call.py --api cpa --model {mid} --in <in.jsonl> --out <out.jsonl>"
 
 
-_PERF_MIN_SAMPLES = 10
+_PERF_MIN_SAMPLES = 20
 _PERF_PRICE_KEYS = (
     ("入", ("input", "input_per_1m", "input_price", "input_per_mtok")),
     ("出", ("output", "output_per_1m", "output_price", "output_per_mtok")),
@@ -804,12 +804,228 @@ def _lookup_performance(perf_index, *candidate_ids):
     return None
 
 
+def _format_token_limit(val):
+    if not _is_num(val) or float(val) <= 0:
+        return None
+    n = float(val)
+    if n >= 1_000_000:
+        if n % 1_048_576 == 0:
+            return f"{int(n // 1_048_576)}M"
+        if n % 1_000_000 == 0:
+            return f"{int(n // 1_000_000)}M"
+        return f"{round(n / 1_000_000.0, 2):g}M"
+    if n >= 1000:
+        if n % 1000 == 0:
+            return f"{int(n // 1000)}K"
+        if n % 1024 == 0:
+            return f"{int(n // 1024)}K"
+        return f"{n / 1000.0:.1f}K".replace(".0K", "K")
+    return f"{int(round(n))}"
+
+
+def _format_limits(model_entry, perf_entry=None):
+    ctx_raw = None
+    out_raw = None
+    note_raw = None
+    for src in (model_entry, perf_entry):
+        if not isinstance(src, dict):
+            continue
+        if ctx_raw is None and src.get("context_tokens") is not None:
+            ctx_raw = src.get("context_tokens")
+        if out_raw is None and src.get("max_output_tokens") is not None:
+            out_raw = src.get("max_output_tokens")
+        if note_raw is None and isinstance(src.get("limits_note"), str) and src.get("limits_note").strip():
+            note_raw = src.get("limits_note").strip()
+    ctx_s = _format_token_limit(ctx_raw)
+    out_s = _format_token_limit(out_raw)
+    if ctx_s and out_s:
+        val = f"{ctx_s}/{out_s}"
+    elif ctx_s:
+        val = f"{ctx_s}/没核到"
+    elif out_s:
+        val = f"没核到/{out_s}"
+    else:
+        val = "没核到"
+    if note_raw:
+        return f"上限 {val}({_short_note(note_raw, 24)})"
+    return f"上限 {val}"
+
+
+def _fmt_usd(val):
+    return f"{float(val):.2f}".rstrip("0").rstrip(".")
+
+
+def _fmt_quota_amount(val, unit="USD"):
+    u = str(unit or "USD").strip()
+    u_low = u.casefold()
+    n = float(val)
+    if abs(n - round(n)) < 1e-9:
+        num_s = f"{int(round(n))}"
+    elif abs(n) >= 10:
+        num_s = f"{n:.1f}".rstrip("0").rstrip(".")
+    else:
+        num_s = f"{n:.2f}".rstrip("0").rstrip(".")
+    if u_low in ("usd", "$", ""):
+        return f"${num_s}"
+    return f"{num_s}{u}"
+
+
+def _get_channel_quotas(models_payload):
+    if not isinstance(models_payload, dict):
+        return {}
+    raw = models_payload.get("channel_quotas")
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, dict):
+            out[k.strip().casefold()] = v
+    return out
+
+
+def _pick_text_note(obj):
+    if not isinstance(obj, dict):
+        return None
+    for k in ("display", "note", "summary", "description", "text", "message"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def _format_channel_quota(q_entry, channel_name=None, include_reset=False):
+    if not isinstance(q_entry, dict):
+        return None
+    shared = str(q_entry.get("shared") or "").strip()
+    label = shared or (f"{channel_name} 额度" if channel_name else "共享额度")
+    rem = q_entry.get("remaining")
+    lim = q_entry.get("limit")
+    unit = q_entry.get("unit")
+    pct = q_entry.get("remaining_pct")
+    if _is_num(rem) and _is_num(lim):
+        amt = f"余{_fmt_quota_amount(rem, unit)}/{_fmt_quota_amount(lim, unit)}"
+        if _is_num(pct):
+            amt += f"({float(pct):.1f}%)"
+        elif float(lim) > 0:
+            amt += f"({(float(rem) / float(lim)) * 100.0:.1f}%)"
+    elif _is_num(rem):
+        amt = f"余{_fmt_quota_amount(rem, unit)}"
+    else:
+        txt = _pick_text_note(q_entry)
+        return txt if txt else None
+    reset_at = str(q_entry.get("reset_at") or "").strip()
+    reset_part = f"，重置 {reset_at}" if (include_reset and reset_at) else ""
+    return f"{label}: {amt}{reset_part}"
+
+
+def _model_quota_suffix(model_entry, perf_entry=None, channel_quotas=None):
+    if channel_quotas and isinstance(model_entry, dict):
+        mid = str(model_entry.get("id") or "").strip()
+        if "/" in mid:
+            ch_name = mid.split("/", 1)[0]
+            q_hit = channel_quotas.get(ch_name.casefold())
+            if q_hit is not None:
+                txt = _format_channel_quota(q_hit, channel_name=ch_name, include_reset=False)
+                if txt:
+                    return txt
+    for src in (model_entry, perf_entry):
+        if not isinstance(src, dict):
+            continue
+        q = src.get("quota")
+        if not isinstance(q, dict):
+            continue
+        rem = q.get("remaining_usd")
+        lim = q.get("limit_usd")
+        if _is_num(rem) and _is_num(lim):
+            return f"今日余 ${_fmt_usd(rem)}/${_fmt_usd(lim)}"
+        if _is_num(q.get("remaining")) and _is_num(q.get("limit")):
+            unit = q.get("unit")
+            return f"今日余 {_fmt_quota_amount(q[remaining], unit)}/{_fmt_quota_amount(q[limit], unit)}"
+    return None
+
+
+def _resolve_single_harness_quota(q_obj, channel_quotas=None):
+    if isinstance(q_obj, str):
+        return q_obj.strip() or None
+    if not isinstance(q_obj, dict):
+        return None
+    ch = q_obj.get("channel")
+    if isinstance(ch, str) and ch.strip():
+        ch_name = ch.strip()
+        q_hit = (channel_quotas or {}).get(ch_name.casefold())
+        if q_hit is not None:
+            txt = _format_channel_quota(q_hit, channel_name=ch_name, include_reset=True)
+            if txt:
+                return txt
+        # Channel not tracked in channel_quotas: pass through harness description verbatim
+        return _pick_text_note(q_obj)
+    return _pick_text_note(q_obj)
+
+
+def _format_harness_quota_lines(h, channel_quotas=None, matched_model=None):
+    if not isinstance(h, dict):
+        return []
+    q = h.get("quota")
+    if not isinstance(q, dict):
+        return []
+    # Case 1: direct channel quota reference
+    if isinstance(q.get("channel"), str) and q.get("channel").strip():
+        txt = _resolve_single_harness_quota(q, channel_quotas=channel_quotas)
+        return [f"  额度：{txt}"] if txt else []
+    # Case 2: per-model mapping (either nested under by_model/models or direct model->obj dict)
+    mapping = None
+    for nested_key in ("by_model", "models"):
+        if isinstance(q.get(nested_key), dict):
+            mapping = q.get(nested_key)
+            break
+    if mapping is None:
+        meta_keys = {"channel", "display", "note", "summary", "description", "text", "message", "status"}
+        if any(k not in meta_keys and isinstance(v, (dict, str)) for k, v in q.items()):
+            mapping = {k: v for k, v in q.items() if k not in meta_keys and isinstance(v, (dict, str))}
+    if mapping is not None:
+        if matched_model is not None:
+            m_name = str(matched_model.get("model") or "").strip()
+            m_norm = normalize(m_name)
+            hit_val = None
+            for mk, mv in mapping.items():
+                if normalize(mk) == m_norm:
+                    hit_val = mv
+                    break
+            if hit_val is None:
+                return []
+            txt = _resolve_single_harness_quota(hit_val, channel_quotas=channel_quotas)
+            return [f"  额度：{txt}"] if txt else []
+        out = []
+        for mk, mv in mapping.items():
+            txt = _resolve_single_harness_quota(mv, channel_quotas=channel_quotas)
+            if txt:
+                out.append(f"  额度（{mk}）：{txt}")
+        return out
+    # Case 3: plain harness quota description
+    txt = _pick_text_note(q)
+    return [f"  额度：{txt}"] if txt else []
+
+
 def _format_pricing(perf_entry, model_entry=None):
-    pricing = perf_entry.get("pricing") if isinstance(perf_entry, dict) else None
-    if isinstance(pricing, dict):
+    # Priority 1: explicit human-readable pricing.display
+    for src in (perf_entry, model_entry):
+        if not isinstance(src, dict):
+            continue
+        pricing = src.get("pricing")
+        if isinstance(pricing, dict):
+            disp = pricing.get("display")
+            if isinstance(disp, str) and disp.strip():
+                return disp.strip()
+    # Priority 2: structured flags / numeric fields
+    for src in (perf_entry, model_entry):
+        if not isinstance(src, dict):
+            continue
+        pricing = src.get("pricing")
+        if not isinstance(pricing, dict):
+            continue
         p_status = str(pricing.get("status") or "").strip().casefold()
         if pricing.get("verified") is False or p_status in ("unverified", "unknown"):
-            return "单价未核验"
+            return "单价 没核到"
         if (
             pricing.get("free") is True
             or pricing.get("is_free") is True
@@ -846,16 +1062,16 @@ def _format_pricing(perf_entry, model_entry=None):
             if cur:
                 return f"{price_txt} {cur}"
             return price_txt
-        return "单价未核验"
+        return "单价 没核到"
     for src in (perf_entry, model_entry):
         if isinstance(src, dict):
             policy = src.get("usage_policy")
             if isinstance(policy, dict) and str(policy.get("billing") or "").strip().casefold() == "free":
                 return "免费"
-    return "单价未核验"
+    return "单价 没核到"
 
 
-def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None, window="24h"):
+def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None, window="24h", channel_quotas=None):
     if not isinstance(perf_entry, dict):
         return None
     summary = perf_entry.get("summary") if isinstance(perf_entry.get("summary"), dict) else None
@@ -875,50 +1091,65 @@ def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None
     else:
         bucket = summary
 
-    bits = []
     sample_n = None
-    if isinstance(bucket, dict):
-        raw_n = bucket.get("sample_count")
-        if _is_num(raw_n):
-            sample_n = int(raw_n)
-        err_rate = bucket.get("error_rate")
-        succ_n = bucket.get("success_count")
-        if _is_num(err_rate):
-            bits.append(f"成功率{(1.0 - float(err_rate)) * 100.0:.1f}%")
-        elif _is_num(succ_n) and sample_n is not None and sample_n > 0:
-            bits.append(f"成功率{(float(succ_n) / float(sample_n)) * 100.0:.1f}%")
-        ttft = bucket.get("ttft_p50_ms")
-        if _is_num(ttft):
-            bits.append(f"首字{int(round(float(ttft)))}ms")
-        tps = bucket.get("tps_p50")
-        if _is_num(tps):
-            bits.append(f"速度{float(tps):.1f}tok/s")
-        cache_ratio = bucket.get("cache_read_ratio")
-        if _is_num(cache_ratio):
-            bits.append(f"缓存{float(cache_ratio) * 100.0:.1f}%")
+    if isinstance(bucket, dict) and _is_num(bucket.get("sample_count")):
+        sample_n = int(bucket["sample_count"])
 
-    price_txt = _format_pricing(perf_entry, model_entry=model_entry)
-    if price_txt:
-        bits.append(price_txt)
+    bits = [_format_limits(model_entry, perf_entry=perf_entry)]
 
+    err_rate = bucket.get("error_rate") if isinstance(bucket, dict) else None
+    succ_n = bucket.get("success_count") if isinstance(bucket, dict) else None
+    if _is_num(err_rate):
+        bits.append(f"成功率{(1.0 - float(err_rate)) * 100.0:.1f}%")
+    elif _is_num(succ_n) and sample_n is not None and sample_n > 0:
+        bits.append(f"成功率{(float(succ_n) / float(sample_n)) * 100.0:.1f}%")
+    else:
+        bits.append("成功率 没核到")
+
+    ttft = bucket.get("ttft_p50_ms") if isinstance(bucket, dict) else None
+    if _is_num(ttft):
+        bits.append(f"首字{int(round(float(ttft)))}ms")
+    else:
+        bits.append("首字 没核到")
+
+    tps = bucket.get("tps_p50") if isinstance(bucket, dict) else None
+    if _is_num(tps):
+        bits.append(f"速度{float(tps):.1f}tok/s")
+    else:
+        bits.append("速度 没核到")
+
+    cache_ratio = bucket.get("cache_read_ratio") if isinstance(bucket, dict) else None
+    if _is_num(cache_ratio):
+        bits.append(f"缓存{float(cache_ratio) * 100.0:.1f}%")
+    else:
+        bits.append("缓存 没核到")
+
+    bits.append(_format_pricing(perf_entry, model_entry=model_entry))
+
+    win = str(perf_entry.get("window") or window or "24h").strip() or "24h"
     if sample_n is not None:
-        bits.append(f"样本{sample_n}(样本少)" if sample_n < _PERF_MIN_SAMPLES else f"样本{sample_n}")
-    if isinstance(bucket, dict):
-        in_p50 = bucket.get("input_tokens_p50")
-        if _is_num(in_p50):
-            bits.append(f"输入中位{int(round(float(in_p50)))}tok")
+        bits.append(f"样本{sample_n}({win})(样本少)" if sample_n < _PERF_MIN_SAMPLES else f"样本{sample_n}({win})")
+    else:
+        bits.append(f"样本 没核到({win})")
+
     if mixed:
         bits.append("各种用法混在一起")
-    if not bits:
-        return None
-    win = str(perf_entry.get("window") or window or "24h").strip() or "24h"
-    return f"  实测({win}): " + " | ".join(bits)
+
+    quota_txt = _model_quota_suffix(model_entry, perf_entry=perf_entry, channel_quotas=channel_quotas)
+    if quota_txt:
+        bits.append(quota_txt)
+
+    line = f"  实测({win}): " + " | ".join(bits)
+    mf = perf_entry.get("metrics_from")
+    if isinstance(mf, str) and mf.strip():
+        line += f"（统计来源: {mf.strip()}）"
+    return line
 
 
 def _format_model_line(entry):
     mid = str(entry.get("id") or "")
     st = str(entry.get("status") or "unknown").strip().casefold()
-    st_label = _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试")
+    st_label = _MODEL_STATUS_LABELS.get(st, st or "近 1 小时无实测，可以试")
     use = _model_use(entry)
     use_label = _USE_LABELS[use]
     if use == "not_allowed":
@@ -939,7 +1170,7 @@ def _format_model_line(entry):
     return " | ".join(bits)
 
 
-def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts, perf_index=None):
+def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts, perf_index=None, channel_quotas=None):
     gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
     fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
     eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
@@ -973,6 +1204,7 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
             p_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=matched_model)
             if p_line:
                 lines.append(p_line)
+        lines.extend(_format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=matched_model))
     else:
         listed = h.get("models") or []
         if listed:
@@ -985,6 +1217,7 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
             if m_parts:
                 lines.append("  模型：" + ", ".join(m_parts))
         lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+        lines.extend(_format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=None))
 
     launch = h.get("launch")
     if isinstance(launch, dict):
@@ -1017,7 +1250,7 @@ def _sort_harnesses_by_availability(harnesses, harnesses_payload, routes_mod, no
     return [h for _, h in ranked]
 
 
-def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None, perf_index=None):
+def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None, perf_index=None, channel_quotas=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"指定机器：{target_host}"]
     for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
@@ -1029,7 +1262,7 @@ def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, model
         return "\n".join(lines)
     if matched_entries is not None:
         for h, m_entry, _ in matched_entries:
-            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index))
+            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas))
         return "\n".join(lines)
     all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
     host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
@@ -1039,7 +1272,7 @@ def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, model
         lines.append(f"  （{target_host} 暂无宿主记录；已知机器：{known_txt}）")
         return "\n".join(lines)
     for h in _sort_harnesses_by_availability(host_h, harnesses_payload, routes_mod, now_ts):
-        lines.extend(_format_harness_block(h, None, harnesses_payload, routes_mod, now_ts))
+        lines.extend(_format_harness_block(h, None, harnesses_payload, routes_mod, now_ts, channel_quotas=channel_quotas))
     return "\n".join(lines)
 
 
@@ -1128,7 +1361,7 @@ def _render_overview(target_host, host_is_explicit, models_payload, models_meta,
                 degraded_items.append(tag)
         retired_n = len(models_payload.get("retired") or [])
         lines.append(
-            f"  状态：ok={counts['ok']} / degraded={counts['degraded']} / down={counts['down']} / 近期没用过(可试)={counts['unknown']}"
+            f"  状态：ok={counts['ok']} / degraded={counts['degraded']} / down={counts['down']} / 近1h无实测(可试)={counts['unknown']}"
             f" | 不用先问ok={len(direct_ok)} | 须先问ok={ask_ok} | 禁直调={ban_count} | 已下线={retired_n}"
         )
         if direct_ok:
@@ -1182,7 +1415,7 @@ def _collapse_cpa_candidates(candidates):
     return reps
 
 
-def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_index=None):
+def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_index=None, channel_quotas=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"用途：{_PURPOSE_LABELS[purpose]}（{'指定机器' if host_is_explicit else '当前机器'}：{target_host}）"]
     for b in (_source_banner("模型状态", models_meta), _source_banner("宿主状态", harnesses_meta)):
@@ -1216,12 +1449,17 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
             st = str(m.get("status") or "unknown").strip().casefold()
             if st not in _STATUS_RANK:
                 st = "unknown"
-            st_label = _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试")
+            st_label = _MODEL_STATUS_LABELS.get(st, st or "近 1 小时无实测，可以试")
             conc = f" 并发{m['suggested_concurrency']}" if m.get("suggested_concurrency") is not None else ""
             item_line = f"- {mid} [{st_label}]{conc} `{_model_bare_cmd(m)}`"
             perf_entry = _lookup_performance(perf_index, mid)
-            perf_line = _format_performance_line(perf_entry, preferred_use="batch", model_entry=m)
-            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line}
+            perf_line = _format_performance_line(perf_entry, preferred_use="batch", model_entry=m, channel_quotas=channel_quotas)
+            extra_lines = []
+            if not perf_line:
+                q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
+                if q_txt:
+                    extra_lines.append(f"  额度：{q_txt}")
+            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line, "extra_lines": extra_lines}
             if use == "direct":
                 direct_cpa.append(cand)
             else:
@@ -1276,7 +1514,8 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 m_name = m.get("model")
                 perf_entry = _lookup_performance(perf_index, f"{hid}:{m_name}", m_name)
                 perf_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=m)
-                cand = {"id": f"{hid}:{m_name}", "rank": st_rank, "kind_rank": 0, "line": h_line, "perf_line": perf_line}
+                extra_lines = _format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=m)
+                cand = {"id": f"{hid}:{m_name}", "rank": st_rank, "kind_rank": 0, "line": h_line, "perf_line": perf_line, "extra_lines": extra_lines}
                 if use == "direct":
                     direct_harness.append(cand)
                 else:
@@ -1297,6 +1536,8 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
             out.append(c["line"])
             if c.get("perf_line"):
                 out.append(c["perf_line"])
+            for ex in c.get("extra_lines") or ():
+                out.append(ex)
         if len(items) > limit:
             out.append(f"- ...另 {len(items) - limit} 项")
         return out
@@ -1465,6 +1706,7 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
 def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_payload=None):
 
     perf_index = _build_performance_index(perf_payload)
+    channel_quotas = _get_channel_quotas(models_payload)
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     target_host, effective_query, host_is_explicit, host_from_text = _prepare_host_and_query(
         name, host, harnesses_payload, host_aliases
@@ -1488,7 +1730,8 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
     # Explicit host-only or host + all query (e.g. "docker3", "docker3 all", "all docker3", "--host docker3 all")
     if host_is_explicit and normalize(effective_query) in _HOST_ALL_QUERIES:
         return _render_host_harnesses(
-            target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts
+            target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts,
+            channel_quotas=channel_quotas,
         ), 0
 
     # Priority 2: exact ID / alias / harness-model / family match across both endpoints
@@ -1500,7 +1743,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
         if multi_hits:
             return _render_host_harnesses(
                 target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts,
-                matched_entries=multi_hits, perf_index=perf_index,
+                matched_entries=multi_hits, perf_index=perf_index, channel_quotas=channel_quotas,
             ), 0
     matched_by_harness_name = any(by_h for _, _, by_h in harness_hits)
     model_hits = _match_model_entries(effective_query, models_payload)
@@ -1532,16 +1775,22 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
             if is_claude_native:
                 lines.append(f"- {_CLAUDE_NATIVE_NOTE}")
             for h, m_entry, _ in harness_hits:
-                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index))
+                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas))
         if model_hits:
             lines.append("【直接调 API / 模型（CPA 8317）】")
             for m in model_hits:
                 lines.append(_format_model_line(m))
-                if _model_use(m) != "not_allowed" and perf_index:
-                    perf_entry = _lookup_performance(perf_index, m.get("id"))
-                    p_line = _format_performance_line(perf_entry, preferred_use="batch", model_entry=m)
+                if _model_use(m) != "not_allowed":
+                    perf_entry = _lookup_performance(perf_index, m.get("id")) if perf_index else None
+                    p_line = _format_performance_line(
+                        perf_entry, preferred_use="batch", model_entry=m, channel_quotas=channel_quotas
+                    )
                     if p_line:
                         lines.append(p_line)
+                    else:
+                        q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
+                        if q_txt:
+                            lines.append(f"  额度：{q_txt}")
         return "\n".join(lines), 0
 
     # Priority 3: dynamic purpose match
@@ -1553,7 +1802,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
     if purpose is not None:
         return _render_purpose(
             purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts,
-            perf_index=perf_index,
+            perf_index=perf_index, channel_quotas=channel_quotas,
         ), 0
 
     # Priority 4: fuzzy top-5 suggestions
@@ -1698,7 +1947,7 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
             "kind": "tool" if kind == "tool" else "model",
             "model": m.get("id"),
             "state": m_state,
-            "status_label": _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试"),
+            "status_label": _MODEL_STATUS_LABELS.get(st, st or "近 1 小时无实测，可以试"),
             "use": use,
             "ask_first": use != "direct",
             "api_id": "tool" if kind == "tool" else "cpa",

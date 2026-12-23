@@ -844,35 +844,251 @@ class DualEndpointQueryTests(unittest.TestCase):
             ],
         }
 
-        # Direct CPA model uses by_use["batch"] and formatted paid pricing
+        # Direct CPA model uses by_use["batch"], aligned field order, no input_tokens_p50, and formatted paid pricing
         p_cpa = self.run_cli("ask", "--", "demo/gpt-6-luna")
         self.assertEqual(p_cpa.returncode, 0, p_cpa.stderr)
-        self.assertIn("实测(24h):", p_cpa.stdout)
-        self.assertIn("成功率96.0%", p_cpa.stdout)
-        self.assertIn("首字1200ms", p_cpa.stdout)
-        self.assertIn("速度180.5tok/s", p_cpa.stdout)
-        self.assertIn("缓存85.0%", p_cpa.stdout)
-        self.assertIn("入0.5/出2/缓读0.1/缓写0.625 USD/1m", p_cpa.stdout)
-        self.assertIn("样本25", p_cpa.stdout)
-        self.assertIn("输入中位1500tok", p_cpa.stdout)
+        self.assertIn(
+            "实测(24h): 上限 没核到 | 成功率96.0% | 首字1200ms | 速度180.5tok/s | 缓存85.0% | 入0.5/出2/缓读0.1/缓写0.625 USD/1m | 样本25(24h)",
+            p_cpa.stdout,
+        )
+        self.assertNotIn("输入中位", p_cpa.stdout)
         self.assertNotIn("各种用法混在一起", p_cpa.stdout)
 
-        # Low batch sample (<10) falls back to summary + "各种用法混在一起" + "样本少" + "免费" + omits null cache
+        # Low batch sample (<20) falls back to summary + "各种用法混在一起" + "样本少" + "免费" + explicit "缓存 没核到"
         p_fb = self.run_cli("ask", "--", "yf/deepseek-flash")
         self.assertEqual(p_fb.returncode, 0, p_fb.stderr)
+        self.assertIn("上限 没核到", p_fb.stdout)
         self.assertIn("成功率87.5%", p_fb.stdout)
+        self.assertIn("缓存 没核到", p_fb.stdout)
         self.assertIn("免费", p_fb.stdout)
-        self.assertIn("样本8(样本少)", p_fb.stdout)
+        self.assertIn("样本8(24h)(样本少)", p_fb.stdout)
         self.assertIn("各种用法混在一起", p_fb.stdout)
-        self.assertNotIn("缓存", p_fb.stdout)
+        self.assertNotIn("输入中位", p_fb.stdout)
 
-        # Native harness candidate uses by_use["session"] and unverified pricing label
+        # Native harness candidate with session sample 15 (<20) falls back to summary and marks missing fields as "没核到"
         p_h = self.run_cli("ask", "--", "luna")
         self.assertEqual(p_h.returncode, 0, p_h.stderr)
-        self.assertIn("成功率100.0%", p_h.stdout)
-        self.assertIn("首字750ms", p_h.stdout)
-        self.assertIn("单价未核验", p_h.stdout)
-        self.assertIn("样本15", p_h.stdout)
+        self.assertIn("成功率95.0%", p_h.stdout)
+        self.assertIn("首字1000ms", p_h.stdout)
+        self.assertIn("速度 没核到", p_h.stdout)
+        self.assertIn("缓存 没核到", p_h.stdout)
+        self.assertIn("单价 没核到", p_h.stdout)
+        self.assertIn("样本40(24h)", p_h.stdout)
+        self.assertIn("各种用法混在一起", p_h.stdout)
+
+
+    def test_aligned_perf_line_limits_display_quota_and_channel_quotas(self):
+        aq = _load("aq_aligned_check", HERE / "agents-query.py")
+        for raw, expected in (
+            (1048576, "1M"),
+            (1000000, "1M"),
+            (262144, "256K"),
+            (131072, "128K"),
+            (128000, "128K"),
+            (65536, "64K"),
+            (32000, "32K"),
+            (None, None),
+            (0, None),
+        ):
+            self.assertEqual(aq._format_token_limit(raw), expected)
+
+        channel_quotas = {
+            "demo-channel": {
+                "limit": 300,
+                "used": 96.64,
+                "remaining": 203.36,
+                "unit": "USD",
+                "remaining_pct": 67.8,
+                "window": "1d",
+                "reset_at": "2026-12-24T00:00:00+08:00",
+                "shared": "demo-channel 整组共用",
+            }
+        }
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "channel_quotas": channel_quotas,
+            "data": [
+                {
+                    "id": "demo-free/flash-a",
+                    "kind": "model",
+                    "status": "ok",
+                    "context_tokens": 131072,
+                    "max_output_tokens": 65536,
+                    "usage_policy": {"use": "direct", "billing": "free"},
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "demo-channel/alpha-1",
+                    "kind": "model",
+                    "status": "ok",
+                    "context_tokens": 400000,
+                    "max_output_tokens": 128000,
+                    "limits_note": "通道可能更短",
+                    "usage_policy": {"use": "ask_first", "billing": "paid"},
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "demo-alt/beta-1",
+                    "kind": "model",
+                    "status": "ok",
+                    "context_tokens": 1048576,
+                    "max_output_tokens": None,
+                    "quota": {"remaining_usd": 120, "limit_usd": 300},
+                    "usage_policy": {"use": "ask_first", "billing": "paid"},
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "demo-router/gamma-1",
+                    "kind": "model",
+                    "status": "unknown",
+                    "context_tokens": None,
+                    "max_output_tokens": None,
+                    "usage_policy": {"use": "ask_first", "billing": "paid"},
+                    "endpoints": ["chat"],
+                },
+            ],
+            "retired": [],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 5400,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/client-shared",
+                    "host": "host-a",
+                    "harness": "client-shared",
+                    "installed": True,
+                    "status": "ok",
+                    "checked_at": _iso_offset(-20),
+                    "login_status": "logged_in",
+                    "quota": {"channel": "demo-channel"},
+                    "models": [{"model": "alpha-1", "use": "direct"}],
+                },
+                {
+                    "id": "host-a/client-map",
+                    "host": "host-a",
+                    "harness": "client-map",
+                    "installed": True,
+                    "status": "ok",
+                    "checked_at": _iso_offset(-20),
+                    "login_status": "logged_in",
+                    "quota": {
+                        "alpha-1": {"channel": "demo-channel"},
+                        "beta-1": {"channel": "other-free", "note": "免费无额度限制"},
+                        "gamma-1": {"channel": "other-empty"},
+                    },
+                    "models": [
+                        {"model": "alpha-1", "use": "direct"},
+                        {"model": "beta-1", "use": "ask_first"},
+                        {"model": "gamma-1", "use": "ask_first"},
+                    ],
+                },
+            ],
+            "retired": [],
+        }
+        self.mock.performance_status = 200
+        self.mock.performance_payload = {
+            "window": "24h",
+            "data": [
+                {
+                    "id": "demo-free/flash-a",
+                    "pricing": {"display": "免费"},
+                    "summary": {
+                        "sample_count": 412,
+                        "error_rate": 0.008,
+                        "ttft_p50_ms": 420,
+                        "tps_p50": 95.3,
+                        "cache_read_ratio": 0.61,
+                        "input_tokens_p50": 2048,
+                    },
+                },
+                {
+                    "id": "demo-channel/alpha-1",
+                    "metrics_from": "demo-channel",
+                    "pricing": {"display": "每天 $300 共享额度，不按 token 单独计价", "verified": False},
+                    "summary": {
+                        "sample_count": 320,
+                        "error_rate": 0.02,
+                        "ttft_p50_ms": 880,
+                        "tps_p50": 142.5,
+                        "cache_read_ratio": 0.784,
+                    },
+                },
+                {
+                    "id": "demo-alt/beta-1",
+                    "pricing": {"display": None, "currency": "USD", "unit": "per_1m", "input": 8, "output": 40, "verified": True},
+                    "summary": {
+                        "sample_count": 12,
+                        "success_count": 11,
+                        "ttft_p50_ms": 1500,
+                        "tps_p50": None,
+                        "cache_read_ratio": None,
+                    },
+                },
+                {
+                    "id": "demo-router/gamma-1",
+                    "pricing": {"display": "按实际走到的通道算", "verified": False},
+                    "summary": None,
+                },
+            ],
+        }
+
+        p1 = self.run_cli("ask", "--", "demo-free/flash-a")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        self.assertIn(
+            "实测(24h): 上限 128K/64K | 成功率99.2% | 首字420ms | 速度95.3tok/s | 缓存61.0% | 免费 | 样本412(24h)",
+            p1.stdout,
+        )
+        self.assertNotIn("输入中位", p1.stdout)
+
+        p2 = self.run_cli("ask", "--", "demo-channel/alpha-1")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn(
+            "实测(24h): 上限 400K/128K(通道可能更短) | 成功率98.0% | 首字880ms | 速度142.5tok/s | 缓存78.4% | 每天 $300 共享额度，不按 token 单独计价 | 样本320(24h) | demo-channel 整组共用: 余$203.4/$300(67.8%)（统计来源: demo-channel）",
+            p2.stdout,
+        )
+
+        p3 = self.run_cli("ask", "--", "demo-alt/beta-1")
+        self.assertEqual(p3.returncode, 0, p3.stderr)
+        self.assertIn(
+            "实测(24h): 上限 1M/没核到 | 成功率91.7% | 首字1500ms | 速度 没核到 | 缓存 没核到 | 入8/出40 USD/1m | 样本12(24h)(样本少) | 今日余 $120/$300",
+            p3.stdout,
+        )
+
+        p4 = self.run_cli("ask", "--", "demo-router/gamma-1")
+        self.assertEqual(p4.returncode, 0, p4.stderr)
+        self.assertIn("近 1 小时无实测，可以试", p4.stdout)
+        self.assertIn(
+            "实测(24h): 上限 没核到 | 成功率 没核到 | 首字 没核到 | 速度 没核到 | 缓存 没核到 | 按实际走到的通道算 | 样本 没核到(24h)",
+            p4.stdout,
+        )
+
+        # Harness quota linkage (single channel ref)
+        ph1 = self.run_cli("ask", "--host", "host-a", "--", "client-shared")
+        self.assertEqual(ph1.returncode, 0, ph1.stderr)
+        self.assertIn("额度：demo-channel 整组共用: 余$203.4/$300(67.8%)，重置 2026-12-24T00:00:00+08:00", ph1.stdout)
+
+        # Harness quota linkage (per-model dict + free passthrough + no fabricated "没有额度")
+        ph2 = self.run_cli("ask", "--host", "host-a", "--", "client-map")
+        self.assertEqual(ph2.returncode, 0, ph2.stderr)
+        self.assertIn("额度（alpha-1）：demo-channel 整组共用: 余$203.4/$300(67.8%)，重置 2026-12-24T00:00:00+08:00", ph2.stdout)
+        self.assertIn("额度（beta-1）：免费无额度限制", ph2.stdout)
+        self.assertNotIn("gamma-1", ph2.stdout.split("额度（alpha-1）")[1])
+        self.assertNotIn("没有额度", ph2.stdout)
+
+        # Performance 400 with empty cache still shows standalone channel_quotas line for direct model
+        perf_cache = self.cache_dir / "performance.json"
+        if perf_cache.exists():
+            perf_cache.unlink()
+        self.mock.performance_status = 400
+        p2_400 = self.run_cli("ask", "--", "demo-channel/alpha-1")
+        self.assertEqual(p2_400.returncode, 0, p2_400.stderr)
+        self.assertNotIn("实测(", p2_400.stdout)
+        self.assertIn("额度：demo-channel 整组共用: 余$203.4/$300(67.8%)", p2_400.stdout)
 
     def test_mcp_agents_ask_supports_optional_host_and_validation(self):
         mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
@@ -1131,22 +1347,22 @@ class DualEndpointQueryTests(unittest.TestCase):
         # 2. CPA unknown wording vs harness unknown/unmonitored wording
         p_ov = self.run_cli("ask", "--", "现在哪些能用")
         self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
-        self.assertIn("近期没用过(可试)=10", p_ov.stdout)
+        self.assertIn("近1h无实测(可试)=10", p_ov.stdout)
         self.assertIn("wsl/claude：不知道现在能不能用（该机未监控；可以试一次，试成之前不要说能用）", p_ov.stdout)
         self.assertIn("未监控", p_ov.stdout)
 
         p_op = self.run_cli("ask", "--", "yf/claude-opus-5-6")
         self.assertEqual(p_op.returncode, 0, p_op.stderr)
-        self.assertIn("近期没用过，可以试", p_op.stdout)
+        self.assertIn("近 1 小时无实测，可以试", p_op.stdout)
         self.assertNotIn("[未知 |", p_op.stdout)
 
         # 3. Latest semantic version wins (5-6 over 5-5, 5, 4-8, 4-6, 4-5-20251101, 4-20250514, 4-1-20250805)
         #    AND unknown beats degraded (sonnet 4-6 unknown beats sonnet 5 degraded)
         p_sr = self.run_cli("ask", "--", "强模型 复核")
         self.assertEqual(p_sr.returncode, 0, p_sr.stderr)
-        self.assertIn("yf/claude-opus-5-6 [近期没用过，可以试]", p_sr.stdout)
+        self.assertIn("yf/claude-opus-5-6 [近 1 小时无实测，可以试]", p_sr.stdout)
         self.assertIn("+7同系列", p_sr.stdout)
-        self.assertIn("yf/claude-sonnet-4-6 [近期没用过，可以试]", p_sr.stdout)
+        self.assertIn("yf/claude-sonnet-4-6 [近 1 小时无实测，可以试]", p_sr.stdout)
         self.assertNotIn("yf/claude-sonnet-5 ", p_sr.stdout)
         # not_allowed API entry MUST NOT appear under direct or ask_first in purpose queries
         self.assertNotIn("ag/gemini-helium-high", p_sr.stdout)
