@@ -320,6 +320,44 @@ class CredentialsFileTests(RouteTestCase):
         self.put(stable, 'OPENAI_LOCAL_8317_TOKEN=new\n')
         self.assertEqual(routes.credentials_file(str(self.root / 'plugin')), str(stable))
 
+    def test_has_gateway_credentials_env_file_and_negative_cases(self):
+        plugin = str(self.root / 'plugin')
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
+        # Whitespace-only env var is treated as missing
+        os.environ['OPENAI_LOCAL_8317_TOKEN'] = '   '
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
+        # Non-empty env var returns True
+        os.environ['OPENAI_LOCAL_8317_TOKEN'] = 'dummy-tok-123'
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), True)
+        del os.environ['OPENAI_LOCAL_8317_TOKEN']
+
+        # File with unrelated var or empty/whitespace value returns False
+        stable = self.home / '.config' / 'agents' / 'credentials.env'
+        self.put(stable, 'OTHER_TOKEN=abc\nOPENAI_LOCAL_8317_TOKEN="   "\n')
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
+        # File with export + quoted value returns True
+        self.put(stable, 'export OPENAI_LOCAL_8317_TOKEN="dummy-file-tok"\n')
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), True)
+
+        # Explicit unreadable/directory AGENTS_CREDENTIALS_FILE returns False
+        bad_dir = self.root / 'creds_dir'
+        bad_dir.mkdir()
+        os.environ['AGENTS_CREDENTIALS_FILE'] = str(bad_dir)
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
+        # Non-UTF-8 unreadable content returns False
+        bad_bin = self.root / 'creds_bin.env'
+        bad_bin.write_bytes(b'\xff\xfe\x00')
+        os.environ['AGENTS_CREDENTIALS_FILE'] = str(bad_bin)
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
+        # Non-existent explicit file returns False
+        os.environ['AGENTS_CREDENTIALS_FILE'] = str(self.root / 'missing.env')
+        self.assertIs(routes.has_gateway_credentials(local_dir=plugin), False)
+
 
 
 

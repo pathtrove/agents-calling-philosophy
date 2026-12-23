@@ -1,5 +1,74 @@
 # Changelog
 
+## v0.4.1 (2026-12-23)
+
+### 主要变更
+
+- **CLI / MCP 入口拦截与严格溯源审批（Commit 1 & 3，`docs#665`、`docs#678`、`#10`、`#13`）**：
+  - 覆盖 Claude Code `Bash` 与远端桥接 MCP `bash`、以及 AGY `run_command` / `call_mcp_tool`（远端桥接 `bash`）。
+  - 严格结构化人类溯源校验：仅认可 `origin.kind == "human"`、`queued_command` 与 `AskUserQuestion`（含选项）；剥离 `<pasted_content>` 粘贴块；AGY 侧要求 `USER_INPUT` + `USER_EXPLICIT` 且核对 `history.jsonl`；本会话中枢入站飞书回复经 `comm-hub` `node.db` 核验。
+  - **由 `jev` 判定“是否明确同意”**：移除关键词/否定/拆句规则，按定稿 `judge_ref.py` 接入独立函数 `judge_approval_with_jev(turns, target_model, ...)`——固定使用 `d3-ultra`（四问提示语与 `0.6` 阈值针对该模型校准；若 `d3-ultra` 返回 400/404/502/超时/缺凭据/响应异常则一律按 `jev` 不通走兜底），直接以结构化 JSON 列表（`说话人`/`内容`）一次请求 `POST <CPA_BASE>/tool/jev/systemone` 同时问 `d`/`a`/`y`/`r` 四题（阈值 `0.6`，判定 `(d >= 0.6 or (a >= 0.6 and y >= 0.6)) and r < 0.6`；任一问项缺失或非数值均按 `jev` 不通走兜底）。窗口取 24h 内第一次提及目标模型的事件起至最后一条已核验人类发言（首条为用户发言时连带紧邻前一条助手发言；每次用户回复前的连续助手发言仅保留最后一段且完整不截断；总长上限 `MAX_JEV_STATE_CHARS = 24000`，对应 `jev` 32k token 窗口，超长从最早 turn 逐条丢弃）。整句精确匹配「同意用 `<模型名>`」无论 `jev` 通不通均无条件放行；`jev` 不通时另放行整句「用 `<模型名>`」，其余拒绝并提示。`llm-call.py --user-approval` 与 hook 共用同一判定与兜底；拒绝文案不再写死具体免问模型，统一引导先查 `agents_ask`。
+  - **跨机编码脚本传输、变量展开、`xargs` 拆包与零联网快路径**：覆盖 `$(base64 -w0 /tmp/f.sh)` / 反引号 / `$(cat /tmp/f.sh)` / `$(</tmp/f.sh)` / `base64 -w 0 ... | tr -d '\n'` / `printf '%s' "$B" | base64 -d | sh` / `tar czf - | base64` / `gzip -c | base64` / `scp|rsync|wsl-cp` + `ssh` / `ssh 'cat > run.sh && bash run.sh'`（含 stdin heredoc 及 `base64 -d > run.sh && bash run.sh`）；展开同命令简单变量赋值与 `for` 循环；命令行上算不出来的变量模型名（含 `xargs -I{}` 占位符）直接拒绝；`xargs` 拆出目标命令继续核验；静态解析阶段零联网（未发现实际 CLI/模型调用前不查 `/tools-status`）；修复写文档 heredoc 内反引号、`command -v`/`type`/`which`/`whereis`/`hash`、带前置选项的管理子命令及 `bash -n` 语法检查等误拦；脱敏审计日志统一调用共享 `detect_local_host()` 归一化主机名（不记录原始命令或密钥）。
+  - 落实 `#10` 第 3 条（拒绝高价子代理后，省略 `model` 回退默认高价模型仍被拦；普通 `haiku` 派发与普通命令不调 `jev`）。
+- **缺失网关凭据提示、`--out /dev/stdout` 管道修复与展示微调（Commit 2，`docs#675`、`#14`、`docs#617`、`docs#665`）**：
+  - `routes.py` 新增 `has_gateway_credentials`（不返回、不打印密钥值）；`llm-call.py` 与 `tool-call.py` 在缺失网关凭据或凭据文件不可读时直接给出中文提示「这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。」；`agents_ask` / `agents-query.py ask` 在正常回答首行前置该提示（双端都连不上时保持 `BOTH_DOWN_STOP_MSG` 在首句，提示附在末尾）。
+  - 修复 `llm-call.py --out /dev/stdout`（或任意非普通文件）在 `load_done()` 中阻塞挂起的问题（`#14`），普通文件断点续跑保持不变。
+  - 4 项展示微调：`BOTH_DOWN_STOP_MSG` 改为「经网关的模型多半也调不通」；`resolve` 在仅 `/tools-status/models` 不可用且无缓存时于 `stderr` 输出 `MODELS_DOWN_STOP_MSG`（保持 `--json` stdout 严格合法 JSON）；总览不可用/降级恢复时间显示为 `(预计恢复 <timestamp>)`；`show harnesses` 在 `stderr` 说明其输出为未经客户端新鲜度与故障规则判定的原始 API JSON（保持 `stdout` 严格合法 JSON）。
+
+- **收口加固（Commit 4，`docs#678`）**：
+  - 补齐 `setsid` 包装器、`<` 输入文件重定向与 `<<<` here-string 送脚本、`(...)` 子 shell 括号 / `{ ...; }` 花括号与 `if`/`then`/`elif`/`else`/`fi`/`while`/`until`/`do`/`done`/`!` 关键字剥离、`python3 - <<'EOF'`（及 stdin）内 `subprocess.run` 检查，并将递归层数上限 `MAX_DEPTH` 由 `4` 上调至 `12`；
+  - 状态表可达时未登记模型一律按 `ask_first` 拦截；状态表不可达时放行已知免问模型（`haiku`/`claude-haiku-*`、`luna`/`gpt-6-luna`/`boyue/gpt-6-luna`、`gemini-helium*`/`ag/gemini-helium*`、`deepseek-flash`/`wb|yf|auto-free|pj-lab/deepseek-flash`），其余未知或高价模型拦截；
+  - 中枢 `node.db` `incoming2` 核验新增 `to_key` 精确会话号匹配（覆盖 Claude Code 主会话、子代理所属主会话、AGY 当前会话），不按 `origin.kind == "peer"` 误拒正常中枢消息；
+  - 修复经 `wsl-shell` 传递并由 `$(cat /tmp/m.json)` 作为普通参数传给 `python3` 时，内含字面反引号的 JSON 数据被误当命令解析的误拦（保持命令位置 `$(cat f.sh)` 仍拦截）；
+  - 审计日志 `ask-first-approvals.jsonl` 在 `jev` 判通过时写入 `jev_model`（`d3-ultra`）与 `jev_scores`（`d`/`a`/`y`/`r`）；
+  - 单测全部接入本地离线 mock（含 `/tool/jev/systemone` 与 `/tools-status/*`），在无网关凭据隔离环境下全量通过。
+
+- **真实命令审计收口修复（Commit 5，`docs#678`）**：
+  - 补齐直接路径执行脚本拦截（`/dir/a.sh`、`sub/a.sh`、`$P/sub/a.sh`、`setsid`/`nohup` 无后缀脚本及 Python shebang），单文件精准读取放开 `/data`、`/shared` 限制并加 `300 KB` 上限、`512` 字节 `\x00` 二进制跳过与 `0.5s` 读超时保护（`os.walk` 目录扫描仍跳过 `/data`、`/shared`）；
+  - 对照真实 `--help` 补齐 `claude`、`codex`、`grok`、`agy` 只读/管理子命令，消除默认高价模型主机上的误拦；
+  - 补齐 `codex exec --profile` / `-p` / `-p<name>` / `-c profile=...`（兼容 `<codex_home>/<profile>.config.toml` 与 `<codex_home>/config.toml` 的 `[profiles.<name>]`，远端/不可读/缺字段/越界一律 `ask_first`），并将 `codex fork` 与 `codex cloud exec`（及未知 `cloud` 子命令）纳入拦截检查；
+  - 宿主模型表未列到时继续查询 `/tools-status/models`（精确 `id` 与非受控前缀别名），修复 `codex exec -m deepseek-flash` / `-m auto-free/deepseek-flash` 误拦，同时保持未登记及受控前缀模型拦截；
+  - 修复 `test_guard_v041.py` 中依赖运行宿主机名的用例，确保跨机器无凭据离线通过。
+
+- **位置参数代换与 `codex` 通道前缀归一化（Commit 6，`docs#678`）**：
+  - 本地脚本调用（`bash`/`sh`/`zsh`/`dash`、`source`/`.`、直接路径执行）收集位置参数构造子 `svars`（清除外层数字键避免误继承），支持 `$1`..`$9`、`${1}`/`${10}`、`${1:-default}`/`${1-default}`（及已定义命名变量的 `${VAR:-default}`/`${VAR-default}`），并在 `_VAR_REF_RE` 中移出 `$[0-9@*]` 与非命名 `${...}` 使缺失位置参数按未登记模型拦截（保留脚本内靠环境变量给的 `$MODEL` 已知限制放行）；
+  - 仅对 `codex` / `codex-api`（含 `-m`、`-c model=`、`--profile`、`resume`/`fork`、`default_model`）在匹配宿主模型表 `entry["models"]` 时去掉 `suige/` 通道前缀再查（不去掉 `fh/`，`fh/` 仍按 `ask_first` 拦截）；`claude`/`agy`/`grok` 与 `llm-call.py` 保持不变。
+
+- **`codex` 前缀收敛、同命令先写后用与 `$(...)` 内嵌 heredoc（Commit 7，`docs#678`）**：
+  - `CODEX_CHANNEL_PREFIXES` 收窄为仅 `suige`（不再剥离 `fh/`）；状态接口不可达时仅对 `codex` / `codex-api` 放行 `suige/gpt-6-luna`（与裸名 `gpt-6-luna` 一致），`fh/gpt-6-luna`、`suige/gpt-6.1-sol` 与 `llm-call.py --model suige/gpt-6-luna` 在线及离线均继续拦截；
+  - 推迟 `$(...)` / 反引号求值至管道执行循环内按顺序进行（单遍展开），确保同命令先写后用（含覆盖盘上既有文件、空文件与多次覆写）始终读取新写入内容，不再误读旧文件；
+  - `_read_dollar_subst` 与 `_eval_subst_output` 支持 `$(...)` 内嵌 heredoc（`cat`/`base64`/`gzip`/`tr`，兼容 `<<'EOF'`/`<<"EOF"`/`<<EOF`/`<<-'EOF'` 与管道写法），正文仅作为数据传递、仅在后续执行时才按命令检查（同时修复含 `'claude|codex|tmux'` 的 `ps | grep` 误拦）。
+
+### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
+
+- 无法在本地读取的远端脚本内容；
+- 用 `sed` 现场拼脚本、把脚本打包后在 shell 函数内调用（普通命令行函数传参无法静态算出模型名时会直接拦截并提示写明模型，不会放行）、整条命令放进变量或数组、`eval`、`find -exec`、`sudo -u`、`tmux new`；
+- 单个本地脚本超过 300 KB 或读取超时（`0.5s`）时默认放行；
+- 未写模型、但通过 `claude --settings` 或 `--agent` 切换了模型；
+- 通过 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 将 `haiku` 替换为高价模型；
+- `uv run python …/llm-call.py`、`python3.12 …/llm-call.py` 等非标准 Python 启动入口；
+- 写好脚本后经 `cp` 或 `mv` 改名再执行；
+- 经自写转发脚本执行远端命令（例如 `/tmp/rs.sh a.sh`、`/tmp/h.sh "echo $B | base64 -d | bash"` 等脚本内再 ssh 远端执行）；
+- 用 `sed` 等原地修改盘上既有脚本后再执行；
+- 本地既有脚本文件内无法静态算出的变量模型名（如磁盘上已存在的 `batch.sh` 内 `codex exec -m "$MODEL"`）默认放行；
+- `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
+- `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；
+- 直接篡改本地 transcript / `history.jsonl` 文件；
+- Codex CLI（已移除 `plugin_hooks`）及 Codex transcript 中人类发言与注入内容的歧义（目前仅 `llm-call.py` 检查 Codex transcript 并排除 `[agentbus]` / `comm` 头）；
+- 跨会话 / 外部 `comm` 审批（`0.4.1` 一律拒绝，待 `comm` 签发卡片包含正文与模型名；同机跨会话读取延后至第二步）；
+- 续接会话（`codex exec resume`、`codex review`、`agy --continue/--conversation`、`claude --resume`）且原始会话记录位于远端或本地不可读时；
+- 不写 `history.jsonl` 的 AGY 非 TUI 远端/hub 输入（fail-closed；需走 `comm-hub` 审批）；
+- `jev` 问项 `r` 会在对话中明确提到「做完了 / 后面自己做」时拦截复用旧批准；若对话里未说明前事已做完，24 小时内的任务切换仍无法由程序自动判定（24 小时仅作过期兜底，新任务仍须重新询问用户）。
+- `tee f.sh <<'EOF' … EOF` 写脚本后再用 `$(cat f.sh)` 或 `$(base64 -w0 f.sh)` 取出来执行（仍按盘上旧文件判）；
+- 脚本内写 `codex exec "$@"` 再经 `ssh` 远端执行（如 `ssh host-a 'bash f.sh -m <model> x'`；本地执行可识别）；
+- 脚本内先 `shift` 再用 `$1` 或直接透传 `"$@"` 时，即使传入免问模型也可能保守拦截；
+
+### 升级与运行影响说明
+
+- **未配置网关凭据的宿主**：无法调用 `jev` 审批判定，仅识别整句「同意用 `<模型名>`」或「用 `<模型名>`」，简短回复（如「可以」「批」）会再次向用户确认。
+- **指向备用通道的 `codex` 配置档**：若本地 `--profile` 配置档指向 `fh/` 等须先询问的备用通道，执行时会按 `ask_first` 拦截并询问；直接显式指定 `-m gpt-6-luna` 或 `suige/gpt-6-luna` 不受影响。
+- **升级与回滚**：`0.4.0` 及更早安装可直接升级至 `0.4.1`；升级与回滚过程中请保留本地凭据目录（credentials），不要覆盖或删除；如需回滚，目标版本为 `v0.4.0`。
+
 ## v0.4.0 (2026-12-22)
 
 ### 主要变更

@@ -50,6 +50,7 @@ import json
 import os
 import random
 import re
+import stat
 import sys
 import threading
 import time
@@ -90,6 +91,20 @@ def _routes():
     spec = importlib.util.spec_from_file_location(
         'agents_routes', os.path.join(os.path.dirname(os.path.realpath(__file__)), 'routes.py'))
     module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _approval_guard():
+    """_approval_guard.py beside this script (loaded by path: callers may run python3 -I)."""
+    import importlib.util
+    mod = sys.modules.get('agents_approval_guard')
+    if mod is not None:
+        return mod
+    spec = importlib.util.spec_from_file_location(
+        'agents_approval_guard', os.path.join(os.path.dirname(os.path.realpath(__file__)), '_approval_guard.py'))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules['agents_approval_guard'] = module
     spec.loader.exec_module(module)
     return module
 
@@ -280,7 +295,8 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             file=sys.stderr,
         )
         sys.exit(2)
-    if not _approval_names_model(approval, model, aliases=aliases):
+    ag = _approval_guard()
+    if not ag.approval_names_model(approval, model, aliases=aliases):
         print(
             '[已拦截] 这句话没有点名 %s（型号名、系列名或登记别名），不算同意；'
             '请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。'
@@ -289,7 +305,46 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             file=sys.stderr,
         )
         sys.exit(2)
-    print('[ask_first 已放行] user-approval: %s' % approval, file=sys.stderr)
+    codex_tid = os.environ.get('CODEX_THREAD_ID', '').strip()
+    if codex_tid:
+        res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases)
+        if not res.approved:
+            print(
+                '[已拦截] Codex 会话记录中未能核验该 --user-approval 原话（原因：%s）；'
+                '请不要伪造或复用过期授权，先停下来重新询问用户。'
+                % res.reason,
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        ag.append_approval_audit(
+            program='llm-call.py',
+            model=model,
+            quote=res.quote,
+            approved_at=res.approved_at,
+            source=res.source,
+            jev_model=res.jev_model,
+            jev_scores=res.jev_scores,
+        )
+    else:
+        res = ag.evaluate_approval_quote_detail(approval, model, target_aliases=aliases)
+        if not res.approved:
+            print(
+                '[已拦截] 未能确认用户明确同意使用 %s（核验结果：%s）。'
+                '请先停下来向用户确认，不要换别的要先问的模型或改用其他命令绕过。'
+                % (model, res.reason),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        ag.append_approval_audit(
+            program='llm-call.py',
+            model=model,
+            quote=res.quote or approval,
+            approved_at=res.approved_at,
+            source=res.source or 'standalone_cli_quote',
+            jev_model=res.jev_model,
+            jev_scores=res.jev_scores,
+        )
+    print('[ask_first 已放行] user-approval: %s' % ag.scrub_secrets(approval), file=sys.stderr)
 
 
 def _is_local_8317_url(url):
@@ -374,7 +429,8 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
             )
 
     if models_payload is None:
-        if should_check_status and is_gated:
+        ag = _approval_guard()
+        if should_check_status and (is_gated or not ag.is_known_direct_fallback_model(m)):
             err = (status_meta or {}).get('error') or '端点不可达'
             print(
                 '[已拦截] 无法读取 /tools-status/models 且无可用缓存（fail-closed，原因：%s）；'
@@ -419,6 +475,9 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
                     _block_ask_first(m, channel_label, '须先问用户的收费/受控通道', user_approval, aliases=matched_aliases)
                     return
                 return
+        elif not (is_gated_prefix or is_gated_api or is_bare_high):
+            _block_ask_first(m, channel_label, '未在 /tools-status/models 登记，须先征得用户同意', user_approval)
+            return
 
     if is_gated_prefix:
         prefix_label = m.split('/', 1)[0] + '/*'
@@ -436,19 +495,27 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
 
 
 def read_credential(path, name):
-    if os.environ.get(name):
-        return os.environ[name]
+    val = os.environ.get(name)
+    if val and val.strip():
+        return val
+    r = _routes()
+    is_gw = (name == r.DEFAULT_CPA_TOKEN_ENV)
     try:
-        for line in open(path, encoding='utf-8'):
-            m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
-            if m and m.group(1) == name:
-                v = m.group(2).strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in '\'"':
-                    v = v[1:-1]
-                if v:
-                    return v
-    except OSError:
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
+                if m and m.group(1) == name:
+                    v = m.group(2).strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in '\'"':
+                        v = v[1:-1]
+                    if v.strip():
+                        return v
+    except (OSError, UnicodeDecodeError):
+        if is_gw:
+            die('%s（未读取到凭据文件 %s 中的 %s）' % (r.NO_GATEWAY_CREDS_MSG, path, name))
         die('credentials file is not readable: ' + path)
+    if is_gw:
+        die('%s（未在环境变量或凭据文件 %s 中找到非空 %s）' % (r.NO_GATEWAY_CREDS_MSG, path, name))
     die('credential %s is not defined' % name)
 
 
@@ -704,12 +771,18 @@ def run_one(item, a, ctx):
 def load_done(path):
     last = {}
     if os.path.exists(path):
-        for line in open(path, encoding='utf-8'):
-            try:
-                r = json.loads(line)
-                last[r['id']] = r
-            except (ValueError, KeyError):
-                continue
+        try:
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                return {}
+        except OSError:
+            return {}
+        with open(path, encoding='utf-8') as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                    last[r['id']] = r
+                except (ValueError, KeyError):
+                    continue
     return {k: v['fp'] for k, v in last.items() if v.get('ok')}
 
 

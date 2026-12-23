@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests for tool-call.py and its tools, using a local HTTP mock of /tool/... only."""
+import contextlib
 import io
 import json
 import os
@@ -804,6 +805,59 @@ class ToolCallGeminiTests(unittest.TestCase):
         )
         self.assertEqual(res_both.returncode, 2)
         self.assertIn('not both', res_both.stderr)
+
+
+class GatewayCredentialMessageTests(unittest.TestCase):
+    def test_tool_call_missing_gateway_creds_vs_custom_cred(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('tool_call_cred_test', SCRIPT)
+        tc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tc)
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / 'missing.env')
+            empty = Path(tmp) / 'empty.env'
+            empty.write_text('OTHER_KEY=val\nOPENAI_LOCAL_8317_TOKEN="  "\n', encoding='utf-8')
+            old_gw = os.environ.pop('OPENAI_LOCAL_8317_TOKEN', None)
+            old_custom = os.environ.pop('CUSTOM_TEST_KEY', None)
+            try:
+                # Unreadable file for gateway token
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        tc.read_credential('OPENAI_LOCAL_8317_TOKEN', missing)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn('这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。', buf.getvalue())
+                self.assertIn(missing, buf.getvalue())
+
+                # Present file without non-empty gateway token
+                buf2 = io.StringIO()
+                with contextlib.redirect_stderr(buf2):
+                    with self.assertRaises(SystemExit) as cm2:
+                        tc.read_credential('env:OPENAI_LOCAL_8317_TOKEN', str(empty))
+                self.assertEqual(cm2.exception.code, 2)
+                self.assertIn('这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。', buf2.getvalue())
+
+                # Custom non-gateway key keeps normal error messages
+                buf3 = io.StringIO()
+                with contextlib.redirect_stderr(buf3):
+                    with self.assertRaises(SystemExit) as cm3:
+                        tc.read_credential('CUSTOM_TEST_KEY', missing)
+                self.assertEqual(cm3.exception.code, 2)
+                self.assertIn('credentials file is not readable', buf3.getvalue())
+                self.assertNotIn('这台机器没有网关凭据', buf3.getvalue())
+
+                buf4 = io.StringIO()
+                with contextlib.redirect_stderr(buf4):
+                    with self.assertRaises(SystemExit) as cm4:
+                        tc.read_credential('CUSTOM_TEST_KEY', str(empty))
+                self.assertEqual(cm4.exception.code, 2)
+                self.assertIn('credential is not defined for the selected route', buf4.getvalue())
+                self.assertNotIn('这台机器没有网关凭据', buf4.getvalue())
+            finally:
+                if old_gw is not None:
+                    os.environ['OPENAI_LOCAL_8317_TOKEN'] = old_gw
+                if old_custom is not None:
+                    os.environ['CUSTOM_TEST_KEY'] = old_custom
 
 
 if __name__ == '__main__':

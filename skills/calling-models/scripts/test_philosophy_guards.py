@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Tests for dual-API query, host detection, freshness, gateway pointer, llm-call gates, and PreToolUse hook."""
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 import http.server
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -430,6 +433,7 @@ class _DualMockServer:
         self.models_payload = _sample_models_payload()
         self.harnesses_payload = _sample_harnesses_payload()
         self.chat_calls = 0
+        self.jev_calls = 0
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -450,7 +454,48 @@ class _DualMockServer:
                 self.wfile.write(body)
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                if self.path == "/tool/jev/systemone":
+                    outer.jev_calls += 1
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                        turns = json.loads(req.get("state") or "[]")
+                        last_user = ""
+                        first_q = ""
+                        for t in turns:
+                            if t.get("说话人") == "用户":
+                                last_user = str(t.get("内容") or "")
+                            elif not first_q:
+                                first_q = str(t.get("内容") or "")
+                        import re as _re
+                        qmap = req.get("questions") or {}
+                        d_inst = (qmap.get("d") or {}).get("instructions") or ""
+                        m_tgt = _re.search(r"现在用模型\s+(.+?)\s+来干活", d_inst)
+                        target_tok = (m_tgt.group(1).split("（", 1)[0].strip().casefold() if m_tgt else "")
+                        clauses = [c.strip() for c in _re.split(r"[，,；;。\n]+", last_user) if c.strip()]
+                        rel_clauses = [c for c in clauses if target_tok and target_tok in c.casefold()] if target_tok else clauses
+                        eval_text = " ".join(rel_clauses) if rel_clauses else last_user
+                        is_q_only = eval_text.strip().endswith(("？", "?"))
+                        is_neg = any(w in eval_text for w in ("不要", "别用", "不用", "拒绝", "算了", "取消", "不同意"))
+                        is_affirm = any(w in eval_text for w in ("同意", "批准", "批", "可以", "好的", "用 "))
+                        if is_neg or is_q_only:
+                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.9 if first_q else 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        elif first_q and is_affirm:
+                            ans = {"d": {"noul": 0.2}, "a": {"noul": 0.95}, "y": {"noul": 0.95}, "r": {"noul": 0.05}}
+                        elif is_affirm:
+                            ans = {"d": {"noul": 0.95}, "a": {"noul": 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        else:
+                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        body = json.dumps({"model": "mock-jev", "answers": ans}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(500)
+                        self.end_headers()
+                    return
                 outer.chat_calls += 1
                 body = json.dumps({"error": {"message": "forced failure"}}).encode("utf-8")
                 self.send_response(outer.chat_status)
@@ -490,6 +535,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
         env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
         env["AGENTS_HOST"] = host
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         return env
 
     def run_cli(self, *args, host="wsl"):
@@ -713,11 +759,12 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertIn("host", schema["properties"])
         self.assertEqual(schema["required"], ["name"])
 
-        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST")}
+        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST", "OPENAI_LOCAL_8317_TOKEN")}
         try:
             os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
             os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
             os.environ["AGENTS_HOST"] = "wsl"
+            os.environ["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
             listed = mcp_mod.dispatch("tools/list", {})
             self.assertEqual(listed["result"]["tools"][0]["name"], "agents_ask")
 
@@ -1462,7 +1509,7 @@ class DualEndpointQueryTests(unittest.TestCase):
 
     def test_docs_670_both_down_stop_message_and_hook_deny_text(self):
         stop_msg = (
-            "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+            "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型多半也调不通。"
             "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
             "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
         )
@@ -1480,11 +1527,12 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertIn("宿主状态：查不到", p_both.stderr)
 
         mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
-        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST")}
+        old_env = {k: os.environ.get(k) for k in ("AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST", "OPENAI_LOCAL_8317_TOKEN")}
         try:
             os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
             os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
             os.environ["AGENTS_HOST"] = "wsl"
+            os.environ["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
             res = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
             txt = res["result"]["content"][0]["text"]
             self.assertTrue(res["result"].get("isError"))
@@ -1511,6 +1559,7 @@ class DualEndpointQueryTests(unittest.TestCase):
             os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
             os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
             os.environ["AGENTS_HOST"] = "wsl"
+            os.environ["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
             res_m = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
             txt_m = res_m["result"]["content"][0]["text"]
             self.assertFalse(res_m["result"].get("isError"))
@@ -1558,6 +1607,241 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         reason = json.loads(proc.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("换成别的贵模型（opus、sonnet、fable 等）也一样要先问。", reason)
+
+    def test_commit2_missing_gateway_creds_and_display_tweaks(self):
+        notice = "提示：这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。"
+        raw_msg = "这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。"
+        stop_msg = (
+            "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型多半也调不通。"
+            "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
+            "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
+        )
+        models_down_msg = (
+            "现在查不到模型名单（/tools-status/models 不可用且无缓存），分不清哪些模型要先问；"
+            "宿主里标了「不用先问」且现在能用的，可以用；除此之外请停下来问用户，不要自己挑贵的，也不要一个个试。"
+        )
+        empty_home = Path(self.tmp.name) / "empty_home"
+        empty_home.mkdir()
+
+        def no_cred_env():
+            env = self._env()
+            for k in (
+                "OPENAI_LOCAL_8317_TOKEN",
+                "AGENTS_DATA_ROOT",
+                "CLAUDE_PLUGIN_DATA",
+                "PLUGIN_DATA",
+                "GROK_PLUGIN_DATA",
+                "AGENTS_CREDENTIALS_FILE",
+            ):
+                env.pop(k, None)
+            env["HOME"] = str(empty_home)
+            return env
+
+        # 1a. Missing creds -> normal CLI ask starts with notice
+        p_nc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", "现在哪些能用"],
+            env=no_cred_env(), capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_nc.returncode, 0, p_nc.stderr)
+        self.assertTrue(p_nc.stdout.startswith(notice + "\n"), f"unexpected stdout: {p_nc.stdout!r}")
+
+        # 1b. Missing creds -> MCP agents_ask starts with notice
+        mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
+        keys = (
+            "AGENTS_CPA_BASE_URL", "AGENTS_CACHE_DIR", "AGENTS_HOST", "HOME",
+            "OPENAI_LOCAL_8317_TOKEN", "AGENTS_DATA_ROOT", "CLAUDE_PLUGIN_DATA",
+            "PLUGIN_DATA", "GROK_PLUGIN_DATA", "AGENTS_CREDENTIALS_FILE",
+        )
+        old_env = {k: os.environ.get(k) for k in keys}
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            os.environ["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            os.environ["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            os.environ["AGENTS_HOST"] = "wsl"
+            os.environ["HOME"] = str(empty_home)
+            res_nc = mcp_mod.dispatch("tools/call", {"name": "agents_ask", "arguments": {"name": "现在哪些能用"}})
+            self.assertFalse(res_nc["result"].get("isError"))
+            self.assertTrue(res_nc["result"]["content"][0]["text"].startswith(notice + "\n"))
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 1c. Creds present via env -> NO notice
+        p_ok = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        self.assertNotIn(raw_msg, p_ok.stdout)
+
+        # 1d. Creds present via credentials.env file -> NO notice
+        creds_file = empty_home / ".config" / "agents" / "credentials.env"
+        creds_file.parent.mkdir(parents=True, exist_ok=True)
+        creds_file.write_text("OPENAI_LOCAL_8317_TOKEN=file-placeholder-token\n", encoding="utf-8")
+        p_file = subprocess.run(
+            [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", "现在哪些能用"],
+            env=no_cred_env(), capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_file.returncode, 0, p_file.stderr)
+        self.assertNotIn(raw_msg, p_file.stdout)
+        creds_file.unlink()
+
+        # 1e. Missing creds + BOTH down -> BOTH_DOWN_STOP_MSG stays first, notice appended
+        empty_cache = Path(self.tmp.name) / "empty_cache"
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 503
+        env_bd = no_cred_env()
+        env_bd["AGENTS_CACHE_DIR"] = str(empty_cache)
+        p_bd = subprocess.run(
+            [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", "现在哪些能用"],
+            env=env_bd, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_bd.returncode, 2)
+        self.assertTrue(p_bd.stderr.startswith(stop_msg + "\n"), p_bd.stderr)
+        self.assertIn(notice, p_bd.stderr)
+
+        # 1e2. Missing creds + ONLY models down -> MODELS_DOWN_STOP_MSG stays sentence 1, notice right below
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 200
+        p_md_nc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "agents-query.py"), "ask", "--", "现在哪些能用"],
+            env=env_bd, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_md_nc.returncode, 0, p_md_nc.stderr)
+        self.assertTrue(p_md_nc.stdout.startswith(models_down_msg + "\n" + notice + "\n"), p_md_nc.stdout)
+
+        # 1f. Missing creds on llm-call.py --api cpa-boyue (and custom --key-env keeps normal message)
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 200
+        in_f = Path(self.tmp.name) / "in_nc.jsonl"
+        out_f = Path(self.tmp.name) / "out_nc.jsonl"
+        in_f.write_text('{"id": "1", "prompt": "hi"}\n', encoding="utf-8")
+        p_llm_nc = subprocess.run(
+            [sys.executable, "-B", str(HERE / "llm-call.py"), "--api", "cpa-boyue",
+             "--model", "boyue/gpt-6-luna", "--in", str(in_f), "--out", str(out_f), "--dry-run"],
+            env=no_cred_env(), capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_llm_nc.returncode, 2)
+        self.assertIn(raw_msg, p_llm_nc.stderr)
+
+        llm_mod = _load("llm_call_cred_test", HERE / "llm-call.py")
+        custom_buf = io.StringIO()
+        with contextlib.redirect_stderr(custom_buf):
+            with self.assertRaises(SystemExit) as cm_custom:
+                llm_mod.read_credential(str(empty_home / "missing.env"), "X_CUSTOM_KEY")
+        self.assertEqual(cm_custom.exception.code, 2)
+        self.assertIn("credentials file is not readable", custom_buf.getvalue())
+        self.assertNotIn(raw_msg, custom_buf.getvalue())
+
+        # 2. Display tweak: overview recover_at says (预计恢复 <ts>)
+        self.mock.models_payload["data"].append({
+            "id": "fh/gpt-6.2-sol",
+            "status": "degraded",
+            "usage_policy": "ask_first",
+            "recover_at": "2026-12-22T21:36:32Z",
+        })
+        p_ov = self.run_cli("ask", "--", "现在哪些能用")
+        self.assertEqual(p_ov.returncode, 0, p_ov.stderr)
+        self.assertIn("fh/gpt-6.2-sol(预计恢复 2026-12-22T21:36:32Z)", p_ov.stdout)
+
+        # 3. Display tweak: resolve --json emits MODELS_DOWN_STOP_MSG on stderr when only models is unavailable
+        self.mock.models_status = 503
+        self.mock.harnesses_status = 200
+        env_res = self._env()
+        env_res["AGENTS_CACHE_DIR"] = str(empty_cache)
+        p_res = subprocess.run(
+            [sys.executable, "-B", str(HERE / "agents-query.py"), "resolve", "--json", "--", "wsl/codex"],
+            env=env_res, capture_output=True, text=True, timeout=15,
+        )
+        res_json = json.loads(p_res.stdout)  # stdout must remain strictly valid JSON
+        self.assertEqual(res_json["source"]["models"], "unavailable")
+        self.assertEqual(res_json["source"]["harnesses"], "live")
+        self.assertIn(models_down_msg, p_res.stderr)
+
+        # 4. Display tweak: show harnesses prints raw-API explanation on stderr, keeps stdout valid JSON
+        self.mock.models_status = 200
+        self.mock.harnesses_status = 200
+        p_sh = self.run_cli("show", "harnesses")
+        self.assertEqual(p_sh.returncode, 0, p_sh.stderr)
+        parsed_sh = json.loads(p_sh.stdout)
+        self.assertIn("harnesses", parsed_sh)
+        self.assertIn("原始 API JSON", p_sh.stderr)
+        self.assertIn("agents_ask", p_sh.stderr)
+
+    def test_llm_call_stdout_pipe_and_regular_file_resume(self):
+        # 1. Pipe JSONL through --out /dev/stdout to unreachable port 127.0.0.1:9 (must fail fast, never hang)
+        env = self._env()
+        env["X_KEY"] = "dummy-key"
+        p_unreach = subprocess.run(
+            f"echo '{{\"id\":\"1\",\"prompt\":\"hi\"}}' | "
+            f"{shlex.quote(sys.executable)} -B {shlex.quote(str(HERE / 'llm-call.py'))} "
+            f"--in - --out /dev/stdout --base-url http://127.0.0.1:9/v1 --key-env X_KEY "
+            f"--model boyue/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
+            shell=True, env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_unreach.returncode, 0, p_unreach.stderr)
+        rec_u = json.loads(p_unreach.stdout.strip())
+        self.assertFalse(rec_u["ok"])
+
+        # 2. Pipe JSONL through --out /dev/stdout to local mock completion server
+        class _ChatMock(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
+                body = json.dumps({
+                    "id": "cmpl-1", "model": "boyue/gpt-6-luna",
+                    "choices": [{"message": {"role": "assistant", "content": "ok-pipe"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ChatMock)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            port = srv.server_address[1]
+            p_pipe = subprocess.run(
+                f"echo '{{\"id\":\"1\",\"prompt\":\"hi\"}}' | "
+                f"{shlex.quote(sys.executable)} -B {shlex.quote(str(HERE / 'llm-call.py'))} "
+                f"--in - --out /dev/stdout --base-url http://127.0.0.1:{port}/v1 --key-env X_KEY "
+                f"--model boyue/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
+                shell=True, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_pipe.returncode, 0, p_pipe.stderr)
+            rec = json.loads(p_pipe.stdout.strip())
+            self.assertTrue(rec["ok"])
+            self.assertEqual(rec["text"], "ok-pipe")
+
+            # 3. Regular-file resume skips already-ok item
+            in_reg = Path(self.tmp.name) / "reg_in.jsonl"
+            out_reg = Path(self.tmp.name) / "reg_out.jsonl"
+            in_reg.write_text('{"id": "1", "prompt": "hi"}\n', encoding="utf-8")
+            p_r1 = subprocess.run(
+                [sys.executable, "-B", str(HERE / "llm-call.py"), "--in", str(in_reg), "--out", str(out_reg),
+                 "--base-url", f"http://127.0.0.1:{port}/v1", "--key-env", "X_KEY",
+                 "--model", "boyue/gpt-6-luna", "--attempts", "1", "--no-stream"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_r1.returncode, 0, p_r1.stderr)
+            self.assertIn("0 already done, 1 to run", p_r1.stderr)
+            p_r2 = subprocess.run(
+                [sys.executable, "-B", str(HERE / "llm-call.py"), "--in", str(in_reg), "--out", str(out_reg),
+                 "--base-url", f"http://127.0.0.1:{port}/v1", "--key-env", "X_KEY",
+                 "--model", "boyue/gpt-6-luna", "--attempts", "1", "--no-stream"],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(p_r2.returncode, 0, p_r2.stderr)
+            self.assertIn("1 already done, 0 to run", p_r2.stderr)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=3)
 
 
 class LlmCallPolicyTests(unittest.TestCase):
@@ -1731,9 +2015,12 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertEqual(self.mock.chat_calls, 0)
 
         # 3. Approval naming astra (ASCII adjacent to Chinese, uppercase, separator variant, full ID) -> allowed
+        p_bare_q = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "能不能用astra？")
+        self.assertEqual(p_bare_q.returncode, 2, p_bare_q.stderr)
+        self.assertNotIn("ask_first 已放行", p_bare_q.stderr)
+
         for good in (
             "同意用astra",
-            "能不能用astra？",
             "用 ASTRA",
             "用 gpt 6.3 astra 复核",
             "用 suige/gpt-6.3-astra",
@@ -1789,22 +2076,46 @@ class LlmCallPolicyTests(unittest.TestCase):
 
 
 class GuardExpensiveSubagentHookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = _DualMockServer()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.close()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.home_dir = Path(self.tmp.name) / "home"
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def make_transcript(self, records):
         path = Path(self.tmp.name) / "transcript.jsonl"
-        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        stamped = []
+        for idx, r in enumerate(records):
+            if isinstance(r, dict) and "timestamp" not in r:
+                r = dict(r, timestamp=_iso_offset(-(len(records) - idx) * 10))
+            stamped.append(r)
+        path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in stamped) + "\n", encoding="utf-8")
         return str(path)
 
     def run_hook(self, payload):
         raw = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+        env = dict(os.environ)
+        env["HOME"] = str(self.home_dir)
+        env["AGENTS_DATA_ROOT"] = str(self.data_dir)
+        env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        env["AGENTS_CACHE_DIR"] = str(Path(self.tmp.name) / "cache")
+        env["AGENTS_NO_CACHE"] = "1"
         return subprocess.run(
             [sys.executable, "-B", str(HOOK_SCRIPT)],
-            input=raw, capture_output=True, text=True, timeout=10,
+            input=raw, capture_output=True, text=True, timeout=10, env=env,
         )
 
     def assert_denied(self, proc, expected_model):
@@ -1848,13 +2159,13 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
 
     def test_user_explicitly_named_opus_allowed(self):
         tp = self.make_transcript([
-            {"type": "user", "message": {"role": "user", "content": "用 opus 帮我复核一下 plan.md"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus 帮我复核一下 plan.md"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
 
     def test_clause_level_allow_and_deny(self):
         tp = self.make_transcript([
-            {"type": "user", "message": {"role": "user", "content": "用 opus，不要用 fable"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "用 opus，不要用 fable"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
         self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp}), "fable")
@@ -1875,7 +2186,7 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         tp = self.make_transcript([
             {"type": "user", "message": {"role": "user", "content": "帮我复核一下"}},
             {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "免问通道不通，是否同意改用 opus？"}]}},
-            {"type": "user", "message": {"role": "user", "content": "可以"}},
+            {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "可以"}},
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp}))
         self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "astra"}, "transcript_path": tp}), "astra")
@@ -1980,12 +2291,12 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         ])
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp_human_fable}))
 
-        # 5. Missing origin with promptSource="sdk" still allowed, and prior human turn before compact summary preserved
+        # 5. Missing origin with promptSource="sdk" (claude -p) is now rejected; prior human turn before compact summary preserved
         tp_sdk = self.make_transcript([
             {"type": "user", "promptSource": "sdk",
              "message": {"role": "user", "content": "请用 opus 复核"}},
         ])
-        self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_sdk}))
+        self.assert_denied(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": tp_sdk}), "opus")
 
         tp_before_compact = self.make_transcript([
             {"type": "user", "origin": {"kind": "human"},
@@ -1996,14 +2307,48 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         self.assert_allowed(self.run_hook({"tool_name": "Agent", "tool_input": {"model": "fable"}, "transcript_path": tp_before_compact}))
 
     def test_fail_open_on_bad_inputs(self):
-        for raw in ("", "{bad json", json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}}), json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": "/nonexistent/path/t.jsonl"})):
+        for raw in ("", "{bad json"):
             with self.subTest(raw=raw):
                 self.assert_allowed(self.run_hook(raw))
+        # Confirmed expensive model with missing/nonexistent transcript is fail-closed in v0.4.1
+        for raw in (
+            json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}}),
+            json.dumps({"tool_name": "Agent", "tool_input": {"model": "opus"}, "transcript_path": "/nonexistent/path/t.jsonl"}),
+        ):
+            with self.subTest(raw=raw):
+                self.assert_denied(self.run_hook(raw), "opus")
 
     def test_hook_script_has_no_forbidden_injection_keys(self):
         src = HOOK_SCRIPT.read_text(encoding="utf-8")
         for word in ("additionalContext", "injectSteps", "systemMessage"):
             self.assertNotIn(word, src)
+
+
+    def test_detect_current_host_uses_claude_instance_name_fallback(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agents_query_host_test", str(HERE / "agents-query.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        aliases = {"host-a": ["pod-xyz-host-a"], "host-b": ["pod-abc-host-b"]}
+        old_agents = os.environ.pop("AGENTS_HOST", None)
+        old_inst = os.environ.pop("CLAUDE_INSTANCE_NAME", None)
+        try:
+            # CLAUDE_INSTANCE_NAME is used when AGENTS_HOST is unset (and normalized via host_aliases)
+            os.environ["CLAUDE_INSTANCE_NAME"] = "pod-abc-host-b"
+            self.assertEqual(mod.detect_current_host(aliases), "host-b")
+
+            # AGENTS_HOST still takes precedence over CLAUDE_INSTANCE_NAME
+            os.environ["AGENTS_HOST"] = "pod-xyz-host-a"
+            self.assertEqual(mod.detect_current_host(aliases), "host-a")
+        finally:
+            if old_agents is not None:
+                os.environ["AGENTS_HOST"] = old_agents
+            else:
+                os.environ.pop("AGENTS_HOST", None)
+            if old_inst is not None:
+                os.environ["CLAUDE_INSTANCE_NAME"] = old_inst
+            else:
+                os.environ.pop("CLAUDE_INSTANCE_NAME", None)
 
 
 if __name__ == "__main__":

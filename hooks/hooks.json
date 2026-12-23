@@ -7,7 +7,18 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_expensive_subagent.py\"",
-            "timeout": 10,
+            "timeout": 15,
+            "onFailure": "continue"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|mcp__plugin_wsl-bridge_wsl-bridge__bash|mcp__wsl-bridge__bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard_cli_command.py\" --harness claude",
+            "timeout": 15,
             "onFailure": "continue"
           }
         ]

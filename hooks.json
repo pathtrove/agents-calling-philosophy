@@ -1,0 +1,16 @@
+{
+  "agents": {
+    "PreToolUse": [
+      {
+        "matcher": "^(run_command|call_mcp_tool)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/guard_cli_command.py --harness agy",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

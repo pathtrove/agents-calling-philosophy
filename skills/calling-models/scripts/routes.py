@@ -34,6 +34,8 @@ import urllib.request
 
 DEFAULT_CPA_BASE_URL = 'http://127.0.0.1:8317'
 DEFAULT_CPA_TOKEN_ENV = 'OPENAI_LOCAL_8317_TOKEN'
+NO_GATEWAY_CREDS_MSG = '这台机器没有网关凭据，模型和 jev 都调不了，请告诉用户。'
+_CRED_LINE_RE = re.compile(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
 DEFAULT_STATUS_TIMEOUT = 5.0
 DEFAULT_FRESHNESS_SECONDS = 5400
 HEADER = 'api_id'
@@ -106,26 +108,42 @@ def credentials_file(plugin_dir):
     return legacy if os.path.isfile(legacy) and not os.path.isfile(stable) else stable
 
 
-def read_credential_optional(path, name):
-    """Return credential value from env or credentials file, or None without raising."""
-    val = os.environ.get(name)
-    if val:
-        return val
+def _read_cred_from_file(path, name):
+    """Read a non-empty credential value for name from path, or None if missing/unreadable."""
     if not path:
         return None
     try:
         with open(path, encoding='utf-8') as fh:
             for line in fh:
-                m = re.match(r'\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$', line)
+                m = _CRED_LINE_RE.match(line)
                 if m and m.group(1) == name:
                     v = m.group(2).strip()
                     if len(v) >= 2 and v[0] == v[-1] and v[0] in '\'"':
                         v = v[1:-1]
-                    if v:
+                    if v.strip():
                         return v
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     return None
+
+
+def read_credential_optional(path, name):
+    """Return credential value from env or credentials file, or None without raising."""
+    val = os.environ.get(name)
+    if val and val.strip():
+        return val
+    return _read_cred_from_file(path, name)
+
+
+def has_gateway_credentials(local_dir=None, cred_env=DEFAULT_CPA_TOKEN_ENV):
+    """Return True if cred_env is non-empty in env or the resolved credentials file.
+
+    Never returns, logs, or prints the credential value.
+    """
+    if os.environ.get(cred_env, '').strip():
+        return True
+    plugin_dir = local_dir or os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+    return _read_cred_from_file(credentials_file(plugin_dir), cred_env) is not None
 
 
 def redact_token(text, token):
@@ -393,7 +411,7 @@ def fetch_status_endpoint(
 
     effective_token = token
     if effective_token is None and is_loopback_url(url):
-        plugin_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+        plugin_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
         effective_token = read_credential_optional(credentials_file(plugin_dir), DEFAULT_CPA_TOKEN_ENV)
 
     headers = {'Accept': 'application/json'}

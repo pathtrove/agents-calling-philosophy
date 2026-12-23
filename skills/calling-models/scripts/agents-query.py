@@ -21,7 +21,7 @@ GATEWAY_POINTER = (
 
 STOP_ASK_FALLBACK = "若免问通道均不可用或报错，立即停下问用户，勿擅自改用 ask_first 模型或高价子代理。"
 BOTH_DOWN_STOP_MSG = (
-    "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型也都调不通。"
+    "网关连不上，现在查不到哪些模型和 agent 能用，经网关的模型多半也调不通。"
     "请停下来告诉用户，问他是等网关修好，还是点名用哪个。"
     "不要派贵的子代理，不要去问别的会话，也不要一个个试。"
 )
@@ -177,6 +177,10 @@ def detect_current_host(host_aliases=None):
     env_host = os.environ.get("AGENTS_HOST", "").strip()
     if env_host:
         return normalize_host(env_host, host_aliases)
+
+    inst_host = os.environ.get("CLAUDE_INSTANCE_NAME", "").strip()
+    if inst_host:
+        return normalize_host(inst_host, host_aliases)
 
     raw_host = _read_hostname()
     if raw_host:
@@ -937,7 +941,7 @@ def _render_overview(target_host, host_is_explicit, models_payload, models_meta,
             if st in ("degraded", "down"):
                 tag = str(m.get("id") or "")
                 if m.get("recover_at"):
-                    tag += f"({m['recover_at']})"
+                    tag += f"(预计恢复 {m['recover_at']})"
                 degraded_items.append(tag)
         retired_n = len(models_payload.get("retired") or [])
         lines.append(
@@ -1226,17 +1230,23 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
     models_payload, models_meta, harnesses_payload, harnesses_meta = _fetch_both(
         base_url=base_url, cache_dir=cache_dir, timeout=timeout, routes_mod=routes_mod
     )
+    has_creds = routes_mod.has_gateway_credentials()
+    creds_notice = f"提示：{routes_mod.NO_GATEWAY_CREDS_MSG}"
     if models_payload is None and harnesses_payload is None:
         msg = (
             f"{BOTH_DOWN_STOP_MSG}\n"
             f"模型状态：查不到（{models_meta.get('error')}）\n"
             f"宿主状态：查不到（{harnesses_meta.get('error')}）"
         )
+        if not has_creds:
+            msg = f"{msg}\n{creds_notice}"
         return msg, 2
 
     text, rc = _render_ask_with_payloads(
         name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
     )
+    if not has_creds:
+        text = f"{creds_notice}\n{text}"
     if models_payload is None:
         text = f"{MODELS_DOWN_STOP_MSG}\n{text}"
     return text, rc
@@ -1556,11 +1566,20 @@ def main(argv=None):
                 print(f"{args.table}: cache ({meta.get('cached_at')}; live failed: {meta.get('error')})", file=sys.stderr)
             else:
                 print(f"{args.table}: live ({meta.get('url')})", file=sys.stderr)
+            if args.table == "harnesses":
+                print(
+                    "提示：show harnesses 输出的是 /tools-status/harnesses 原始 API JSON（未经客户端新鲜度与故障规则判定）；"
+                    "判断现在能不能用请用 agents_ask 或 agents-query.py ask。",
+                    file=sys.stderr,
+                )
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
 
         if args.command == "resolve":
             result = resolve_target(args.name, host=args.host, timeout=args.timeout)
+            src = result.get("source") if isinstance(result.get("source"), dict) else {}
+            if src.get("models") == "unavailable" and src.get("harnesses") != "unavailable":
+                print(MODELS_DOWN_STOP_MSG, file=sys.stderr)
             st = result.get("status")
             if st == "not_found":
                 if args.json:
