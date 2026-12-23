@@ -2686,6 +2686,358 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertNotIn("【其他机器可用宿主", p_h.stdout)
 
 
+    def test_v044_quota_windows_without_label_or_channel(self):
+        now_iso = _iso_offset(-20)
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/claude",
+                    "host": "host-a",
+                    "harness": "claude",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "quota": {
+                        "status": "ok",
+                        "source": "statusline_passive",
+                        "account_group": None,
+                        "shared_with": [],
+                        "channel": None,
+                        "windows": [
+                            {"id": "5h", "window": "5h", "remaining_pct": 100.0, "reset_at": "2026-12-23T13:40:00Z"},
+                            {"id": "7d", "window": "7d", "remaining_pct": 85.0, "reset_at": "2026-12-28T13:00:00Z"},
+                        ],
+                    },
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct"}],
+                },
+                {
+                    "id": "host-b/agy",
+                    "host": "host-b",
+                    "harness": "agy",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "quota": {
+                        "status": "ok",
+                        "source": "agy_usage_0tok",
+                        "account_group": "acct-grp-1",
+                        "shared_with": ["host-c/agy", "user@example.com"],
+                        "channel": None,
+                        "windows": [
+                            {"id": "5h", "window": "5h", "remaining_pct": 89.2, "reset_at": "2026-12-23T11:37:42Z"},
+                            {"id": "7d", "window": "7d", "remaining_pct": 56.9, "reset_at": "2026-12-28T02:51:39Z"},
+                        ],
+                    },
+                    "models": [{"model": "Gemini Helium (High)", "use": "direct"}],
+                },
+                {
+                    "id": "host-d/tool-dict",
+                    "host": "host-d",
+                    "harness": "tool-dict",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "quota": {
+                        "status": "ok",
+                        "windows": {
+                            "session": {"remaining": 40, "limit": 100, "unit": "USD", "remaining_pct": 40.0, "reset_at": "2026-12-24T00:00:00Z"},
+                        },
+                    },
+                    "models": [],
+                },
+            ],
+        }
+
+        p_a = self.run_cli("ask", "--host", "host-a", "--", "host-a/claude")
+        self.assertEqual(p_a.returncode, 0, p_a.stderr)
+        self.assertIn("额度：5 小时剩 100%（重置 2026-12-23T13:40:00Z），7 天剩 85%（重置 2026-12-28T13:00:00Z）", p_a.stdout)
+
+        p_b = self.run_cli("ask", "--host", "host-b", "--", "host-b/agy")
+        self.assertEqual(p_b.returncode, 0, p_b.stderr)
+        self.assertIn("5 小时剩 89.2%（重置 2026-12-23T11:37:42Z）", p_b.stdout)
+        self.assertIn("7 天剩 56.9%（重置 2026-12-28T02:51:39Z）", p_b.stdout)
+        self.assertIn("与 host-c/agy 共用（账号组 acct-grp-1）", p_b.stdout)
+        self.assertNotIn("user@example.com", p_b.stdout)
+
+        p_d = self.run_cli("ask", "--host", "host-d", "--", "host-d/tool-dict")
+        self.assertEqual(p_d.returncode, 0, p_d.stderr)
+        self.assertIn("当前窗口剩 $40/$100（40%）（重置 2026-12-24T00:00:00Z）", p_d.stdout)
+
+    def test_v044_cross_host_harness_name_and_tight_fuzzy(self):
+        now_iso = _iso_offset(-20)
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/claude",
+                    "host": "host-a",
+                    "harness": "claude",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct"}],
+                    "launch": {"command": "claude -p --model <model>"},
+                },
+                {
+                    "id": "host-b/codex",
+                    "host": "host-b",
+                    "harness": "codex",
+                    "aliases": ["codex", "codex-cli"],
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "gpt-6-luna", "use": "direct"}],
+                    "launch": {"command": "client-codex -m <model>"},
+                },
+                {
+                    "id": "host-c/codex",
+                    "host": "host-c",
+                    "harness": "codex",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "down",
+                    "login_status": "need_relogin",
+                    "checked_at": now_iso,
+                    "models": [{"model": "gpt-6-luna", "use": "direct"}],
+                    "launch": {"command": "down-codex -m <model>"},
+                },
+                {
+                    "id": "host-c/agy",
+                    "host": "host-c",
+                    "harness": "agy",
+                    "aliases": ["agy", "agy-cli"],
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "Gemini Helium (High)", "use": "direct"}],
+                    "launch": {"command": "agy -p --model <model>"},
+                },
+                {
+                    "id": "host-b/dsh",
+                    "host": "host-b",
+                    "harness": "dsh",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "demo/deepseek-flash", "use": "direct"}],
+                    "launch": {"command": "dsh --profile default"},
+                },
+                {
+                    "id": "host-b/grok",
+                    "host": "host-b",
+                    "harness": "grok",
+                    "installed": True,
+                    "monitored": False,
+                    "status": "unknown",
+                    "login_status": "unknown",
+                    "checked_at": now_iso,
+                    "models": [{"model": "grok-4.5", "use": "ask_first"}],
+                    "launch": {"command": "grok --model <model>"},
+                },
+            ],
+        }
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "data": [
+                {"id": "chan-a/oxr", "aliases": ["ox", "a"], "status": "ok", "usage_policy": {"use": "direct"}},
+                {"id": "chan-a/argon", "aliases": ["ar"], "status": "ok", "usage_policy": {"use": "direct"}},
+            ],
+            "retired": [],
+        }
+
+        for hname, expect_host, expect_cmd, forbidden_host in (
+            ("codex", "host-b", "client-codex -m <model>", "host-c/codex"),
+            ("agy", "host-c", "agy -p --model <model>", None),
+            ("dsh", "host-b", "dsh --profile default", None),
+            ("grok", "host-b", "grok --model <model>", None),
+        ):
+            with self.subTest(harness=hname):
+                p = self.run_cli("ask", "--host", "host-a", "--", hname)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn(f"host-a 上没有 {hname}；{expect_host} 有", p.stdout)
+                self.assertIn(expect_cmd, p.stdout)
+                self.assertNotIn("未匹配", p.stdout)
+                if forbidden_host:
+                    self.assertNotIn(forbidden_host, p.stdout)
+
+        # Unknown name should not surface unrelated short-alias / low-score fuzzy matches
+        p_miss = self.run_cli("ask", "--host", "host-a", "--", "xyzqqq999")
+        self.assertEqual(p_miss.returncode, 1)
+        self.assertIn("无相近候选", p_miss.stderr)
+        self.assertNotIn("oxr", p_miss.stderr)
+        self.assertNotIn("argon", p_miss.stderr)
+
+    def test_v044_natural_language_host_only_queries(self):
+        now_iso = _iso_offset(-20)
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "host_aliases": {"host-a": ["alias-a"]},
+            "harnesses": [
+                {
+                    "id": "host-a/claude",
+                    "host": "host-a",
+                    "harness": "claude",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct"}],
+                    "launch": {"command": "claude -p --model <model>"},
+                },
+                {
+                    "id": "host-b/codex",
+                    "host": "host-b",
+                    "harness": "codex",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "gpt-6-luna", "use": "direct"}],
+                    "launch": {"command": "client-codex -m <model>"},
+                },
+            ],
+        }
+        queries = [
+            "host-a 上能用什么",
+            "host-a 有什么", "host-a有什么",
+            "host-a 里能跑什么",
+            "alias-a 可以干什么？",
+            "what can run on host-a?",
+        ]
+        for q in queries:
+            with self.subTest(query=q):
+                p = self.run_cli("ask", "--", q, host="host-b")
+                self.assertEqual(p.returncode, 0, f"{q}: {p.stderr}")
+                self.assertIn("指定机器：host-a", p.stdout)
+                self.assertIn("host-a/claude", p.stdout)
+                self.assertNotIn("host-b/codex", p.stdout)
+
+        p_dup = self.run_cli("ask", "--host", "host-a", "--", "host-a 上能用什么")
+        self.assertEqual(p_dup.returncode, 0, p_dup.stderr)
+        self.assertIn("指定机器：host-a", p_dup.stdout)
+        self.assertIn("host-a/claude", p_dup.stdout)
+
+    def test_v044_performance_by_use_labels_and_other_only_fallback(self):
+        self.mock.performance_status = 200
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-20),
+            "freshness_seconds": 3600,
+            "data": [
+                {"id": "chan-a/model-batch", "status": "ok", "usage_policy": {"use": "direct"}},
+                {"id": "chan-a/model-other-only", "status": "ok", "usage_policy": {"use": "direct"}},
+                {"id": "chan-a/model-few-session", "status": "ok", "usage_policy": {"use": "direct"}},
+            ],
+            "retired": [],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-20),
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/client-s",
+                    "host": "host-a",
+                    "harness": "client-s",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": _iso_offset(-20),
+                    "models": [{"model": "chan-a/model-sess", "use": "direct"}],
+                },
+            ],
+        }
+        self.mock.performance_payload = {
+            "window": "24h",
+            "data": [
+                {
+                    "id": "chan-a/model-batch",
+                    "summary": {"sample_count": 60, "error_rate": 0.2},
+                    "by_use": {
+                        "batch": {"sample_count": 30, "error_rate": 0.0, "ttft_p50_ms": 500, "tps_p50": 100.0},
+                        "session": {"sample_count": 10, "error_rate": 0.1},
+                        "other": {"sample_count": 20, "error_rate": 0.3},
+                    },
+                },
+                {
+                    "id": "host-a/client-s:chan-a/model-sess",
+                    "summary": {"sample_count": 50, "error_rate": 0.2},
+                    "by_use": {
+                        "batch": {"sample_count": 0},
+                        "session": {"sample_count": 25, "error_rate": 0.04, "ttft_p50_ms": 400, "tps_p50": 90.0},
+                        "other": {"sample_count": 25},
+                    },
+                },
+                {
+                    "id": "chan-a/model-other-only",
+                    "summary": {"sample_count": 50, "error_rate": 0.02, "ttft_p50_ms": 900},
+                    "by_use": {
+                        "batch": {"sample_count": 0},
+                        "session": {"sample_count": 0},
+                        "other": {"sample_count": 50, "error_rate": 0.02},
+                    },
+                },
+                {
+                    "id": "chan-a/model-few-session",
+                    "summary": {"sample_count": 50, "error_rate": 0.02, "ttft_p50_ms": 900},
+                    "by_use": {
+                        "batch": {"sample_count": 0},
+                        "session": {"sample_count": 12, "error_rate": 0.0},
+                        "other": {"sample_count": 38},
+                    },
+                },
+            ],
+        }
+
+        p_b = self.run_cli("ask", "--host", "host-a", "--", "chan-a/model-batch")
+        self.assertEqual(p_b.returncode, 0, p_b.stderr)
+        self.assertIn("样本30 | 批量", p_b.stdout)
+        self.assertNotIn("各种用法混在一起", p_b.stdout)
+
+        p_s = self.run_cli("ask", "--host", "host-a", "--", "chan-a/model-sess")
+        self.assertEqual(p_s.returncode, 0, p_s.stderr)
+        self.assertIn("样本25 | 会话", p_s.stdout)
+        self.assertNotIn("各种用法混在一起", p_s.stdout)
+
+        p_o = self.run_cli("ask", "--host", "host-a", "--", "chan-a/model-other-only")
+        self.assertEqual(p_o.returncode, 0, p_o.stderr)
+        self.assertIn("各种用法混在一起", p_o.stdout)
+        self.assertNotIn("会话样本", p_o.stdout)
+        self.assertNotIn("批量样本", p_o.stdout)
+
+        p_fs = self.run_cli("ask", "--host", "host-a", "--", "chan-a/model-few-session")
+        self.assertEqual(p_fs.returncode, 0, p_fs.stderr)
+        self.assertIn("各种用法混在一起 | 会话样本12", p_fs.stdout)
+
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2960,7 +3312,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
         self.assertEqual(p.returncode, 1)
         self.assertGreaterEqual(len(self.mock.chat_headers), 1)
-        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.3")
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.4")
 
         # Direct post() call preserves explicit caller User-Agent override
         llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")
@@ -2995,6 +3347,163 @@ class LlmCallPolicyTests(unittest.TestCase):
             self.assertIn("tool-call.py gemini", p.stderr)
             self.assertNotIn("当前免问通道调用失败", p.stderr)
 
+
+    def test_v044_retired_prefix_no_hijack_and_not_allowed_client_hints(self):
+        now_iso = _iso_offset(-20)
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "data": [
+                {
+                    "id": "gpt-6-luna",
+                    "aliases": ["luna"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "仅限原生客户端",
+                },
+                {
+                    "id": "chan-a/gpt-6.3-astra",
+                    "aliases": ["astra", "gpt-6.3-astra"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "仅限原生客户端",
+                },
+                {
+                    "id": "ag/gemini-helium",
+                    "aliases": ["helium", "ag/gemini-helium-high", "Gemini Helium"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "free", "use": "not_allowed"},
+                    "note": "仅限原生 agy 客户端",
+                },
+            ],
+            "retired": [
+                {
+                    "id": "legacy-pool/gpt-6-luna",
+                    "aliases": [],
+                    "replacement": "chan-a/gpt-6-luna",
+                    "note": "retired pool",
+                },
+            ],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": now_iso,
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/claude",
+                    "host": "host-a",
+                    "harness": "claude",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [{"model": "claude-haiku-5-5", "use": "direct"}],
+                    "launch": {"command": "claude -p --model <model>"},
+                },
+                {
+                    "id": "host-b/codex",
+                    "host": "host-b",
+                    "harness": "codex",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [
+                        {"model": "gpt-6-luna", "use": "direct"},
+                        {"model": "gpt-6.3-astra", "use": "ask_first"},
+                    ],
+                    "launch": {"command": "client-codex -m <model>"},
+                },
+                {
+                    "id": "host-c/codex",
+                    "host": "host-c",
+                    "harness": "codex",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [
+                        {"model": "gpt-6-luna", "use": "direct"},
+                        {"model": "gpt-6.3-astra", "use": "ask_first"},
+                    ],
+                    "launch": {"command": "other-codex -m <model>"},
+                },
+                {
+                    "id": "host-b/agy",
+                    "host": "host-b",
+                    "harness": "agy",
+                    "installed": True,
+                    "monitored": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": now_iso,
+                    "models": [
+                        {"model": "Gemini Helium (High)", "aliases": ["ag/gemini-helium-high", "helium"], "use": "direct"},
+                    ],
+                    "launch": {"command": "agy -p --model <model>"},
+                },
+            ],
+        }
+
+        def run_on_host(host, *args):
+            env = dict(os.environ)
+            for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR"):
+                env.pop(k, None)
+            env["AGENTS_HOST"] = host
+            env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+            env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
+            env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+            return subprocess.run(
+                [sys.executable, "-B", str(HERE / "llm-call.py"),
+                 "--api", "cpa", "--in", str(self.in_file), "--out", str(self.out_file), "--dry-run", *args],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+
+        # 1) Bare gpt-6-luna on host-a (no codex): must NOT be hijacked by retired legacy-pool/gpt-6-luna
+        p_luna_a = run_on_host("host-a", "--model", "gpt-6-luna", "--user-approval", "同意用 gpt-6-luna")
+        self.assertEqual(p_luna_a.returncode, 2)
+        self.assertNotIn("已下线", p_luna_a.stderr)
+        self.assertIn("not_allowed", p_luna_a.stderr)
+        self.assertIn("只能在 codex 里用，不许直接调。host-a 上没有 codex，去 host-b / host-c", p_luna_a.stderr)
+        self.assertIn("host-b/codex: client-codex -m <model>", p_luna_a.stderr)
+        self.assertIn("host-c/codex: other-codex -m <model>", p_luna_a.stderr)
+
+        # 2) Bare gpt-6-luna on host-b (has codex): recommend local host-b/codex
+        p_luna_b = run_on_host("host-b", "--model", "gpt-6-luna")
+        self.assertEqual(p_luna_b.returncode, 2)
+        self.assertNotIn("已下线", p_luna_b.stderr)
+        self.assertIn("请在本机改用 host-b/codex", p_luna_b.stderr)
+        self.assertIn("client-codex -m <model>", p_luna_b.stderr)
+
+        # 3) Explicit retired ID still matches retired
+        p_ret = run_on_host("host-a", "--model", "legacy-pool/gpt-6-luna")
+        self.assertEqual(p_ret.returncode, 2)
+        self.assertIn("已下线", p_ret.stderr)
+        self.assertIn("chan-a/gpt-6-luna", p_ret.stderr)
+
+        # 4) Prefixed not_allowed model (chan-a/gpt-6.3-astra) gives cross-host codex hint
+        p_astra = run_on_host("host-a", "--model", "chan-a/gpt-6.3-astra")
+        self.assertEqual(p_astra.returncode, 2)
+        self.assertIn("host-a 上没有 codex，去 host-b / host-c", p_astra.stderr)
+
+        # 5) ag/gemini-helium gives cross-host agy hint via alias match
+        p_ag = run_on_host("host-a", "--model", "ag/gemini-helium", "--user-approval", "同意用 helium")
+        self.assertEqual(p_ag.returncode, 2)
+        self.assertIn("not_allowed", p_ag.stderr)
+        self.assertIn("host-a 上没有 agy，去 host-b", p_ag.stderr)
+        self.assertIn("host-b/agy: agy -p --model <model>", p_ag.stderr)
+
+        # 6) Harnesses endpoint unreachable degrades gracefully (still exit 2)
+        self.mock.harnesses_status = 500
+        p_deg = run_on_host("host-a", "--model", "gpt-6-luna")
+        self.assertEqual(p_deg.returncode, 2)
+        self.assertIn("not_allowed", p_deg.stderr)
 
 class GuardExpensiveSubagentHookTests(unittest.TestCase):
     @classmethod

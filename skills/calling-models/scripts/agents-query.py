@@ -92,6 +92,26 @@ _UNMONITORED_HARNESS_CONCLUSION = "不知道现在能不能用（该机未监控
 _RESOLVED_ISSUE_STATUSES = {"resolved", "closed", "fixed"}
 _ISSUE_DICT_FIELDS = ("title", "summary", "message", "detail", "reason", "note", "url")
 _HOST_ALL_QUERIES = {"overview", "all", "全部", "所有"}
+_HOST_QUERY_FILLER_RE = re.compile(
+    r"(?:what's\s+available|what\s+is\s+available|what\s+can\s+run|can\s+run|available\s+models?|"
+    r"\bwhat\b|\bavailable\b|\bis\b|\bare\b|\bon\b|\bin\b|\bthere\b|\ball\b|\bmodels?\b|\bagents?\b|"
+    r"能用什么|有什么|可用什么|有哪些|能跑什么|可以干什么|能干什么|可以跑什么|可以用什么|啥能用|有啥|"
+    r"现在哪些能用|哪些能用|哪些可用|能用哪些|有什么能用|什么能用|能用吗|可用吗|能跑吗|"
+    r"上的|里的|上|里|在|什么|哪些|全部|所有|的|吗|呢|啊|呀|"
+    r"[\s?？。!！,，、:：;；/]+)",
+    re.I,
+)
+_QUOTA_WINDOW_LABELS = {
+    "5h": "5 小时",
+    "7d": "7 天",
+    "1d": "1 天",
+    "session": "当前窗口",
+}
+_BY_USE_LABELS = {
+    "session": "会话",
+    "batch": "批量",
+}
+_MIN_FUZZY_SCORE = 0.50
 
 _VISION_BAN_RE = re.compile(r"(看不到图|不能看图|不支持看图|无视觉)")
 _KNOWN_FAMILY_TOKENS = {"opus", "fable", "sonnet", "haiku", "luna", "astra", "sol"}
@@ -254,7 +274,7 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
         pattern = re.compile(
             r"(?:^|(?<=[\s，,]))(?<![a-z0-9_-])"
             + re.escape(t_low)
-            + r"(?:(?:\s*上的|\s*上|\s+)|(?=$))",
+            + r"(?:(?:\s*上的|\s*上|\s*里的|\s*里|\s+)|(?=[^\x00-\x7f])|(?=$))",
             re.I | re.ASCII,
         )
         m = pattern.match(norm)
@@ -262,7 +282,8 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
             rest = norm[m.end():].strip()
             return normalize_host(tok, host_aliases), rest or "overview"
         m_mid = re.search(
-            r"(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*上的?(?:\s*|$)",
+            r"(?:(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*(?:上的?|里的?)(?:\s*|$)"
+            r"|(?:^|\s)(?:on|in)\s+(?<![a-z0-9_-])" + re.escape(t_low) + r"(?=$|[\s?？。!！,，]))",
             norm,
             re.I | re.ASCII,
         )
@@ -270,6 +291,14 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
             rest = (norm[: m_mid.start()] + " " + norm[m_mid.end():]).strip()
             return normalize_host(tok, host_aliases), rest or "overview"
     return None, text
+
+
+def _is_host_only_filler(text):
+    s = normalize(text)
+    if not s:
+        return True
+    return _HOST_QUERY_FILLER_RE.sub("", s) == ""
+
 
 
 def _has_checked_at(entry):
@@ -672,6 +701,49 @@ def _is_harness_in_service(h, harnesses_payload, routes_mod, now_ts):
     fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
     eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
     return eff_st != "down"
+
+
+def _match_cross_host_harnesses_by_name(query, harnesses_payload, target_host, host_aliases, routes_mod, now_ts):
+    """Find in-service harnesses on other hosts matching a harness name or alias."""
+    if not isinstance(harnesses_payload, dict):
+        return []
+    q_norm = normalize(query)
+    q_comp = _compact_key(query)
+    if not q_norm or "/" in q_norm:
+        return []
+    gen_at = harnesses_payload.get("generated_at")
+    fresh_s = harnesses_payload.get("freshness_seconds")
+    hits = []
+    for h in harnesses_payload.get("harnesses") or []:
+        if not isinstance(h, dict):
+            continue
+        h_host = normalize_host(h.get("host") or "", host_aliases)
+        if h_host == target_host:
+            continue
+        if not _is_harness_in_service(h, harnesses_payload, routes_mod, now_ts):
+            continue
+        h_keys = set()
+        h_name = h.get("harness")
+        if isinstance(h_name, str) and h_name.strip():
+            h_keys.add(normalize(h_name))
+            h_keys.add(_compact_key(h_name))
+        for alias in _iter_aliases(h):
+            h_keys.add(normalize(alias))
+            h_keys.add(_compact_key(alias))
+        if q_norm in h_keys or (q_comp and q_comp in h_keys):
+            hits.append(h)
+
+    def _sort_key(h):
+        eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        return (
+            _STATUS_RANK.get(eff_st, 2),
+            normalize_host(h.get("host") or "", host_aliases),
+            normalize(h.get("harness") or ""),
+            normalize(h.get("id") or ""),
+        )
+
+    hits.sort(key=_sort_key)
+    return hits
 
 
 def _harness_model_match_rank(h, m_entry, q_norm, q_comp, q_prefix=None, q_bare=None, q_bare_comp=None):
@@ -1227,6 +1299,89 @@ def _format_quota_label(q_obj):
     return label_s
 
 
+def _fmt_pct(val):
+    fv = float(val)
+    if math.isfinite(fv) and abs(fv - round(fv)) < 1e-6:
+        return f"{int(round(fv))}%"
+    return f"{fv:.1f}%"
+
+
+def _window_display_name(w, fallback_name=""):
+    raw = str(w.get("window") or w.get("id") or fallback_name or "").strip()
+    if not raw:
+        return ""
+    return _QUOTA_WINDOW_LABELS.get(raw.casefold(), raw)
+
+
+def _format_quota_windows(q_obj):
+    if not isinstance(q_obj, dict):
+        return None
+    raw_windows = q_obj.get("windows")
+    win_items = []
+    if isinstance(raw_windows, list):
+        for w in raw_windows:
+            if isinstance(w, dict):
+                win_items.append(("", w))
+    elif isinstance(raw_windows, dict):
+        window_fields = {"remaining", "remaining_pct", "limit", "used", "reset_at", "window", "id", "unit"}
+        if any(k in window_fields for k in raw_windows):
+            win_items.append(("", raw_windows))
+        else:
+            for wk, wv in raw_windows.items():
+                if isinstance(wv, dict):
+                    win_items.append((str(wk).strip(), wv))
+    if not win_items:
+        return None
+    parts = []
+    for fallback_name, w in win_items:
+        rem = w.get("remaining")
+        lim = w.get("limit")
+        unit = w.get("unit")
+        pct = w.get("remaining_pct")
+        amt = None
+        if _is_num(rem) and _is_num(lim):
+            amt = f"剩 {_fmt_quota_amount(rem, unit)}/{_fmt_quota_amount(lim, unit)}"
+            if _is_num(pct):
+                amt += f"（{_fmt_pct(pct)}）"
+            elif float(lim) > 0:
+                amt += f"（{_fmt_pct((float(rem) / float(lim)) * 100.0)}）"
+        elif _is_num(rem):
+            amt = f"剩 {_fmt_quota_amount(rem, unit)}"
+            if _is_num(pct):
+                amt += f"（{_fmt_pct(pct)}）"
+        elif _is_num(pct):
+            amt = f"剩 {_fmt_pct(pct)}"
+        if not amt:
+            continue
+        reset_at = str(w.get("reset_at") or "").strip()
+        w_name = _window_display_name(w, fallback_name=fallback_name)
+        seg = f"{w_name}{amt}" if w_name else amt
+        if reset_at:
+            seg += f"（重置 {reset_at}）"
+        parts.append(seg)
+    if not parts:
+        return None
+    txt = "，".join(parts)
+    raw_shared = q_obj.get("shared_with")
+    shared = []
+    if isinstance(raw_shared, list):
+        for s in raw_shared:
+            if isinstance(s, str):
+                ss = s.strip()
+                if ss and "@" not in ss:
+                    shared.append(ss)
+    ag = q_obj.get("account_group")
+    ag_s = ag.strip() if isinstance(ag, str) and "@" not in ag else ""
+    if shared:
+        share_txt = f"与 {'、'.join(shared)} 共用"
+        if ag_s:
+            share_txt += f"（账号组 {ag_s}）"
+        txt += f"；{share_txt}"
+    elif ag_s:
+        txt += f"；账号组 {ag_s}"
+    return txt
+
+
 def _resolve_single_harness_quota(q_obj, channel_quotas=None):
     if isinstance(q_obj, str):
         return q_obj.strip() or None
@@ -1247,6 +1402,10 @@ def _resolve_single_harness_quota(q_obj, channel_quotas=None):
                 return txt
         # Channel not tracked in channel_quotas: pass through harness description verbatim
         return _pick_text_note(q_obj)
+    if has_windows:
+        txt = _format_quota_windows(q_obj)
+        if txt:
+            return txt
     return _pick_text_note(q_obj)
 
 
@@ -1267,6 +1426,11 @@ def _format_harness_quota_lines(h, channel_quotas=None, matched_model=None):
     if has_ch:
         txt = _resolve_single_harness_quota(q, channel_quotas=channel_quotas)
         return [f"  额度：{txt}"] if txt else []
+    # Case 1b: direct account windows without label/channel
+    if has_windows:
+        txt = _format_quota_windows(q)
+        if txt:
+            return [f"  额度：{txt}"]
     # Case 2: per-model mapping (either nested under by_model/models or direct model->obj dict)
     mapping = None
     for nested_key in ("by_model", "models"):
@@ -1377,11 +1541,13 @@ def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None
     by_use = perf_entry.get("by_use") if isinstance(perf_entry.get("by_use"), dict) else None
     mixed = False
     bucket = None
+    used_use = None
     if by_use is not None:
         cand = by_use.get(preferred_use) if isinstance(by_use.get(preferred_use), dict) else None
         cand_n = cand.get("sample_count") if cand is not None else None
         if cand is not None and _is_num(cand_n) and cand_n >= _PERF_MIN_SAMPLES:
             bucket = cand
+            used_use = preferred_use
         elif summary is not None:
             bucket = summary
             mixed = True
@@ -1431,8 +1597,19 @@ def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None
     else:
         bits.append("样本 没核到")
 
-    if mixed:
+    if used_use in _BY_USE_LABELS:
+        bits.append(_BY_USE_LABELS[used_use])
+    elif mixed:
         bits.append("各种用法混在一起")
+        if by_use is not None:
+            use_notes = []
+            for uk in ("session", "batch"):
+                uv = by_use.get(uk) if isinstance(by_use.get(uk), dict) else None
+                un = uv.get("sample_count") if uv is not None else None
+                if _is_num(un) and int(un) > 0:
+                    use_notes.append(f"{_BY_USE_LABELS[uk]}样本{int(un)}")
+            if use_notes:
+                bits.append("/".join(use_notes))
 
     quota_txt = _model_quota_suffix(model_entry, perf_entry=perf_entry, channel_quotas=channel_quotas)
     if quota_txt:
@@ -1881,8 +2058,9 @@ def _fuzzy_suggestions(raw_query, models_payload, harnesses_payload, target_host
         if not name or key in seen:
             return
         seen.add(key)
-        score = difflib.SequenceMatcher(None, q, normalize(name)).ratio()
-        if q and (q in normalize(name) or normalize(name) in q):
+        n_norm = normalize(name)
+        score = difflib.SequenceMatcher(None, q, n_norm).ratio()
+        if q and n_norm and min(len(q), len(n_norm)) >= 3 and (q in n_norm or n_norm in q):
             score = max(score, 0.72)
         candidates.append((score, name, label, extra))
 
@@ -1913,8 +2091,9 @@ def _fuzzy_suggestions(raw_query, models_payload, harnesses_payload, target_host
                     use_lbl = _harness_model_use(m)
                     add(f"{hid}:{m['model']}", tag, use_lbl)
                     for alias in _iter_aliases(m):
-                        score = difflib.SequenceMatcher(None, q, normalize(alias)).ratio()
-                        if q and (q in normalize(alias) or normalize(alias) in q):
+                        a_norm = normalize(alias)
+                        score = difflib.SequenceMatcher(None, q, a_norm).ratio()
+                        if q and a_norm and min(len(q), len(a_norm)) >= 3 and (q in a_norm or a_norm in q):
                             score = max(score, 0.72)
                         candidates.append((score, f"{hid}:{m['model']}", tag, f"{use_lbl}, 别名={alias}"))
         for r in harnesses_payload.get("retired") or []:
@@ -1925,6 +2104,8 @@ def _fuzzy_suggestions(raw_query, models_payload, harnesses_payload, target_host
     dedup = []
     seen_names = set()
     for score, name, label, extra in candidates:
+        if score < _MIN_FUZZY_SCORE:
+            continue
         if name in seen_names:
             continue
         seen_names.add(name)
@@ -1962,12 +2143,17 @@ def _fetch_performance(base_url=None, cache_dir=None, timeout=None, routes_mod=N
 
 
 def _prepare_host_and_query(raw_query, explicit_host, harnesses_payload, host_aliases):
+    raw_s = str(raw_query).strip()
     if explicit_host and str(explicit_host).strip():
-        return normalize_host(explicit_host, host_aliases), str(raw_query).strip(), True, False
-    extracted_host, rest = extract_host_from_query(raw_query, host_aliases=host_aliases, harnesses_payload=harnesses_payload)
+        target = normalize_host(explicit_host, host_aliases)
+        ext_host, rest = extract_host_from_query(raw_s, host_aliases=host_aliases, harnesses_payload=harnesses_payload)
+        if ext_host is not None and ext_host == target:
+            return target, rest, True, False
+        return target, raw_s, True, False
+    extracted_host, rest = extract_host_from_query(raw_s, host_aliases=host_aliases, harnesses_payload=harnesses_payload)
     if extracted_host is not None:
         return extracted_host, rest, True, True
-    return detect_current_host(host_aliases), str(raw_query).strip(), False, False
+    return detect_current_host(host_aliases), raw_s, False, False
 
 
 def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, now_ts=None):
@@ -2030,8 +2216,8 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
             lines.extend(_retired_lines(item, src_label))
         return "\n".join(lines), 0
 
-    # Explicit host-only or host + all query (e.g. "docker3", "docker3 all", "all docker3", "--host docker3 all")
-    if host_is_explicit and normalize(effective_query) in _HOST_ALL_QUERIES:
+    # Explicit host-only or natural-language host query (e.g. "host-a", "host-a all", "host-a 上能用什么")
+    if host_is_explicit and (normalize(effective_query) in _HOST_ALL_QUERIES or _is_host_only_filler(effective_query)):
         return _render_host_harnesses(
             target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts,
             channel_quotas=channel_quotas,
@@ -2060,6 +2246,49 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
 
     q_norm_eff = normalize(effective_query)
     is_claude_native = q_norm_eff in _CLAUDE_NATIVE_FAMILIES or bool(_CLAUDE_NATIVE_RE.match(q_norm_eff))
+    if not harness_hits and not is_claude_native and harnesses_payload is not None:
+        cross_name_hits = _match_cross_host_harnesses_by_name(
+            effective_query, harnesses_payload, target_host, host_aliases, routes_mod, now_ts
+        )
+        if cross_name_hits:
+            canon_names = []
+            hosts_found = []
+            for h in cross_name_hits:
+                hn = str(h.get("harness") or "").strip()
+                if hn and hn not in canon_names:
+                    canon_names.append(hn)
+                hh = normalize_host(h.get("host") or "", host_aliases)
+                if hh and hh not in hosts_found:
+                    hosts_found.append(hh)
+            display_harness = canon_names[0] if len(canon_names) == 1 else effective_query
+            lines = [f"{target_host} 上没有 {display_harness}；{'、'.join(hosts_found)} 有"]
+            for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
+                if b:
+                    lines.append(b)
+            for h in cross_name_hits:
+                lines.extend(
+                    _format_harness_block(
+                        h, None, harnesses_payload, routes_mod, now_ts,
+                        perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index,
+                    )
+                )
+            if model_hits:
+                lines.append("【直接调 API / 模型（CPA 8317）】")
+                for m in model_hits:
+                    lines.append(_format_model_line(m))
+                    if _model_use(m) != "not_allowed":
+                        perf_entry = _lookup_performance(perf_index, m.get("id")) if perf_index else None
+                        p_line = _format_performance_line(
+                            perf_entry, preferred_use="batch", model_entry=m, channel_quotas=channel_quotas
+                        )
+                        if p_line:
+                            lines.append(p_line)
+                        else:
+                            q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
+                            if q_txt:
+                                lines.append(f"  额度：{q_txt}")
+            return "\n".join(lines), 0
+
     cross_host_hits = []
     if not matched_by_harness_name and not is_claude_native:
         local_active = any(
