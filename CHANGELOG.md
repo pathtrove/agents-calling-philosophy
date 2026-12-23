@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.4.4 (2026-12-23)
+
+### 主要变更
+
+- **退役前缀防误劫持与 `not_allowed` 替代宿主指引（`llm-call.py`）**：
+  - 修复 `_match_status_entry` 对 `retired` 条目的匹配逻辑：传入 `allow_suffix=False`，仅精确匹配完整 `id` 或显式 `aliases`，避免带前缀的下线条目后缀误劫持活跃裸名模型。
+  - 当命中 `usage_policy.use == "not_allowed"` 或受限前缀（`ag/` / `cpa-ag`）时，复用 `agents-query.py` 动态检索在役原生客户端宿主（含别名展开与 `ag/` 渠道回退），在硬拦（exit 2，即使带批准参数也拒绝）提示中直接给出本机或跨机 `<host>/<client>` 与 `launch.command`；端点不可达时优雅降级不报错。
+- **自有账号窗口额度展示（`agents-query.py`）**：
+  - `_format_harness_quota_lines` 与 `_resolve_single_harness_quota` 支持仅有 `quota.windows`（无 `label` / `channel`）的宿主额度渲染：窗名映射为中文（`5h` → `5 小时`、`7d` → `7 天`、`1d` → `1 天`、`session` → `当前窗口`），格式清晰展示剩余百分比/金额、重置时间及共享关系（`shared_with` / `account_group`，过滤含 `@` 字段避免泄露邮箱）。
+- **跨机宿主名查询与收紧模糊候选阈值（`agents-query.py`）**：
+  - 当本机无对应宿主而其他机器存在在役同名（或别名）宿主时，不再返回「未匹配」，直接输出 `<cur_host> 上没有 <harness>；<host1>、<host2> 有` 并紧接完整宿主块（状态、权限、额度、启动命令）。
+  - 为 `_fuzzy_suggestions` 增加最低相似度阈值（`0.50`）与子串加权最小长度限制（`>= 3`），避免无关查询推荐出不相干候选。
+- **自然语言整机查询（`agents-query.py`）**：
+  - 扩展 `extract_host_from_query`、`_prepare_host_and_query` 与 `_is_host_only_filler`：识别「`<host>` 上能用什么」「`<host>` 有什么」「`<host>` 里能跑什么」「what can run on `<host>`?」等口语化整机提问（含同时传入 `--host <host>` 的重复前缀场景），按只问该机器处理并列出宿主状态、额度与启动命令。
+- **复核 `by_use` 性能行渲染（`agents-query.py`）**：
+  - 保留最小样本量阈值（`_PERF_MIN_SAMPLES = 20`）回退 `summary` 的既有契约；在命中独立场景桶时明确附加 `会话` / `批量` 标记，在回退总 `summary` 且存在少样本 `session` / `batch` 数据时附加对应样本计数，仅 `other` 有数据时保持简洁 `各种用法混在一起` 说明。
+
+### 升级说明
+
+- 可直接从 `0.4.3` 升级至 `0.4.4`；升级或回滚时请保留本地凭据目录（credentials）。回滚目标版本为 `v0.4.3`。
+
 ## v0.4.3 (2026-12-23)
 
 ### 主要变更

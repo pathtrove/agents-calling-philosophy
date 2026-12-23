@@ -174,7 +174,7 @@ _GATED_MODEL_PREFIXES = (
 )
 _ASK_FIRST_APIS = {'cpa-suige', 'cpa-fh', 'cpa-zzz', 'cpa-auto-interactive', 'cpa-auto-batch'}
 _DIRECT_APIS = {'cpa-pjlab', 'cpa-auto-free'}
-LLM_CALL_USER_AGENT = 'agents-llm-call/0.4.3'
+LLM_CALL_USER_AGENT = 'agents-llm-call/0.4.4'
 _GEMINI4_400_HINT = (
     '提示：gemini4-* 不支持经 llm-call.py 直接调用（HTTP 400），请改用 cpa-gemini 或 tool-call.py gemini。'
 )
@@ -360,7 +360,7 @@ def _is_local_8317_url(url):
     return _routes().is_local_8317_url(url)
 
 
-def _match_status_entry(items, model_key):
+def _match_status_entry(items, model_key, allow_suffix=True):
     matched = None
     matched_rank = None
     for item in items or []:
@@ -372,7 +372,7 @@ def _match_status_entry(items, model_key):
             rank = 0
         else:
             cand = set()
-            if '/' in raw_id:
+            if allow_suffix and '/' in raw_id:
                 cand.add(_normalize_key(raw_id.rsplit('/', 1)[-1]))
             raw_aliases = item.get('aliases')
             for alias in (raw_aliases if isinstance(raw_aliases, list) else []):
@@ -401,6 +401,138 @@ def _resolve_status_base(base_url, used_cpa_default):
     return _routes().DEFAULT_CPA_BASE_URL
 
 
+def _load_agents_query():
+    import importlib.util
+    aq_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'agents-query.py')
+    spec = importlib.util.spec_from_file_location('agents_query_shared', aq_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _find_native_client_matches(aq, r, model, harnesses_payload, host_aliases, matched_entry=None, api_low=''):
+    if not isinstance(harnesses_payload, dict):
+        return [], []
+    cur_host = aq.detect_current_host(host_aliases)
+    model_hits = [matched_entry] if isinstance(matched_entry, dict) else []
+    alias_hits = []
+    if isinstance(matched_entry, dict):
+        for a in (matched_entry.get('aliases') or []):
+            if isinstance(a, str) and a.strip():
+                alias_hits.append({'id': a.strip()})
+    local = aq._match_harnesses_for_model(
+        model, harnesses_payload, host_aliases,
+        only_host=cur_host, active_only=True, routes_mod=r, model_hits=model_hits,
+    )
+    other = aq._match_harnesses_for_model(
+        model, harnesses_payload, host_aliases,
+        exclude_host=cur_host, active_only=True, routes_mod=r, model_hits=model_hits,
+    )
+    if not local and not other and alias_hits:
+        local = aq._match_harnesses_for_model(
+            model, harnesses_payload, host_aliases,
+            only_host=cur_host, active_only=True, routes_mod=r, model_hits=model_hits + alias_hits,
+        )
+        other = aq._match_harnesses_for_model(
+            model, harnesses_payload, host_aliases,
+            exclude_host=cur_host, active_only=True, routes_mod=r, model_hits=model_hits + alias_hits,
+        )
+    if not local and not other and (model.casefold().startswith('ag/') or api_low == 'cpa-ag'):
+        for h in (harnesses_payload.get('harnesses') or []):
+            if not isinstance(h, dict):
+                continue
+            if str(h.get('harness') or '').strip().casefold() != 'agy':
+                continue
+            if not aq._is_harness_in_service(h, harnesses_payload, r, None):
+                continue
+            q = h.get('quota') if isinstance(h.get('quota'), dict) else {}
+            q_ch = str(q.get('channel') or '').strip().casefold()
+            if q_ch and q_ch != 'ag':
+                continue
+            h_host = aq.normalize_host(h.get('host') or '', host_aliases)
+            if h_host == cur_host:
+                local.append((h, None, False))
+            else:
+                other.append((h, None, False))
+
+    def _dedup(hits):
+        out = []
+        seen = set()
+        for h, m_entry, _ in hits:
+            hid = str(h.get('id') or f"{h.get('host', '?')}/{h.get('harness', '?')}")
+            if hid in seen:
+                continue
+            seen.add(hid)
+            out.append((hid, h))
+        return out
+
+    return _dedup(local), _dedup(other)
+
+
+def _format_not_allowed_message(model, channel_label, note, *, status_base=None, matched_entry=None, api_low='', try_fetch=True):
+    fallback_note = note or '禁用'
+    base_msg = '[已拦截] 模型 %s（通道 %s）策略为 not_allowed，不允许直接调 API（%s）。' % (model, channel_label, fallback_note)
+    if not try_fetch:
+        return base_msg
+    try:
+        r = _routes()
+        harnesses_payload, _ = r.fetch_status_endpoint('harnesses', base_url=status_base)
+        if not isinstance(harnesses_payload, dict):
+            return base_msg
+        aq = _load_agents_query()
+        if aq is None:
+            return base_msg
+        host_aliases = harnesses_payload.get('host_aliases')
+        cur_host = aq.detect_current_host(host_aliases)
+        local_hits, other_hits = _find_native_client_matches(
+            aq, r, model, harnesses_payload, host_aliases, matched_entry=matched_entry, api_low=api_low,
+        )
+        all_hits = local_hits or other_hits
+        if not all_hits:
+            return base_msg
+        clients = []
+        for _, h in all_hits:
+            hn = str(h.get('harness') or '').strip()
+            if hn and hn not in clients:
+                clients.append(hn)
+        client_label = ' / '.join(clients) if clients else '原生客户端'
+        if local_hits:
+            local_ids = ' / '.join(hid for hid, _ in local_hits)
+            lines = [
+                '[已拦截] 模型 %s（通道 %s）策略为 not_allowed，%s 只能在 %s 里用，不许直接调。请在本机改用 %s'
+                % (model, channel_label, model, client_label, local_ids)
+            ]
+            for hid, h in local_hits:
+                launch = h.get('launch') if isinstance(h.get('launch'), dict) else {}
+                cmd = str(launch.get('command') or '').strip()
+                if cmd:
+                    lines.append('  - %s: %s' % (hid, cmd))
+                else:
+                    lines.append('  - %s' % hid)
+            return '\n'.join(lines)
+        hosts = []
+        for _, h in other_hits:
+            hn = aq.normalize_host(h.get('host') or '', host_aliases)
+            if hn and hn not in hosts:
+                hosts.append(hn)
+        lines = [
+            '[已拦截] 模型 %s（通道 %s）策略为 not_allowed，%s 只能在 %s 里用，不许直接调。%s 上没有 %s，去 %s'
+            % (model, channel_label, model, client_label, cur_host, client_label, ' / '.join(hosts))
+        ]
+        for hid, h in other_hits:
+            launch = h.get('launch') if isinstance(h.get('launch'), dict) else {}
+            cmd = str(launch.get('command') or '').strip()
+            if cmd:
+                lines.append('  - %s: %s' % (hid, cmd))
+            else:
+                lines.append('  - %s' % hid)
+        return '\n'.join(lines)
+    except Exception:
+        return base_msg
+
+
 def check_model_policy(model, api, route_notes, local_dir, user_approval, channel_label, base_url='', used_cpa_default=False):
     m = (model or '').strip()
     m_low = m.casefold()
@@ -408,9 +540,30 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
     api_low = api_id.casefold()
 
     if m_low.startswith('ag/') or api_low == 'cpa-ag':
+        env_cpa_early = bool(os.environ.get('AGENTS_CPA_BASE_URL', '').strip())
+        env_harnesses_early = bool(os.environ.get('AGENTS_HARNESSES_URL', '').strip())
+        env_models_early = bool(os.environ.get('AGENTS_MODELS_URL', '').strip())
+        try_fetch_early = env_cpa_early or env_harnesses_early or used_cpa_default or _is_local_8317_url(base_url or channel_label)
+        status_base_early = None if (env_models_early or env_harnesses_early) else _resolve_status_base(base_url or channel_label, used_cpa_default)
+        matched_ag_entry = None
+        if try_fetch_early:
+            try:
+                r_early = _routes()
+                mp_early, _ = r_early.fetch_status_endpoint('models', base_url=status_base_early if not env_models_early else None)
+                if isinstance(mp_early, dict):
+                    matched_ag_entry = _match_status_entry(mp_early.get('data') or [], _normalize_key(m))
+            except Exception:
+                matched_ag_entry = None
         print(
-            '[已拦截] 模型 %s（通道 %s）不允许直接调 API（账号安全限制，仅限原生 agy 客户端）。'
-            % (m, channel_label),
+            _format_not_allowed_message(
+                m,
+                channel_label,
+                '账号安全限制，仅限原生 agy 客户端',
+                status_base=status_base_early if not env_harnesses_early else None,
+                matched_entry=matched_ag_entry,
+                api_low=api_low,
+                try_fetch=try_fetch_early,
+            ),
             file=sys.stderr,
         )
         sys.exit(2)
@@ -453,7 +606,7 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
             print('llm-call: warning: /tools-status/models 不可用且无缓存（%s），仅按静态规则检查。' % err, file=sys.stderr)
     else:
         key = _normalize_key(m)
-        retired_match = _match_status_entry(models_payload.get('retired') or [], key)
+        retired_match = _match_status_entry(models_payload.get('retired') or [], key, allow_suffix=False)
         if retired_match is not None:
             print('[已拦截] 模型 %s（通道 %s）%s' % (m, channel_label, _retired_msg(retired_match)), file=sys.stderr)
             sys.exit(2)
@@ -463,9 +616,18 @@ def check_model_policy(model, api, route_notes, local_dir, user_approval, channe
             policy = matched.get('usage_policy') if isinstance(matched.get('usage_policy'), dict) else {}
             use = str(policy.get('use') or '').strip().casefold()
             if use == 'not_allowed':
+                env_harnesses_url = bool(os.environ.get('AGENTS_HARNESSES_URL', '').strip())
+                h_base = None if env_harnesses_url else status_base
                 print(
-                    '[已拦截] 模型 %s（通道 %s）策略为 not_allowed，不允许直接调 API（%s）。'
-                    % (m, channel_label, matched.get('note') or '禁用'),
+                    _format_not_allowed_message(
+                        m,
+                        channel_label,
+                        matched.get('note') or '禁用',
+                        status_base=h_base,
+                        matched_entry=matched,
+                        api_low=api_low,
+                        try_fetch=should_check_status or env_harnesses_url,
+                    ),
                     file=sys.stderr,
                 )
                 sys.exit(2)
