@@ -665,6 +665,176 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
     return results
 
 
+def _is_harness_in_service(h, harnesses_payload, routes_mod, now_ts):
+    if not isinstance(h, dict) or h.get("installed") is False:
+        return False
+    gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
+    fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
+    eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+    return eff_st != "down"
+
+
+def _harness_model_match_rank(h, m_entry, q_norm, q_comp, q_prefix=None, q_bare=None, q_bare_comp=None):
+    """Return 0 for exact/channel-matched model hit, 1 for bare-model fallback hit, else None."""
+    mname = str(m_entry.get("model") or "").strip()
+    if not mname:
+        return None
+    m_keys = {normalize(mname), _compact_key(mname)}
+    if "/" in mname:
+        short = mname.rsplit("/", 1)[-1]
+        m_keys.add(normalize(short))
+        m_keys.add(_compact_key(short))
+    for alias in _iter_aliases(m_entry):
+        m_keys.add(normalize(alias))
+        m_keys.add(_compact_key(alias))
+    if q_norm in m_keys or (q_comp and q_comp in m_keys):
+        return 0
+    if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+        return 0
+    if q_prefix and q_bare:
+        bare_hit = (
+            q_bare in m_keys
+            or (q_bare_comp and q_bare_comp in m_keys)
+            or (q_bare in _KNOWN_FAMILY_TOKENS and q_bare in _family_tokens(mname))
+        )
+        if bare_hit:
+            ch = _resolve_harness_model_channel(h, mname)
+            ch_norm = normalize(ch) if ch else ""
+            if (ch_norm and ch_norm == q_prefix) or normalize(mname).startswith(f"{q_prefix}/"):
+                return 0
+            return 1
+    return None
+
+
+def _match_harnesses_for_model(
+    query,
+    harnesses_payload,
+    host_aliases,
+    *,
+    exclude_host=None,
+    only_host=None,
+    active_only=False,
+    routes_mod=None,
+    now_ts=None,
+    model_hits=None,
+    strong_only=False,
+):
+    """Match harnesses supporting a model query (including channel/model prefix fallback).
+
+    Prefers exact or channel-matched hits (rank 0) over bare-model fallback hits (rank 1).
+    Returns sorted list of (harness_entry, matched_model_entry, False).
+    """
+    if not isinstance(harnesses_payload, dict):
+        return []
+    q_norm = normalize(query)
+    q_comp = _compact_key(query)
+    if not q_norm:
+        return []
+    known_hosts = _known_host_tokens(harnesses_payload)
+    queries = [(q_norm, q_comp)]
+    seen_q = {q_norm}
+    if "/" in q_norm:
+        left, _ = q_norm.split("/", 1)
+        left_norm = normalize_host(left, host_aliases)
+        if left in known_hosts or left_norm in known_hosts:
+            return []
+    if model_hits:
+        for mh in model_hits:
+            if not isinstance(mh, dict):
+                continue
+            mid = normalize(mh.get("id") or "")
+            if mid and mid not in seen_q:
+                seen_q.add(mid)
+                queries.append((mid, _compact_key(mid)))
+
+    gen_at = harnesses_payload.get("generated_at")
+    fresh_s = harnesses_payload.get("freshness_seconds")
+    items = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
+    strong = []
+    fallback = []
+    seen_pairs = set()
+
+    def _record(rank, h, m_entry):
+        hid = normalize(h.get("id") or f"{h.get('host', '')}/{h.get('harness', '')}")
+        mkey = normalize(m_entry.get("model") or "")
+        pair = (hid, mkey)
+        if pair in seen_pairs:
+            return
+        seen_pairs.add(pair)
+        if rank == 0:
+            strong.append((h, m_entry, False))
+        else:
+            fallback.append((h, m_entry, False))
+
+    for h in items:
+        h_host = normalize_host(h.get("host") or "", host_aliases)
+        if exclude_host is not None and h_host == exclude_host:
+            continue
+        if only_host is not None and h_host != only_host:
+            continue
+        if active_only and not _is_harness_in_service(h, harnesses_payload, routes_mod, now_ts):
+            continue
+        h_models = [m for m in (h.get("models") or []) if isinstance(m, dict)]
+        best_by_model = {}
+        for cq_norm, cq_comp in queries:
+            q_prefix = q_bare = q_bare_comp = None
+            if "/" in cq_norm:
+                p, b = cq_norm.split("/", 1)
+                if p.strip() and b.strip():
+                    q_prefix = p.strip()
+                    q_bare = b.strip()
+                    q_bare_comp = _compact_key(q_bare)
+            for m in h_models:
+                rank = _harness_model_match_rank(
+                    h, m, cq_norm, cq_comp,
+                    q_prefix=q_prefix, q_bare=q_bare, q_bare_comp=q_bare_comp,
+                )
+                if rank is not None:
+                    mkey = normalize(m.get("model") or "")
+                    prev = best_by_model.get(mkey)
+                    if prev is None or rank < prev[0]:
+                        best_by_model[mkey] = (rank, m)
+        if best_by_model:
+            for rank, m in best_by_model.values():
+                _record(rank, h, m)
+            continue
+        def_model = h.get("default_model")
+        if isinstance(def_model, str) and def_model.strip():
+            dm_entry = {"model": def_model.strip(), "use": "ask_first", "note": "未在 models 列表单列，默认须先问用户"}
+            best_dm = None
+            for cq_norm, cq_comp in queries:
+                q_prefix = q_bare = q_bare_comp = None
+                if "/" in cq_norm:
+                    p, b = cq_norm.split("/", 1)
+                    if p.strip() and b.strip():
+                        q_prefix = p.strip()
+                        q_bare = b.strip()
+                        q_bare_comp = _compact_key(q_bare)
+                rank = _harness_model_match_rank(
+                    h, dm_entry, cq_norm, cq_comp,
+                    q_prefix=q_prefix, q_bare=q_bare, q_bare_comp=q_bare_comp,
+                )
+                if rank is not None and (best_dm is None or rank < best_dm):
+                    best_dm = rank
+            if best_dm is not None:
+                _record(best_dm, h, dm_entry)
+
+    chosen = strong if (strong or strong_only) else fallback
+
+    def _sort_key(tup):
+        h = tup[0]
+        eff_st, _, _ = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
+        return (
+            _STATUS_RANK.get(eff_st, 2),
+            normalize_host(h.get("host") or "", host_aliases),
+            normalize(h.get("harness") or ""),
+            normalize(h.get("id") or ""),
+        )
+
+    chosen.sort(key=_sort_key)
+    return chosen
+
+
 def _match_multi_harness_tokens(query, harnesses_payload, target_host, host_aliases, host_is_explicit=False):
     """Match multiple space/comma-separated harness names/aliases on target_host."""
     if not isinstance(harnesses_payload, dict):
@@ -1890,7 +2060,46 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
 
     q_norm_eff = normalize(effective_query)
     is_claude_native = q_norm_eff in _CLAUDE_NATIVE_FAMILIES or bool(_CLAUDE_NATIVE_RE.match(q_norm_eff))
-    if harness_hits or model_hits or is_claude_native:
+    cross_host_hits = []
+    if not matched_by_harness_name and not is_claude_native:
+        local_active = any(
+            _is_harness_in_service(h, harnesses_payload, routes_mod, now_ts)
+            for h, _, _ in harness_hits
+        )
+        if not local_active and "/" in q_norm_eff:
+            local_strong_hits = _match_harnesses_for_model(
+                effective_query, harnesses_payload, host_aliases,
+                only_host=target_host, active_only=True,
+                routes_mod=routes_mod, now_ts=now_ts, model_hits=model_hits,
+                strong_only=True,
+            )
+            if local_strong_hits:
+                existing_pairs = {
+                    (normalize(h.get("id") or ""), normalize((m or {}).get("model") or ""))
+                    for h, m, _ in harness_hits
+                }
+                for tup in local_strong_hits:
+                    key_pair = (normalize(tup[0].get("id") or ""), normalize((tup[1] or {}).get("model") or ""))
+                    if key_pair not in existing_pairs:
+                        harness_hits.append(tup)
+                        existing_pairs.add(key_pair)
+                local_active = True
+            else:
+                local_any_hits = _match_harnesses_for_model(
+                    effective_query, harnesses_payload, host_aliases,
+                    only_host=target_host, active_only=True,
+                    routes_mod=routes_mod, now_ts=now_ts, model_hits=model_hits,
+                )
+                if local_any_hits:
+                    local_active = True
+        if not local_active and harnesses_payload is not None:
+            cross_host_hits = _match_harnesses_for_model(
+                effective_query, harnesses_payload, host_aliases,
+                exclude_host=target_host, active_only=True,
+                routes_mod=routes_mod, now_ts=now_ts, model_hits=model_hits,
+            )
+
+    if harness_hits or model_hits or cross_host_hits or is_claude_native:
         shown_host = target_host
         exact_harness = next(
             (h for h, _, by_h in harness_hits if by_h and normalize(h.get("id") or "") == q_norm_eff),
@@ -1908,6 +2117,12 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
             if is_claude_native:
                 lines.append(f"- {_CLAUDE_NATIVE_NOTE}")
             for h, m_entry, _ in harness_hits:
+                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index))
+        if cross_host_hits:
+            host_word = f"{shown_host} " if host_is_explicit else "本机"
+            miss_word = "无在役对应客户端" if harness_hits else "无对应客户端"
+            lines.append(f"【其他机器可用宿主（{host_word}{miss_word}）】")
+            for h, m_entry, _ in cross_host_hits:
                 lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index))
         if model_hits:
             lines.append("【直接调 API / 模型（CPA 8317）】")
