@@ -848,7 +848,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         p_cpa = self.run_cli("ask", "--", "demo/gpt-6-luna")
         self.assertEqual(p_cpa.returncode, 0, p_cpa.stderr)
         self.assertIn(
-            "实测(24h): 上限 没核到 | 成功率96.0% | 首字1200ms | 速度180.5tok/s | 缓存85.0% | 入0.5/出2/缓读0.1/缓写0.625 USD/1m | 样本25(24h)",
+            "实测(24h): 上限 没核到 | 成功率96.0% | 首字1200ms | 速度180.5tok/s | 缓存85.0% | 入0.5/出2/缓读0.1/缓写0.625 USD/1m | 样本25",
             p_cpa.stdout,
         )
         self.assertNotIn("输入中位", p_cpa.stdout)
@@ -861,7 +861,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertIn("成功率87.5%", p_fb.stdout)
         self.assertIn("缓存 没核到", p_fb.stdout)
         self.assertIn("免费", p_fb.stdout)
-        self.assertIn("样本8(24h)(样本少)", p_fb.stdout)
+        self.assertIn("样本8(样本少)", p_fb.stdout)
         self.assertIn("各种用法混在一起", p_fb.stdout)
         self.assertNotIn("输入中位", p_fb.stdout)
 
@@ -873,7 +873,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertIn("速度 没核到", p_h.stdout)
         self.assertIn("缓存 没核到", p_h.stdout)
         self.assertIn("单价 没核到", p_h.stdout)
-        self.assertIn("样本40(24h)", p_h.stdout)
+        self.assertIn("样本40", p_h.stdout)
         self.assertIn("各种用法混在一起", p_h.stdout)
 
 
@@ -1040,7 +1040,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         p1 = self.run_cli("ask", "--", "demo-free/flash-a")
         self.assertEqual(p1.returncode, 0, p1.stderr)
         self.assertIn(
-            "实测(24h): 上限 128K/64K | 成功率99.2% | 首字420ms | 速度95.3tok/s | 缓存61.0% | 免费 | 样本412(24h)",
+            "实测(24h): 上限 128K/64K | 成功率99.2% | 首字420ms | 速度95.3tok/s | 缓存61.0% | 免费 | 样本412",
             p1.stdout,
         )
         self.assertNotIn("输入中位", p1.stdout)
@@ -1048,14 +1048,14 @@ class DualEndpointQueryTests(unittest.TestCase):
         p2 = self.run_cli("ask", "--", "demo-channel/alpha-1")
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertIn(
-            "实测(24h): 上限 400K/128K(通道可能更短) | 成功率98.0% | 首字880ms | 速度142.5tok/s | 缓存78.4% | 每天 $300 共享额度，不按 token 单独计价 | 样本320(24h) | demo-channel 整组共用: 余$203.4/$300(67.8%)（统计来源: demo-channel）",
+            "实测(24h): 上限 400K/128K(通道可能更短) | 成功率98.0% | 首字880ms | 速度142.5tok/s | 缓存78.4% | 每天 $300 共享额度，不按 token 单独计价 | 样本320 | demo-channel 整组共用: 余$203.4/$300(67.8%)（统计来源: demo-channel）",
             p2.stdout,
         )
 
         p3 = self.run_cli("ask", "--", "demo-alt/beta-1")
         self.assertEqual(p3.returncode, 0, p3.stderr)
         self.assertIn(
-            "实测(24h): 上限 1M/没核到 | 成功率91.7% | 首字1500ms | 速度 没核到 | 缓存 没核到 | 入8/出40 USD/1m | 样本12(24h)(样本少) | 今日余 $120/$300",
+            "实测(24h): 上限 1M/没核到 | 成功率91.7% | 首字1500ms | 速度 没核到 | 缓存 没核到 | 入8/出40 USD/1m | 样本12(样本少) | 今日余 $120/$300",
             p3.stdout,
         )
 
@@ -1063,7 +1063,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p4.returncode, 0, p4.stderr)
         self.assertIn("近 1 小时无实测，可以试", p4.stdout)
         self.assertIn(
-            "实测(24h): 上限 没核到 | 成功率 没核到 | 首字 没核到 | 速度 没核到 | 缓存 没核到 | 按实际走到的通道算 | 样本 没核到(24h)",
+            "实测(24h): 上限 没核到 | 成功率 没核到 | 首字 没核到 | 速度 没核到 | 缓存 没核到 | 按实际走到的通道算 | 样本 没核到",
             p4.stdout,
         )
 
@@ -1089,6 +1089,230 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p2_400.returncode, 0, p2_400.stderr)
         self.assertNotIn("实测(", p2_400.stdout)
         self.assertIn("额度：demo-channel 整组共用: 余$203.4/$300(67.8%)", p2_400.stdout)
+
+
+    def test_perf_exact_id_priority_and_harness_channel_lookup(self):
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "channel_quotas": {
+                "chan-a": {
+                    "limit": 300,
+                    "used": 100,
+                    "remaining": 200,
+                    "unit": "USD",
+                    "remaining_pct": 66.7,
+                    "reset_at": "2026-12-24T00:00:00+08:00",
+                    "shared": "chan-a 共享额度",
+                }
+            },
+            "data": [
+                {
+                    "id": "chan-b/demo-m",
+                    "kind": "model",
+                    "status": "degraded",
+                    "usage_policy": {"use": "ask_first"},
+                    "aliases": ["demo-m"],
+                    "context_tokens": 1000000,
+                    "max_output_tokens": None,
+                },
+                {
+                    "id": "chan-a/demo-m",
+                    "kind": "model",
+                    "status": "ok",
+                    "usage_policy": {"use": "ask_first"},
+                    "aliases": ["pool-a/demo-m"],
+                    "context_tokens": 1050000,
+                    "max_output_tokens": 128000,
+                    "limits_note": "通道可能更短",
+                },
+                {
+                    "id": "pool-a/demo-m",
+                    "kind": "model",
+                    "status": "ok",
+                    "usage_policy": {"use": "ask_first"},
+                    "aliases": [],
+                },
+                {
+                    "id": "demo-m",
+                    "kind": "model",
+                    "status": "ok",
+                    "usage_policy": {"use": "ask_first"},
+                    "aliases": [],
+                },
+                {
+                    "id": "chan-c/solo-m",
+                    "kind": "model",
+                    "status": "ok",
+                    "usage_policy": {"use": "ask_first"},
+                    "aliases": ["solo-m"],
+                    "context_tokens": 500000,
+                },
+            ],
+            "retired": [],
+        }
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-a/toolx",
+                    "host": "host-a",
+                    "harness": "toolx",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "monitored": True,
+                    "checked_at": _iso_offset(-10),
+                    "quota": {"channel": "chan-a"},
+                    "models": [
+                        {"model": "demo-m", "use": "direct", "note": "主用"},
+                        {"model": "solo-m", "use": "direct", "note": "仅chan-c有别名"},
+                    ],
+                },
+                {
+                    "id": "host-a/tooly",
+                    "host": "host-a",
+                    "harness": "tooly",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "monitored": True,
+                    "checked_at": _iso_offset(-10),
+                    "quota": {"channels_by_model": {"demo-m": "chan-a"}},
+                    "models": [
+                        {"model": "demo-m", "use": "direct"},
+                    ],
+                },
+            ],
+            "retired": [],
+        }
+        self.mock.performance_status = 200
+        self.mock.performance_payload = {
+            "window": "24h",
+            "data": [
+                {
+                    "id": "chan-b/demo-m",
+                    "model": "chan-b/demo-m",
+                    "aliases": ["demo-m"],
+                    "pricing": {"display": "输入 $0.10、输出 $0.50"},
+                    "summary": {"sample_count": 13, "error_rate": 0.0, "ttft_p50_ms": 9999, "tps_p50": 80.0, "cache_read_ratio": 0.5},
+                },
+                {
+                    "id": "chan-a/demo-m",
+                    "model": "chan-a/demo-m",
+                    "aliases": ["pool-a/demo-m"],
+                    "pricing": {"display": "每天 $300 共享额度，不按 token 单独计价"},
+                    "summary": {"sample_count": 168, "error_rate": 0.02, "ttft_p50_ms": 3000, "tps_p50": 55.0, "cache_read_ratio": 0.9},
+                },
+                {
+                    "id": "pool-a/demo-m",
+                    "model": "pool-a/demo-m",
+                    "aliases": [],
+                    "pricing": {"display": "按实际走到的通道算"},
+                    "summary": {"sample_count": 0, "error_rate": None, "ttft_p50_ms": None, "tps_p50": None, "cache_read_ratio": None},
+                },
+                {
+                    "id": "demo-m",
+                    "model": "demo-m",
+                    "aliases": [],
+                    "pricing": {"display": "按实际走到的通道算"},
+                    "summary": {"sample_count": 98, "error_rate": 0.02, "ttft_p50_ms": 3400, "tps_p50": 53.0, "cache_read_ratio": 0.94},
+                },
+                {
+                    "id": "chan-c/solo-m",
+                    "model": "chan-c/solo-m",
+                    "aliases": ["solo-m"],
+                    "pricing": {"display": "输入 $9.99"},
+                    "summary": {"sample_count": 7, "error_rate": 0.0, "ttft_p50_ms": 500, "tps_p50": 40.0, "cache_read_ratio": 0.2},
+                },
+            ],
+        }
+
+        p = self.run_cli("ask", "--host", "host-a", "--", "demo-m")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = p.stdout
+        # Exact ID rows must never be shadowed by aliases from chan-b/ or chan-a/
+        self.assertIn("- demo-m [可用", out)
+        demo_block = out.split("- demo-m [可用")[1].split("\n- ")[0]
+        self.assertIn("按实际走到的通道算 | 样本98", demo_block)
+        self.assertNotIn("样本13", demo_block)
+        self.assertNotIn("输入 $0.10", demo_block)
+
+        pool_block = out.split("- pool-a/demo-m [可用")[1].split("\n- ")[0]
+        self.assertIn("按实际走到的通道算 | 样本0(样本少)", pool_block)
+        self.assertNotIn("样本168", pool_block)
+
+        # Harness with quota.channel == chan-a resolves chan-a/demo-m perf AND merges chan-a/demo-m limits
+        toolx_block = out.split("- host-a/toolx：")[1].split("\n- ")[0]
+        self.assertIn("上限 1.05M/128K(通道可能更短)", toolx_block)
+        self.assertIn("每天 $300 共享额度，不按 token 单独计价 | 样本168", toolx_block)
+        self.assertNotIn("样本13", toolx_block)
+        self.assertNotIn("(24h)", toolx_block.split("实测(24h):")[1].splitlines()[0])
+
+        # Harness with quota.channels_by_model also resolves chan-a/demo-m perf AND limits
+        tooly_block = out.split("- host-a/tooly：")[1].split("\n【直接调 API")[0]
+        self.assertIn("上限 1.05M/128K(通道可能更短)", tooly_block)
+        self.assertIn("样本168", tooly_block)
+
+        # Harness model without exact match must NOT blindly pick up chan-c/solo-m via alias
+        p_solo = self.run_cli("ask", "--host", "host-a", "--", "solo-m")
+        self.assertEqual(p_solo.returncode, 0, p_solo.stderr)
+        solo_harness = p_solo.stdout.split("- host-a/toolx：")[1].split("\n【直接调 API")[0]
+        self.assertNotIn("输入 $9.99", solo_harness)
+        self.assertNotIn("样本7", solo_harness)
+
+    def test_retired_prefixed_harness_does_not_hijack_active_bare_name(self):
+        self.mock.harnesses_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-b/toolx",
+                    "host": "host-b",
+                    "harness": "toolx",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "monitored": True,
+                    "checked_at": _iso_offset(-10),
+                    "models": [{"model": "demo-m", "use": "direct"}],
+                },
+            ],
+            "retired": [
+                {
+                    "id": "host-a/toolx",
+                    "aliases": ["host-a-toolx", "legacy/toolx"],
+                    "replacement": "host-b/toolx",
+                    "retired_at": "2026-12-23",
+                    "note": "retired host entry",
+                },
+            ],
+        }
+        self.mock.models_payload = {
+            "schema_version": "1.0",
+            "generated_at": _iso_offset(-10),
+            "freshness_seconds": 3600,
+            "data": [],
+            "retired": [],
+        }
+
+        # Bare name must show active host-b/toolx, NOT get hijacked by retired host-a/toolx
+        p_bare = self.run_cli("ask", "--host", "host-b", "--", "toolx")
+        self.assertEqual(p_bare.returncode, 0, p_bare.stderr)
+        self.assertIn("host-b/toolx", p_bare.stdout)
+        self.assertNotIn("已下线：host-a/toolx", p_bare.stdout)
+
+        # Exact full retired ID and explicit aliases MUST still intercept
+        for q in ("host-a/toolx", "host-a-toolx", "legacy/toolx"):
+            p_ret = self.run_cli("ask", "--host", "host-b", "--", q)
+            self.assertEqual(p_ret.returncode, 0, f"{q}: {p_ret.stderr}")
+            self.assertIn("已下线：host-a/toolx", p_ret.stdout)
 
     def test_mcp_agents_ask_supports_optional_host_and_validation(self):
         mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")

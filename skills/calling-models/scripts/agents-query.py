@@ -490,20 +490,6 @@ def _match_retired(query, models_payload, harnesses_payload):
     q_comp = _compact_key(query)
     if not q_norm:
         return []
-    active_model_keys = set()
-    if isinstance(models_payload, dict):
-        for entry in models_payload.get("data") or []:
-            if not isinstance(entry, dict):
-                continue
-            eid = entry.get("id")
-            if isinstance(eid, str) and eid.strip():
-                eid_str = eid.strip()
-                active_model_keys.add(normalize(eid_str))
-                active_model_keys.add(_compact_key(eid_str))
-                if "/" in eid_str:
-                    e_short = eid_str.rsplit("/", 1)[-1]
-                    active_model_keys.add(normalize(e_short))
-                    active_model_keys.add(_compact_key(e_short))
     merged = {}
     order = []
     for label, payload in (("models", models_payload), ("harnesses", harnesses_payload)):
@@ -518,13 +504,6 @@ def _match_retired(query, models_payload, harnesses_payload):
             if rid_str:
                 keys.add(normalize(rid_str))
                 keys.add(_compact_key(rid_str))
-                if "/" in rid_str:
-                    short = rid_str.rsplit("/", 1)[-1]
-                    short_norm = normalize(short)
-                    short_comp = _compact_key(short)
-                    if short_norm not in active_model_keys and short_comp not in active_model_keys:
-                        keys.add(short_norm)
-                        keys.add(short_comp)
             aliases = _iter_aliases(item)
             for alias in aliases:
                 keys.add(normalize(alias))
@@ -780,28 +759,115 @@ def _build_performance_index(perf_payload):
             break
     if not items:
         return {}
-    idx = {}
+    exact = {}
+    alias = {}
     for entry in items:
         if not isinstance(entry, dict):
             continue
-        for field in ("id", "model"):
-            val = entry.get(field)
-            if isinstance(val, str) and val.strip():
-                idx.setdefault(normalize(val.strip()), entry)
-        for alias in _iter_aliases(entry):
-            idx.setdefault(normalize(alias), entry)
+        eid = entry.get("id")
+        if isinstance(eid, str) and eid.strip():
+            exact.setdefault(normalize(eid.strip()), entry)
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        em = entry.get("model")
+        if isinstance(em, str) and em.strip():
+            exact.setdefault(normalize(em.strip()), entry)
+        for a in _iter_aliases(entry):
+            alias.setdefault(normalize(a), entry)
+    return {"exact": exact, "alias": alias}
+
+
+def _lookup_performance(perf_index, *candidate_ids, allow_alias=True):
+    if not perf_index:
+        return None
+    exact = perf_index.get("exact") if isinstance(perf_index.get("exact"), dict) else {}
+    alias = perf_index.get("alias") if isinstance(perf_index.get("alias"), dict) else {}
+    for cid in candidate_ids:
+        if isinstance(cid, str) and cid.strip():
+            hit = exact.get(normalize(cid.strip()))
+            if hit is not None:
+                return hit
+    if allow_alias:
+        for cid in candidate_ids:
+            if isinstance(cid, str) and cid.strip():
+                hit = alias.get(normalize(cid.strip()))
+                if hit is not None:
+                    return hit
+    return None
+
+
+def _build_models_index(models_payload):
+    if not isinstance(models_payload, dict):
+        return {}
+    idx = {}
+    for entry in models_payload.get("data") or []:
+        if not isinstance(entry, dict):
+            continue
+        eid = entry.get("id")
+        if isinstance(eid, str) and eid.strip():
+            idx.setdefault(normalize(eid.strip()), entry)
     return idx
 
 
-def _lookup_performance(perf_index, *candidate_ids):
-    if not perf_index:
+def _resolve_harness_model_channel(h, model_name):
+    if not isinstance(h, dict):
         return None
-    for cid in candidate_ids:
-        if isinstance(cid, str) and cid.strip():
-            hit = perf_index.get(normalize(cid.strip()))
-            if hit is not None:
-                return hit
+    q = h.get("quota")
+    if not isinstance(q, dict):
+        return None
+    m_norm = normalize(model_name) if isinstance(model_name, str) and model_name.strip() else ""
+    if m_norm:
+        for map_key in ("channels_by_model", "by_model", "models"):
+            mp = q.get(map_key)
+            if not isinstance(mp, dict):
+                continue
+            for mk, mv in mp.items():
+                if normalize(mk) != m_norm:
+                    continue
+                if isinstance(mv, str) and mv.strip():
+                    return mv.strip()
+                if isinstance(mv, dict) and isinstance(mv.get("channel"), str) and mv["channel"].strip():
+                    return mv["channel"].strip()
+    ch = q.get("channel")
+    if isinstance(ch, str) and ch.strip():
+        return ch.strip()
     return None
+
+
+def _lookup_harness_model_perf_and_limits(h, matched_model, perf_index=None, models_index=None):
+    hid = str(h.get("id") or f"{h.get('host', '?')}/{h.get('harness', '?')}").strip() if isinstance(h, dict) else ""
+    m_name = str(matched_model.get("model") or "").strip() if isinstance(matched_model, dict) else ""
+    ch = _resolve_harness_model_channel(h, m_name)
+    perf_cands = []
+    if hid and m_name:
+        perf_cands.append(f"{hid}:{m_name}")
+    if ch and m_name and "/" not in m_name:
+        perf_cands.append(f"{ch}/{m_name}")
+    if m_name:
+        perf_cands.append(m_name)
+    perf_entry = _lookup_performance(perf_index, *perf_cands, allow_alias=False) if perf_index else None
+
+    model_for_limits = matched_model
+    if models_index and isinstance(matched_model, dict):
+        model_cands = []
+        if ch and m_name and "/" not in m_name:
+            model_cands.append(f"{ch}/{m_name}")
+        if m_name:
+            model_cands.append(m_name)
+        backing = None
+        for cid in model_cands:
+            hit = models_index.get(normalize(cid))
+            if hit is not None:
+                backing = hit
+                break
+        if backing is not None:
+            merged = dict(matched_model)
+            for field in ("context_tokens", "max_output_tokens", "limits_note"):
+                if merged.get(field) is None and backing.get(field) is not None:
+                    merged[field] = backing[field]
+            model_for_limits = merged
+    return perf_entry, model_for_limits
 
 
 def _format_token_limit(val):
@@ -1128,9 +1194,9 @@ def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None
 
     win = str(perf_entry.get("window") or window or "24h").strip() or "24h"
     if sample_n is not None:
-        bits.append(f"样本{sample_n}({win})(样本少)" if sample_n < _PERF_MIN_SAMPLES else f"样本{sample_n}({win})")
+        bits.append(f"样本{sample_n}(样本少)" if sample_n < _PERF_MIN_SAMPLES else f"样本{sample_n}")
     else:
-        bits.append(f"样本 没核到({win})")
+        bits.append("样本 没核到")
 
     if mixed:
         bits.append("各种用法混在一起")
@@ -1170,7 +1236,7 @@ def _format_model_line(entry):
     return " | ".join(bits)
 
 
-def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts, perf_index=None, channel_quotas=None):
+def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts, perf_index=None, channel_quotas=None, models_index=None):
     gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
     fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
     eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
@@ -1199,9 +1265,10 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
         note = f"（{_short_note(matched_model['note'], 70)}）" if matched_model.get("note") else ""
         lines.append(f"  模型：{matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
         if perf_index:
-            m_name = matched_model.get("model")
-            perf_entry = _lookup_performance(perf_index, f"{hid}:{m_name}", m_name)
-            p_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=matched_model)
+            perf_entry, model_for_limits = _lookup_harness_model_perf_and_limits(
+                h, matched_model, perf_index=perf_index, models_index=models_index
+            )
+            p_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=model_for_limits)
             if p_line:
                 lines.append(p_line)
         lines.extend(_format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=matched_model))
@@ -1250,7 +1317,7 @@ def _sort_harnesses_by_availability(harnesses, harnesses_payload, routes_mod, no
     return [h for _, h in ranked]
 
 
-def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None, perf_index=None, channel_quotas=None):
+def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None, perf_index=None, channel_quotas=None, models_index=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"指定机器：{target_host}"]
     for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
@@ -1262,7 +1329,7 @@ def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, model
         return "\n".join(lines)
     if matched_entries is not None:
         for h, m_entry, _ in matched_entries:
-            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas))
+            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index))
         return "\n".join(lines)
     all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
     host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
@@ -1415,7 +1482,7 @@ def _collapse_cpa_candidates(candidates):
     return reps
 
 
-def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_index=None, channel_quotas=None):
+def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_index=None, channel_quotas=None, models_index=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"用途：{_PURPOSE_LABELS[purpose]}（{'指定机器' if host_is_explicit else '当前机器'}：{target_host}）"]
     for b in (_source_banner("模型状态", models_meta), _source_banner("宿主状态", harnesses_meta)):
@@ -1512,8 +1579,10 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 stale_note = f" | {stale_reason}" if stale_reason else ""
                 h_line = f"- {hid}:{m.get('model')} [{p_st_label}{stale_note}{mon_note}]"
                 m_name = m.get("model")
-                perf_entry = _lookup_performance(perf_index, f"{hid}:{m_name}", m_name)
-                perf_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=m)
+                perf_entry, model_for_limits = _lookup_harness_model_perf_and_limits(
+                    h, m, perf_index=perf_index, models_index=models_index
+                )
+                perf_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=model_for_limits)
                 extra_lines = _format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=m)
                 cand = {"id": f"{hid}:{m_name}", "rank": st_rank, "kind_rank": 0, "line": h_line, "perf_line": perf_line, "extra_lines": extra_lines}
                 if use == "direct":
@@ -1706,6 +1775,7 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
 def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_payload=None):
 
     perf_index = _build_performance_index(perf_payload)
+    models_index = _build_models_index(models_payload)
     channel_quotas = _get_channel_quotas(models_payload)
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     target_host, effective_query, host_is_explicit, host_from_text = _prepare_host_and_query(
@@ -1743,7 +1813,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
         if multi_hits:
             return _render_host_harnesses(
                 target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts,
-                matched_entries=multi_hits, perf_index=perf_index, channel_quotas=channel_quotas,
+                matched_entries=multi_hits, perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index,
             ), 0
     matched_by_harness_name = any(by_h for _, _, by_h in harness_hits)
     model_hits = _match_model_entries(effective_query, models_payload)
@@ -1775,7 +1845,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
             if is_claude_native:
                 lines.append(f"- {_CLAUDE_NATIVE_NOTE}")
             for h, m_entry, _ in harness_hits:
-                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas))
+                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index))
         if model_hits:
             lines.append("【直接调 API / 模型（CPA 8317）】")
             for m in model_hits:
@@ -1802,7 +1872,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
     if purpose is not None:
         return _render_purpose(
             purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts,
-            perf_index=perf_index, channel_quotas=channel_quotas,
+            perf_index=perf_index, channel_quotas=channel_quotas, models_index=models_index,
         ), 0
 
     # Priority 4: fuzzy top-5 suggestions
