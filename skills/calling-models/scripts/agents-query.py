@@ -5,6 +5,7 @@ import argparse
 import difflib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -489,6 +490,20 @@ def _match_retired(query, models_payload, harnesses_payload):
     q_comp = _compact_key(query)
     if not q_norm:
         return []
+    active_model_keys = set()
+    if isinstance(models_payload, dict):
+        for entry in models_payload.get("data") or []:
+            if not isinstance(entry, dict):
+                continue
+            eid = entry.get("id")
+            if isinstance(eid, str) and eid.strip():
+                eid_str = eid.strip()
+                active_model_keys.add(normalize(eid_str))
+                active_model_keys.add(_compact_key(eid_str))
+                if "/" in eid_str:
+                    e_short = eid_str.rsplit("/", 1)[-1]
+                    active_model_keys.add(normalize(e_short))
+                    active_model_keys.add(_compact_key(e_short))
     merged = {}
     order = []
     for label, payload in (("models", models_payload), ("harnesses", harnesses_payload)):
@@ -505,8 +520,11 @@ def _match_retired(query, models_payload, harnesses_payload):
                 keys.add(_compact_key(rid_str))
                 if "/" in rid_str:
                     short = rid_str.rsplit("/", 1)[-1]
-                    keys.add(normalize(short))
-                    keys.add(_compact_key(short))
+                    short_norm = normalize(short)
+                    short_comp = _compact_key(short)
+                    if short_norm not in active_model_keys and short_comp not in active_model_keys:
+                        keys.add(short_norm)
+                        keys.add(short_comp)
             aliases = _iter_aliases(item)
             for alias in aliases:
                 keys.add(normalize(alias))
@@ -738,6 +756,165 @@ def _model_bare_cmd(entry):
     return f"llm-call.py --api cpa --model {mid} --in <in.jsonl> --out <out.jsonl>"
 
 
+_PERF_MIN_SAMPLES = 10
+_PERF_PRICE_KEYS = (
+    ("入", ("input", "input_per_1m", "input_price", "input_per_mtok")),
+    ("出", ("output", "output_per_1m", "output_price", "output_per_mtok")),
+    ("缓读", ("cache_read", "cache_read_per_1m", "cache_read_price", "cache_read_per_mtok")),
+    ("缓写", ("cache_write", "cache_write_per_1m", "cache_write_price", "cache_write_per_mtok")),
+)
+
+
+def _is_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _build_performance_index(perf_payload):
+    if not isinstance(perf_payload, dict):
+        return {}
+    items = None
+    for key in ("data", "models", "items"):
+        raw = perf_payload.get(key)
+        if isinstance(raw, list):
+            items = raw
+            break
+    if not items:
+        return {}
+    idx = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        for field in ("id", "model"):
+            val = entry.get(field)
+            if isinstance(val, str) and val.strip():
+                idx.setdefault(normalize(val.strip()), entry)
+        for alias in _iter_aliases(entry):
+            idx.setdefault(normalize(alias), entry)
+    return idx
+
+
+def _lookup_performance(perf_index, *candidate_ids):
+    if not perf_index:
+        return None
+    for cid in candidate_ids:
+        if isinstance(cid, str) and cid.strip():
+            hit = perf_index.get(normalize(cid.strip()))
+            if hit is not None:
+                return hit
+    return None
+
+
+def _format_pricing(perf_entry, model_entry=None):
+    pricing = perf_entry.get("pricing") if isinstance(perf_entry, dict) else None
+    if isinstance(pricing, dict):
+        p_status = str(pricing.get("status") or "").strip().casefold()
+        if pricing.get("verified") is False or p_status in ("unverified", "unknown"):
+            return "单价未核验"
+        if (
+            pricing.get("free") is True
+            or pricing.get("is_free") is True
+            or p_status == "free"
+            or str(pricing.get("billing") or "").strip().casefold() == "free"
+        ):
+            return "免费"
+        parts = []
+        vals = []
+        has_io = False
+        for label, keys in _PERF_PRICE_KEYS:
+            found = None
+            for k in keys:
+                if _is_num(pricing.get(k)):
+                    found = float(pricing[k])
+                    break
+            if found is not None:
+                if label in ("入", "出"):
+                    has_io = True
+                vals.append(found)
+                parts.append(f"{label}{found:g}")
+        if parts:
+            if has_io and all(v == 0.0 for v in vals):
+                return "免费"
+            cur = str(pricing.get("currency") or "").strip()
+            unit = str(pricing.get("unit") or "").strip()
+            if unit.lower().startswith("per_"):
+                unit = unit[4:]
+            elif unit.lower().startswith("per "):
+                unit = unit[4:].strip()
+            price_txt = "/".join(parts)
+            if cur and unit:
+                return f"{price_txt} {cur}/{unit}"
+            if cur:
+                return f"{price_txt} {cur}"
+            return price_txt
+        return "单价未核验"
+    for src in (perf_entry, model_entry):
+        if isinstance(src, dict):
+            policy = src.get("usage_policy")
+            if isinstance(policy, dict) and str(policy.get("billing") or "").strip().casefold() == "free":
+                return "免费"
+    return "单价未核验"
+
+
+def _format_performance_line(perf_entry, preferred_use="batch", model_entry=None, window="24h"):
+    if not isinstance(perf_entry, dict):
+        return None
+    summary = perf_entry.get("summary") if isinstance(perf_entry.get("summary"), dict) else None
+    by_use = perf_entry.get("by_use") if isinstance(perf_entry.get("by_use"), dict) else None
+    mixed = False
+    bucket = None
+    if by_use is not None:
+        cand = by_use.get(preferred_use) if isinstance(by_use.get(preferred_use), dict) else None
+        cand_n = cand.get("sample_count") if cand is not None else None
+        if cand is not None and _is_num(cand_n) and cand_n >= _PERF_MIN_SAMPLES:
+            bucket = cand
+        elif summary is not None:
+            bucket = summary
+            mixed = True
+        else:
+            bucket = cand
+    else:
+        bucket = summary
+
+    bits = []
+    sample_n = None
+    if isinstance(bucket, dict):
+        raw_n = bucket.get("sample_count")
+        if _is_num(raw_n):
+            sample_n = int(raw_n)
+        err_rate = bucket.get("error_rate")
+        succ_n = bucket.get("success_count")
+        if _is_num(err_rate):
+            bits.append(f"成功率{(1.0 - float(err_rate)) * 100.0:.1f}%")
+        elif _is_num(succ_n) and sample_n is not None and sample_n > 0:
+            bits.append(f"成功率{(float(succ_n) / float(sample_n)) * 100.0:.1f}%")
+        ttft = bucket.get("ttft_p50_ms")
+        if _is_num(ttft):
+            bits.append(f"首字{int(round(float(ttft)))}ms")
+        tps = bucket.get("tps_p50")
+        if _is_num(tps):
+            bits.append(f"速度{float(tps):.1f}tok/s")
+        cache_ratio = bucket.get("cache_read_ratio")
+        if _is_num(cache_ratio):
+            bits.append(f"缓存{float(cache_ratio) * 100.0:.1f}%")
+
+    price_txt = _format_pricing(perf_entry, model_entry=model_entry)
+    if price_txt:
+        bits.append(price_txt)
+
+    if sample_n is not None:
+        bits.append(f"样本{sample_n}(样本少)" if sample_n < _PERF_MIN_SAMPLES else f"样本{sample_n}")
+    if isinstance(bucket, dict):
+        in_p50 = bucket.get("input_tokens_p50")
+        if _is_num(in_p50):
+            bits.append(f"输入中位{int(round(float(in_p50)))}tok")
+    if mixed:
+        bits.append("各种用法混在一起")
+    if not bits:
+        return None
+    win = str(perf_entry.get("window") or window or "24h").strip() or "24h"
+    return f"  实测({win}): " + " | ".join(bits)
+
+
 def _format_model_line(entry):
     mid = str(entry.get("id") or "")
     st = str(entry.get("status") or "unknown").strip().casefold()
@@ -762,7 +939,7 @@ def _format_model_line(entry):
     return " | ".join(bits)
 
 
-def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts):
+def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_ts, perf_index=None):
     gen_at = harnesses_payload.get("generated_at") if isinstance(harnesses_payload, dict) else None
     fresh_s = harnesses_payload.get("freshness_seconds") if isinstance(harnesses_payload, dict) else None
     eff_st, _, stale_reason = effective_harness_status(h, gen_at, fresh_s, now_ts=now_ts, routes_mod=routes_mod)
@@ -790,6 +967,12 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
         use = _harness_model_use(matched_model)
         note = f"（{_short_note(matched_model['note'], 70)}）" if matched_model.get("note") else ""
         lines.append(f"  模型：{matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
+        if perf_index:
+            m_name = matched_model.get("model")
+            perf_entry = _lookup_performance(perf_index, f"{hid}:{m_name}", m_name)
+            p_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=matched_model)
+            if p_line:
+                lines.append(p_line)
     else:
         listed = h.get("models") or []
         if listed:
@@ -834,7 +1017,7 @@ def _sort_harnesses_by_availability(harnesses, harnesses_payload, routes_mod, no
     return [h for _, h in ranked]
 
 
-def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None):
+def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=None, perf_index=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"指定机器：{target_host}"]
     for b in (_source_banner("宿主状态", harnesses_meta), _source_banner("模型状态", models_meta)):
@@ -846,7 +1029,7 @@ def _render_host_harnesses(target_host, harnesses_payload, harnesses_meta, model
         return "\n".join(lines)
     if matched_entries is not None:
         for h, m_entry, _ in matched_entries:
-            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts))
+            lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index))
         return "\n".join(lines)
     all_h = [h for h in (harnesses_payload.get("harnesses") or []) if isinstance(h, dict)]
     host_h = [h for h in all_h if normalize_host(h.get("host") or "", host_aliases) == target_host]
@@ -999,7 +1182,7 @@ def _collapse_cpa_candidates(candidates):
     return reps
 
 
-def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
+def _render_purpose(purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_index=None):
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     lines = [f"用途：{_PURPOSE_LABELS[purpose]}（{'指定机器' if host_is_explicit else '当前机器'}：{target_host}）"]
     for b in (_source_banner("模型状态", models_meta), _source_banner("宿主状态", harnesses_meta)):
@@ -1036,7 +1219,9 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
             st_label = _MODEL_STATUS_LABELS.get(st, st or "近期没用过，可以试")
             conc = f" 并发{m['suggested_concurrency']}" if m.get("suggested_concurrency") is not None else ""
             item_line = f"- {mid} [{st_label}]{conc} `{_model_bare_cmd(m)}`"
-            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line}
+            perf_entry = _lookup_performance(perf_index, mid)
+            perf_line = _format_performance_line(perf_entry, preferred_use="batch", model_entry=m)
+            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line}
             if use == "direct":
                 direct_cpa.append(cand)
             else:
@@ -1088,7 +1273,10 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 mon_note = " | 未监控" if h.get("monitored") is False and eff_st == "unknown" else ""
                 stale_note = f" | {stale_reason}" if stale_reason else ""
                 h_line = f"- {hid}:{m.get('model')} [{p_st_label}{stale_note}{mon_note}]"
-                cand = {"id": f"{hid}:{m.get('model')}", "rank": st_rank, "kind_rank": 0, "line": h_line}
+                m_name = m.get("model")
+                perf_entry = _lookup_performance(perf_index, f"{hid}:{m_name}", m_name)
+                perf_line = _format_performance_line(perf_entry, preferred_use="session", model_entry=m)
+                cand = {"id": f"{hid}:{m_name}", "rank": st_rank, "kind_rank": 0, "line": h_line, "perf_line": perf_line}
                 if use == "direct":
                     direct_harness.append(cand)
                 else:
@@ -1104,10 +1292,14 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
     )
 
     def _cap(items, limit=4):
-        texts = [c["line"] for c in items]
-        if len(texts) <= limit:
-            return texts
-        return texts[:limit] + [f"- ...另 {len(texts) - limit} 项"]
+        out = []
+        for c in items[:limit]:
+            out.append(c["line"])
+            if c.get("perf_line"):
+                out.append(c["perf_line"])
+        if len(items) > limit:
+            out.append(f"- ...另 {len(items) - limit} 项")
+        return out
 
     if direct_all:
         lines.append("不用先问（direct）：")
@@ -1212,6 +1404,20 @@ def _fetch_both(base_url=None, cache_dir=None, timeout=None, routes_mod=None):
     return models_payload, models_meta, harnesses_payload, harnesses_meta
 
 
+def _fetch_performance(base_url=None, cache_dir=None, timeout=None, routes_mod=None, window="24h"):
+    if routes_mod is None:
+        routes_mod = _load_routes_module()
+    fn = getattr(routes_mod, "fetch_performance_endpoint", None)
+    if not callable(fn):
+        return None
+    t = routes_mod.DEFAULT_STATUS_TIMEOUT if timeout is None else timeout
+    try:
+        payload, _meta = fn(base_url=base_url, cache_dir=cache_dir, timeout=t, window=window)
+        return payload
+    except Exception:
+        return None
+
+
 def _prepare_host_and_query(raw_query, explicit_host, harnesses_payload, host_aliases):
     if explicit_host and str(explicit_host).strip():
         return normalize_host(explicit_host, host_aliases), str(raw_query).strip(), True, False
@@ -1242,8 +1448,12 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
             msg = f"{msg}\n{creds_notice}"
         return msg, 2
 
+    perf_payload = _fetch_performance(
+        base_url=base_url, cache_dir=cache_dir, timeout=timeout, routes_mod=routes_mod
+    )
     text, rc = _render_ask_with_payloads(
-        name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+        name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts,
+        perf_payload=perf_payload,
     )
     if not has_creds:
         text = f"{creds_notice}\n{text}"
@@ -1252,8 +1462,9 @@ def ask_query(name, *, host=None, base_url=None, cache_dir=None, timeout=None, n
     return text, rc
 
 
-def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts):
+def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts, perf_payload=None):
 
+    perf_index = _build_performance_index(perf_payload)
     host_aliases = harnesses_payload.get("host_aliases") if isinstance(harnesses_payload, dict) else None
     target_host, effective_query, host_is_explicit, host_from_text = _prepare_host_and_query(
         name, host, harnesses_payload, host_aliases
@@ -1288,7 +1499,8 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
         )
         if multi_hits:
             return _render_host_harnesses(
-                target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts, matched_entries=multi_hits
+                target_host, harnesses_payload, harnesses_meta, models_meta, routes_mod, now_ts,
+                matched_entries=multi_hits, perf_index=perf_index,
             ), 0
     matched_by_harness_name = any(by_h for _, _, by_h in harness_hits)
     model_hits = _match_model_entries(effective_query, models_payload)
@@ -1320,11 +1532,16 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
             if is_claude_native:
                 lines.append(f"- {_CLAUDE_NATIVE_NOTE}")
             for h, m_entry, _ in harness_hits:
-                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts))
+                lines.extend(_format_harness_block(h, m_entry, harnesses_payload, routes_mod, now_ts, perf_index=perf_index))
         if model_hits:
             lines.append("【直接调 API / 模型（CPA 8317）】")
             for m in model_hits:
                 lines.append(_format_model_line(m))
+                if _model_use(m) != "not_allowed" and perf_index:
+                    perf_entry = _lookup_performance(perf_index, m.get("id"))
+                    p_line = _format_performance_line(perf_entry, preferred_use="batch", model_entry=m)
+                    if p_line:
+                        lines.append(p_line)
         return "\n".join(lines), 0
 
     # Priority 3: dynamic purpose match
@@ -1335,7 +1552,8 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
         ), 0
     if purpose is not None:
         return _render_purpose(
-            purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts
+            purpose, target_host, host_is_explicit, models_payload, models_meta, harnesses_payload, harnesses_meta, routes_mod, now_ts,
+            perf_index=perf_index,
         ), 0
 
     # Priority 4: fuzzy top-5 suggestions

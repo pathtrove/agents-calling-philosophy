@@ -173,7 +173,7 @@ def _sample_models_payload():
         "generated_at": _iso_offset(-30),
         "data": [
             {
-                "id": "boyue/gpt-6-luna",
+                "id": "demo/gpt-6-luna",
                 "aliases": ["gpt-6-luna", "luna"],
                 "status": "ok",
                 "usage_policy": {"billing": "paid", "use": "direct"},
@@ -290,10 +290,19 @@ class StanceEvaluatorTests(unittest.TestCase):
         self.assertFalse(AG._jev_answers_approved({"d": {"noul": 1.0}, "a": {"noul": 1.0}, "y": {"noul": 1.0}, "r": {"noul": 0.95}}))
 
     def test_expensive_family_classification(self):
-        for cheap in ("haiku", "claude-haiku-5-5", "gpt-6-luna", "boyue/gpt-6-luna", "boyue/glm-5.3-flash", "Gemini Helium (High)", "auto-free/deepseek-flash"):
+        for cheap in ("haiku", "claude-haiku-5-5", "gpt-6-luna", "auto-free/glm-5.3-flash", "Gemini Helium (High)", "auto-free/deepseek-flash"):
             self.assertIsNone(AG.classify_expensive_family(cheap), cheap)
         for exp in ("opus", "sonnet", "fable", "astra", "grok-3", "kimi-k2", "glm-5", "argon", "gemini-4-neon", "gemini-4-carbon", "gemini-2.5-pro"):
             self.assertIsNotNone(AG.classify_expensive_family(exp), exp)
+        self.assertIn("boyue", AG.CHANNEL_PREFIX_NAMES)
+        for blocked_fb in (
+            "boyue/gpt-6-luna",
+            "boyue/deepseek-flash",
+            "boyue/gemini-3.8-flash",
+            "boyue/glm-5.3-flash",
+            "suige/gpt-6-luna",
+        ):
+            self.assertFalse(AG.is_known_direct_fallback_model(blocked_fb), blocked_fb)
 
     def test_secret_scrubbing(self):
         s = AG.scrub_secrets("token=sk-EXAMPLE00000000000000 Bearer abcdefghij12345 api_key=mysecretval")
@@ -941,7 +950,7 @@ class GuardCliCommandTests(unittest.TestCase):
             "dsh 'hi'",
             "claude -p --model haiku 'hi'",
             "agy --model 'Gemini Helium (High)' 'hi'",
-            "env -u CLAUDE_CODE_SESSION_ID python3 llm-call.py --model boyue/gpt-6-luna --dry-run",
+            "env -u CLAUDE_CODE_SESSION_ID python3 llm-call.py --model wb/deepseek-flash --dry-run",
         ):
             with self.subTest(cmd=cmd):
                 self.assert_claude_allowed(self._run_claude("Bash", {"command": cmd}))
@@ -2236,7 +2245,6 @@ class Commit4HardeningTests(unittest.TestCase):
             "agy --model ag/gemini-helium-high -p x",
             "python3 /x/llm-call.py --in a --out b --api cpa --model wb/deepseek-flash",
             "python3 /x/llm-call.py --in a --out b --api cpa --model yf/deepseek-flash",
-            "python3 /x/llm-call.py --in a --out b --api cpa --model boyue/gpt-6-luna",
         ]
         for cmd in allow_offline:
             with self.subTest(allow_offline=cmd):
@@ -2247,6 +2255,8 @@ class Commit4HardeningTests(unittest.TestCase):
             "codex exec -m gpt-6.2-sol x",
             "claude -p --model foo-9 x",
             "codex exec -m gpt-6.3-astra x",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model boyue/gpt-6-luna",
+            "python3 /x/llm-call.py --in a --out b --api cpa --model suige/gpt-6-luna",
             "python3 /x/llm-call.py --in a --out b --api cpa --model unregistered-xyz",
         ]
         for cmd in deny_offline:
@@ -2666,7 +2676,7 @@ class Commit5ClosingFixesTests(unittest.TestCase):
                 "usage_policy": {"billing": "mixed", "use": "ask_first"},
             },
             {
-                "id": "boyue/ambig-flash",
+                "id": "demo/ambig-flash",
                 "aliases": ["ambig-flash"],
                 "status": "ok",
                 "usage_policy": {"billing": "free", "use": "direct"},

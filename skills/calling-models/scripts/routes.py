@@ -45,7 +45,6 @@ _DEFAULT_V1_ROUTE_IDS = (
     'cpa',
     'cpa-v1',
     'cpa-8317',
-    'cpa-boyue',
     'cpa-pjlab',
     'cpa-auto-free',
     'cpa-yf',
@@ -244,7 +243,7 @@ def usable(rows):
 def resolve_cpa_route(api, base_url=None):
     """Resolve a standard CPA --api name to (base_url, wire, token_env, notes), or None."""
     api_low = (api or '').strip().casefold()
-    if not api_low or api_low == 'cpa-ag':
+    if not api_low or api_low in ('cpa-ag', 'cpa-boyue'):
         return None
     base = cpa_base_url(base_url)
     if api_low in _DEFAULT_TOOL_ROUTE_IDS:
@@ -293,7 +292,133 @@ def _valid_status_payload(kind, payload):
         return isinstance(payload.get('data'), list)
     if kind == 'harnesses':
         return isinstance(payload.get('harnesses'), list)
+    if kind == 'performance':
+        return any(isinstance(payload.get(k), list) for k in ('data', 'models', 'items'))
     return False
+
+
+def performance_endpoint_url(base_url=None, window='24h'):
+    if base_url is None:
+        override = os.environ.get('AGENTS_PERFORMANCE_URL', '').strip()
+        if override:
+            if '@' in override or '#' in override:
+                raise RuntimeError('performance URL must not contain "@" or "#"')
+            parsed = urllib.parse.urlsplit(override)
+            if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+                raise RuntimeError('performance URL is not a valid HTTP(S) URL')
+            return override
+    base = cpa_base_url(base_url)
+    win = urllib.parse.quote(str(window or '24h').strip() or '24h', safe='')
+    return '%s/tools-status/performance?window=%s' % (base, win)
+
+
+def fetch_performance_endpoint(
+    *,
+    base_url=None,
+    cache_dir=None,
+    timeout=DEFAULT_STATUS_TIMEOUT,
+    token=None,
+    no_cache=None,
+    window='24h',
+):
+    """Fetch <CPA_BASE>/tools-status/performance?window=<window> with atomic cache fallback.
+
+    Returns (payload_or_None, meta). HTTP errors (including legacy 400) or network issues
+    never raise and silently degrade to cache or unavailable.
+    """
+    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        timeout = DEFAULT_STATUS_TIMEOUT
+
+    try:
+        url = performance_endpoint_url(base_url=base_url, window=window)
+    except RuntimeError as exc:
+        return None, {
+            'source': 'unavailable',
+            'kind': 'performance',
+            'url': None,
+            'generated_at': None,
+            'cached_at': None,
+            'error': str(exc),
+            'cache_warning': None,
+        }
+
+    skip_cache = status_no_cache(no_cache)
+    cpath = os.path.join(status_cache_dir(cache_dir), 'performance.json')
+
+    effective_token = token
+    if effective_token is None and is_loopback_url(url):
+        plugin_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+        effective_token = read_credential_optional(credentials_file(plugin_dir), DEFAULT_CPA_TOKEN_ENV)
+
+    headers = {'Accept': 'application/json'}
+    if effective_token:
+        headers['Authorization'] = 'Bearer ' + effective_token
+
+    handlers = [_NoRedirect()]
+    if is_loopback_url(url):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+
+    err_summary = None
+    try:
+        req = urllib.request.Request(url, headers=headers, method='GET')
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+        payload = json.loads(raw.decode('utf-8'))
+        if not _valid_status_payload('performance', payload):
+            raise RuntimeError('返回 JSON 结构不符合 performance 契约')
+        cache_warning = None
+        if not skip_cache:
+            try:
+                _write_json_atomic(cpath, {'url': url, 'cached_at': _utc_now_iso(), 'payload': payload},
+                                   prefix='.performance_')
+            except OSError as exc:
+                cache_warning = '缓存写入失败 (%s)' % type(exc).__name__
+        return payload, {
+            'source': 'live',
+            'kind': 'performance',
+            'url': url,
+            'generated_at': payload.get('generated_at'),
+            'cached_at': None,
+            'error': None,
+            'cache_warning': cache_warning,
+        }
+    except Exception as exc:
+        err_summary = _summarize_fetch_error(exc, token=effective_token)
+
+    if skip_cache:
+        return None, {
+            'source': 'unavailable',
+            'kind': 'performance',
+            'url': url,
+            'generated_at': None,
+            'cached_at': None,
+            'error': err_summary,
+            'cache_warning': None,
+        }
+
+    cached, cache_err = _read_status_cache(cpath, 'performance', url)
+    if cached is not None:
+        payload = cached['payload']
+        return payload, {
+            'source': 'cache',
+            'kind': 'performance',
+            'url': url,
+            'generated_at': payload.get('generated_at'),
+            'cached_at': cached['cached_at'],
+            'error': err_summary,
+            'cache_warning': None,
+        }
+    detail = err_summary if not cache_err else '%s; %s' % (err_summary, cache_err)
+    return None, {
+        'source': 'unavailable',
+        'kind': 'performance',
+        'url': url,
+        'generated_at': None,
+        'cached_at': None,
+        'error': detail,
+        'cache_warning': None,
+    }
 
 
 def _write_json_atomic(path, record, prefix='.status_'):

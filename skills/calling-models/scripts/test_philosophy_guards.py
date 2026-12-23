@@ -42,7 +42,7 @@ def _sample_models_payload():
         "usage_policy_source": "pathtrove-docs/网关使用说明.md#模型通道",
         "data": [
             {
-                "id": "boyue/gpt-6-luna",
+                "id": "demo/gpt-6-luna",
                 "aliases": ["gpt-6-luna", "luna"],
                 "type": "chat",
                 "entry_kind": "chat",
@@ -429,10 +429,13 @@ class _DualMockServer:
     def __init__(self):
         self.models_status = 200
         self.harnesses_status = 200
+        self.performance_status = 400
         self.chat_status = 400
         self.models_payload = _sample_models_payload()
         self.harnesses_payload = _sample_harnesses_payload()
+        self.performance_payload = {"error": "model query parameter is required"}
         self.chat_calls = 0
+        self.chat_headers = []
         self.jev_calls = 0
         outer = self
 
@@ -444,6 +447,9 @@ class _DualMockServer:
                 elif self.path == "/tools-status/harnesses":
                     code = outer.harnesses_status
                     body = json.dumps(outer.harnesses_payload if code == 200 else {"error": "down"}, ensure_ascii=False).encode("utf-8")
+                elif self.path.startswith("/tools-status/performance"):
+                    code = outer.performance_status
+                    body = json.dumps(outer.performance_payload if code == 200 else {"error": "model query parameter is required"}, ensure_ascii=False).encode("utf-8")
                 else:
                     code = 404
                     body = b"{}"
@@ -497,6 +503,7 @@ class _DualMockServer:
                         self.end_headers()
                     return
                 outer.chat_calls += 1
+                outer.chat_headers.append({k.casefold(): v for k, v in self.headers.items()})
                 body = json.dumps({"error": {"message": "forced failure"}}).encode("utf-8")
                 self.send_response(outer.chat_status)
                 self.send_header("Content-Type", "application/json")
@@ -651,11 +658,11 @@ class DualEndpointQueryTests(unittest.TestCase):
 
     def test_all_five_purposes_and_overview_are_dynamic(self):
         cases = (
-            ("强模型 复核", ["gemini4-carbon", "cpa-gemini --model gemini4-carbon", "boyue/gpt-6-luna", "须先问文浩"]),
+            ("强模型 复核", ["gemini4-carbon", "cpa-gemini --model gemini4-carbon", "demo/gpt-6-luna", "须先问文浩"]),
             ("看图", ["d3-ultra", "tool-call.py jev --model d3-ultra", "gemini4-carbon", "看不到图", "wb/glm-5.3-flash"]),
             ("批量判定", ["d3-ultra", "tool-call.py jev --model d3-ultra", "vela→d3-ultra", "128"]),
             ("文档解析", ["oxr", "tool-call.py oxr --file", "mineru", "tool-call.py mineru --file"]),
-            ("写代码 便宜", ["wsl/codex:gpt-6-luna", "boyue/gpt-6-luna", "yf/deepseek-flash"]),
+            ("写代码 便宜", ["wsl/codex:gpt-6-luna", "demo/gpt-6-luna", "yf/deepseek-flash"]),
             ("现在哪些能用", ["wsl/codex", "wsl/claude", "ok=", "degraded="]),
         )
         for q, expects in cases:
@@ -738,10 +745,10 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p_nf.returncode, 1)
         self.assertIn("相近候选", p_nf.stderr)
 
-        p_res = self.run_cli("resolve", "--json", "--", "boyue/gpt-6-luna")
+        p_res = self.run_cli("resolve", "--json", "--", "demo/gpt-6-luna")
         self.assertEqual(p_res.returncode, 0, p_res.stderr)
         d = json.loads(p_res.stdout)
-        self.assertEqual(d["id"], "boyue/gpt-6-luna")
+        self.assertEqual(d["id"], "demo/gpt-6-luna")
         self.assertEqual(d["state"], "available")
         self.assertFalse(d["ask_first"])
 
@@ -752,6 +759,120 @@ class DualEndpointQueryTests(unittest.TestCase):
         p_amb = self.run_cli("resolve", "--json", "--", "astra")
         self.assertEqual(p_amb.returncode, 1)
         self.assertEqual(json.loads(p_amb.stdout)["status"], "ambiguous")
+
+    def test_retired_short_name_does_not_hijack_active_model(self):
+        payload = _sample_models_payload()
+        payload["retired"].append({
+            "id": "boyue/gpt-6-luna",
+            "aliases": [],
+            "replacement": "demo/gpt-6-luna",
+            "note": "legacy channel retired",
+        })
+        self.mock.models_payload = payload
+
+        # Short name matches active demo/gpt-6-luna -> must NOT be hijacked as retired
+        p_short = self.run_cli("ask", "--", "gpt-6-luna")
+        self.assertEqual(p_short.returncode, 0, p_short.stderr)
+        self.assertIn("demo/gpt-6-luna", p_short.stdout)
+        self.assertNotIn("已下线", p_short.stdout)
+
+        # Explicit full retired ID -> MUST still match retired
+        p_full = self.run_cli("ask", "--", "boyue/gpt-6-luna")
+        self.assertEqual(p_full.returncode, 0, p_full.stderr)
+        self.assertIn("已下线", p_full.stdout)
+        self.assertIn("boyue/gpt-6-luna", p_full.stdout)
+
+    def test_performance_lines_by_use_fallback_pricing_and_400_degradation(self):
+        # 1. Default mock returns legacy HTTP 400 -> ask succeeds silently with no error banner
+        self.mock.performance_status = 400
+        p_400 = self.run_cli("ask", "--", "demo/gpt-6-luna")
+        self.assertEqual(p_400.returncode, 0, p_400.stderr)
+        self.assertNotIn("实测(", p_400.stdout)
+        self.assertNotIn("performance", p_400.stdout.lower())
+
+        # 2. Full performance payload covering by_use batch/session, fallback, low-sample, null omission, pricing
+        self.mock.performance_status = 200
+        self.mock.performance_payload = {
+            "window": "24h",
+            "data": [
+                {
+                    "id": "demo/gpt-6-luna",
+                    "pricing": {"currency": "USD", "unit": "per_1m", "input": 0.5, "output": 2.0, "cache_read": 0.1, "cache_write": 0.625, "verified": True},
+                    "summary": {"sample_count": 100, "error_rate": 0.5, "ttft_p50_ms": 9999, "tps_p50": 10.0},
+                    "by_use": {
+                        "batch": {
+                            "sample_count": 25,
+                            "error_rate": 0.04,
+                            "ttft_p50_ms": 1200,
+                            "tps_p50": 180.5,
+                            "cache_read_ratio": 0.85,
+                            "input_tokens_p50": 1500,
+                        },
+                        "session": {
+                            "sample_count": 30,
+                            "error_rate": 0.10,
+                            "ttft_p50_ms": 800,
+                            "tps_p50": None,
+                            "cache_read_ratio": None,
+                            "input_tokens_p50": 900,
+                        },
+                    },
+                },
+                {
+                    "id": "yf/deepseek-flash",
+                    "pricing": {"free": True},
+                    "summary": {
+                        "sample_count": 8,
+                        "success_count": 7,
+                        "ttft_p50_ms": 1600,
+                        "tps_p50": 220.0,
+                        "cache_read_ratio": None,
+                        "input_tokens_p50": 1100,
+                    },
+                    "by_use": {
+                        "batch": {"sample_count": 3, "error_rate": 0.0},
+                    },
+                },
+                {
+                    "id": "wsl/codex:gpt-6-luna",
+                    "pricing": {"verified": False},
+                    "summary": {"sample_count": 40, "error_rate": 0.05, "ttft_p50_ms": 1000},
+                    "by_use": {
+                        "session": {"sample_count": 15, "error_rate": 0.0, "ttft_p50_ms": 750, "tps_p50": 95.0, "input_tokens_p50": 600},
+                    },
+                },
+            ],
+        }
+
+        # Direct CPA model uses by_use["batch"] and formatted paid pricing
+        p_cpa = self.run_cli("ask", "--", "demo/gpt-6-luna")
+        self.assertEqual(p_cpa.returncode, 0, p_cpa.stderr)
+        self.assertIn("实测(24h):", p_cpa.stdout)
+        self.assertIn("成功率96.0%", p_cpa.stdout)
+        self.assertIn("首字1200ms", p_cpa.stdout)
+        self.assertIn("速度180.5tok/s", p_cpa.stdout)
+        self.assertIn("缓存85.0%", p_cpa.stdout)
+        self.assertIn("入0.5/出2/缓读0.1/缓写0.625 USD/1m", p_cpa.stdout)
+        self.assertIn("样本25", p_cpa.stdout)
+        self.assertIn("输入中位1500tok", p_cpa.stdout)
+        self.assertNotIn("各种用法混在一起", p_cpa.stdout)
+
+        # Low batch sample (<10) falls back to summary + "各种用法混在一起" + "样本少" + "免费" + omits null cache
+        p_fb = self.run_cli("ask", "--", "yf/deepseek-flash")
+        self.assertEqual(p_fb.returncode, 0, p_fb.stderr)
+        self.assertIn("成功率87.5%", p_fb.stdout)
+        self.assertIn("免费", p_fb.stdout)
+        self.assertIn("样本8(样本少)", p_fb.stdout)
+        self.assertIn("各种用法混在一起", p_fb.stdout)
+        self.assertNotIn("缓存", p_fb.stdout)
+
+        # Native harness candidate uses by_use["session"] and unverified pricing label
+        p_h = self.run_cli("ask", "--", "luna")
+        self.assertEqual(p_h.returncode, 0, p_h.stderr)
+        self.assertIn("成功率100.0%", p_h.stdout)
+        self.assertIn("首字750ms", p_h.stdout)
+        self.assertIn("单价未核验", p_h.stdout)
+        self.assertIn("样本15", p_h.stdout)
 
     def test_mcp_agents_ask_supports_optional_host_and_validation(self):
         mcp_mod = _load("agents_mcp", HERE / "agents-mcp.py")
@@ -1087,7 +1208,7 @@ class DualEndpointQueryTests(unittest.TestCase):
                 {"id": "yf/claude-opus-4-6", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
                 {"id": "yf/claude-opus-5", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
                 {"id": "yf/claude-opus-5-6", "aliases": ["opus"], "status": "unknown", "usage_policy": {"billing": "paid", "use": "ask_first"}, "endpoints": ["chat"]},
-                {"id": "boyue/deepseek-flash", "aliases": [], "status": "unknown", "usage_policy": {"billing": "paid", "use": "direct"}, "endpoints": ["chat"]},
+                {"id": "auto-free/deepseek-flash", "aliases": [], "status": "unknown", "usage_policy": {"billing": "free", "use": "direct"}, "endpoints": ["chat"]},
                 {"id": "wb/deepseek-flash", "aliases": [], "status": "ok", "usage_policy": {"billing": "free", "use": "direct"}, "endpoints": ["chat"]},
             ],
             "retired": [],
@@ -1118,7 +1239,7 @@ class DualEndpointQueryTests(unittest.TestCase):
         # No exact alias for "deepseek" -> falls back to substring matching
         p_ds = self.run_cli("ask", "--", "deepseek")
         self.assertEqual(p_ds.returncode, 0, p_ds.stderr)
-        self.assertIn("boyue/deepseek-flash", p_ds.stdout)
+        self.assertIn("auto-free/deepseek-flash", p_ds.stdout)
         self.assertIn("wb/deepseek-flash", p_ds.stdout)
 
         # Harness name "claude" does NOT substring-dump unrelated yf/claude-* models
@@ -1711,15 +1832,15 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p_md_nc.returncode, 0, p_md_nc.stderr)
         self.assertTrue(p_md_nc.stdout.startswith(models_down_msg + "\n" + notice + "\n"), p_md_nc.stdout)
 
-        # 1f. Missing creds on llm-call.py --api cpa-boyue (and custom --key-env keeps normal message)
+        # 1f. Missing creds on llm-call.py --api cpa-auto-free (and custom --key-env keeps normal message)
         self.mock.models_status = 200
         self.mock.harnesses_status = 200
         in_f = Path(self.tmp.name) / "in_nc.jsonl"
         out_f = Path(self.tmp.name) / "out_nc.jsonl"
         in_f.write_text('{"id": "1", "prompt": "hi"}\n', encoding="utf-8")
         p_llm_nc = subprocess.run(
-            [sys.executable, "-B", str(HERE / "llm-call.py"), "--api", "cpa-boyue",
-             "--model", "boyue/gpt-6-luna", "--in", str(in_f), "--out", str(out_f), "--dry-run"],
+            [sys.executable, "-B", str(HERE / "llm-call.py"), "--api", "cpa-auto-free",
+             "--model", "demo/gpt-6-luna", "--in", str(in_f), "--out", str(out_f), "--dry-run"],
             env=no_cred_env(), capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(p_llm_nc.returncode, 2)
@@ -1777,7 +1898,7 @@ class DualEndpointQueryTests(unittest.TestCase):
             f"echo '{{\"id\":\"1\",\"prompt\":\"hi\"}}' | "
             f"{shlex.quote(sys.executable)} -B {shlex.quote(str(HERE / 'llm-call.py'))} "
             f"--in - --out /dev/stdout --base-url http://127.0.0.1:9/v1 --key-env X_KEY "
-            f"--model boyue/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
+            f"--model demo/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
             shell=True, env=env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(p_unreach.returncode, 0, p_unreach.stderr)
@@ -1789,7 +1910,7 @@ class DualEndpointQueryTests(unittest.TestCase):
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length", 0) or 0))
                 body = json.dumps({
-                    "id": "cmpl-1", "model": "boyue/gpt-6-luna",
+                    "id": "cmpl-1", "model": "demo/gpt-6-luna",
                     "choices": [{"message": {"role": "assistant", "content": "ok-pipe"}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
                 }).encode("utf-8")
@@ -1810,7 +1931,7 @@ class DualEndpointQueryTests(unittest.TestCase):
                 f"echo '{{\"id\":\"1\",\"prompt\":\"hi\"}}' | "
                 f"{shlex.quote(sys.executable)} -B {shlex.quote(str(HERE / 'llm-call.py'))} "
                 f"--in - --out /dev/stdout --base-url http://127.0.0.1:{port}/v1 --key-env X_KEY "
-                f"--model boyue/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
+                f"--model demo/gpt-6-luna --attempts 1 --no-stream | tail -n 1",
                 shell=True, env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(p_pipe.returncode, 0, p_pipe.stderr)
@@ -1825,7 +1946,7 @@ class DualEndpointQueryTests(unittest.TestCase):
             p_r1 = subprocess.run(
                 [sys.executable, "-B", str(HERE / "llm-call.py"), "--in", str(in_reg), "--out", str(out_reg),
                  "--base-url", f"http://127.0.0.1:{port}/v1", "--key-env", "X_KEY",
-                 "--model", "boyue/gpt-6-luna", "--attempts", "1", "--no-stream"],
+                 "--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream"],
                 env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(p_r1.returncode, 0, p_r1.stderr)
@@ -1833,7 +1954,7 @@ class DualEndpointQueryTests(unittest.TestCase):
             p_r2 = subprocess.run(
                 [sys.executable, "-B", str(HERE / "llm-call.py"), "--in", str(in_reg), "--out", str(out_reg),
                  "--base-url", f"http://127.0.0.1:{port}/v1", "--key-env", "X_KEY",
-                 "--model", "boyue/gpt-6-luna", "--attempts", "1", "--no-stream"],
+                 "--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream"],
                 env=env, capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(p_r2.returncode, 0, p_r2.stderr)
@@ -1857,7 +1978,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.mock.close()
         self.tmp.cleanup()
 
-    def run_llm(self, *args, api="cpa-boyue", cpa_base=None):
+    def run_llm(self, *args, api="cpa-auto-free", cpa_base=None):
         env = dict(os.environ)
         for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR"):
             env.pop(k, None)
@@ -1874,9 +1995,15 @@ class LlmCallPolicyTests(unittest.TestCase):
         cmd.extend(args)
         return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
 
-    def test_cpa_boyue_backward_compat_and_direct_models_allowed(self):
-        for model in ("boyue/gpt-6-luna", "yf/deepseek-flash"):
-            p = self.run_llm("--model", model, "--dry-run", api="cpa-boyue")
+    def test_cpa_boyue_retired_and_direct_models_allowed(self):
+        p_ret = self.run_llm("--model", "demo/gpt-6-luna", "--dry-run", api="cpa-boyue")
+        self.assertEqual(p_ret.returncode, 2, p_ret.stderr)
+        self.assertIn("unregistered API route", p_ret.stderr)
+        llm_mod = _load("llm_call_boyue_check", HERE / "llm-call.py")
+        self.assertNotIn("cpa-boyue", llm_mod._DIRECT_APIS)
+        self.assertIn("boyue", llm_mod._CHANNEL_PREFIX_NAMES)
+        for model in ("demo/gpt-6-luna", "yf/deepseek-flash"):
+            p = self.run_llm("--model", model, "--dry-run", api="cpa-auto-free")
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn(self.mock.base_url + "/v1", p.stderr)
             self.assertIn(model, p.stdout)
@@ -1918,7 +2045,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertEqual(p_ag.returncode, 2)
         self.assertNotIn("ask_first 已放行", p_ag.stderr)
 
-        p_cpa_ag = self.run_llm("--model", "boyue/gpt-6-luna", "--user-approval", "我同意", "--dry-run", api="cpa-ag")
+        p_cpa_ag = self.run_llm("--model", "demo/gpt-6-luna", "--user-approval", "我同意", "--dry-run", api="cpa-ag")
         self.assertEqual(p_cpa_ag.returncode, 2)
 
         # Model marked not_allowed in payload (even without ag/ prefix)
@@ -1981,9 +2108,9 @@ class LlmCallPolicyTests(unittest.TestCase):
 
         # Populate cache then return 503 -> falls back to cache and notifies stderr
         self.mock.models_status = 200
-        self.assertEqual(self.run_llm("--model", "boyue/gpt-6-luna", "--dry-run").returncode, 0)
+        self.assertEqual(self.run_llm("--model", "demo/gpt-6-luna", "--dry-run").returncode, 0)
         self.mock.models_status = 503
-        p_cached = self.run_llm("--model", "boyue/gpt-6-luna", "--dry-run")
+        p_cached = self.run_llm("--model", "demo/gpt-6-luna", "--dry-run")
         self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
         self.assertIn("使用缓存于", p_cached.stderr)
 
@@ -2069,10 +2196,49 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertIn("ask_first 已放行", p_gem_ok.stderr)
 
     def test_all_failed_emits_stop_ask_hint(self):
-        p = self.run_llm("--model", "boyue/gpt-6-luna", "--attempts", "1")
+        p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1")
         self.assertEqual(p.returncode, 1)
         self.assertIn(LLM_FAIL_HINT, p.stderr)
         self.assertGreaterEqual(self.mock.chat_calls, 1)
+
+    def test_user_agent_header_and_override(self):
+        p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
+        self.assertEqual(p.returncode, 1)
+        self.assertGreaterEqual(len(self.mock.chat_headers), 1)
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.2")
+
+        # Direct post() call preserves explicit caller User-Agent override
+        llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")
+        seen = {}
+        class _FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}'
+        class _FakeOpener:
+            def open(self, req, timeout=None):
+                seen["ua"] = req.get_header("User-agent")
+                return _FakeResp()
+        ns = type("A", (), {"no_stream": True, "protocol": "chat", "idle_timeout": 10, "timeout": 10, "model": "demo/gpt-6-luna"})()
+        llm_mod.post(_FakeOpener(), "http://127.0.0.1:9/v1/chat/completions", {"User-Agent": "custom-client/1.0"}, {"model": "demo/gpt-6-luna"}, ns)
+        self.assertEqual(seen["ua"], "custom-client/1.0")
+
+    def test_gemini4_400_hint_guides_to_cpa_gemini_and_tool_call(self):
+        payload = _sample_models_payload()
+        for gm in ("gemini4-carbon", "gemini4-neon", "gemini4-h"):
+            payload["data"].append({
+                "id": gm,
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+                "endpoints": ["chat"],
+            })
+        self.mock.models_payload = payload
+        self.mock.chat_status = 400
+        for gm in ("gemini4-carbon", "gemini4-neon", "gemini4-h"):
+            p = self.run_llm("--model", gm, "--attempts", "1", "--no-stream")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("cpa-gemini", p.stderr)
+            self.assertIn("tool-call.py gemini", p.stderr)
+            self.assertNotIn("当前免问通道调用失败", p.stderr)
 
 
 class GuardExpensiveSubagentHookTests(unittest.TestCase):

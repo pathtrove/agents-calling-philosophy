@@ -6,7 +6,7 @@
 
 ## 路由、政策门禁与凭据
 
-- 默认情况下，`--api cpa` / `cpa-v1` / `cpa-8317` / `cpa-boyue` / `cpa-*` / `auto` / `default` 均解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317/v1`，wire `cpa-v1`），凭据环境变量默认 `OPENAI_LOCAL_8317_TOKEN`；若显式设置 `AGENTS_LOCAL_ROOT`（或 `--local-dir`），则严格按其中的 `api-routes.tsv` 解析（用于离线测试覆写）。
+- 默认情况下，`--api cpa` / `cpa-v1` / `cpa-8317` / `cpa-auto-free` / `cpa-*` / `auto` / `default` 均解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317/v1`，wire `cpa-v1`），凭据环境变量默认 `OPENAI_LOCAL_8317_TOKEN`；若显式设置 `AGENTS_LOCAL_ROOT`（或 `--local-dir`），则严格按其中的 `api-routes.tsv` 解析（用于离线测试覆写）。
 - 不认 `env:`、`file:` 前缀。`credential_ref` 只当变量名处理（`tool-call.py` 才认前缀）。
 - `--base-url` 不查路由表，要与 `--key-env` 一起用；`--key-env` 指向一个已设置的环境变量。
 - 发请求前会对照实时或缓存的 `GET <CPA_BASE>/tools-status/models` 执行门禁（退出码 2）：

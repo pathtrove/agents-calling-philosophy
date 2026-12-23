@@ -91,7 +91,9 @@ class CpaRouteDefaultsTests(RouteTestCase):
             ROUTES.resolve_cpa_route('cpa'),
             ('http://127.0.0.1:8317/v1', 'cpa-v1', 'OPENAI_LOCAL_8317_TOKEN', 'CPA 8317 统一网关 (默认)'),
         )
-        self.assertEqual(ROUTES.resolve_cpa_route('cpa-boyue')[:3], ('http://127.0.0.1:8317/v1', 'cpa-v1', 'OPENAI_LOCAL_8317_TOKEN'))
+        self.assertIsNone(ROUTES.resolve_cpa_route('cpa-boyue'))
+        self.assertNotIn('cpa-boyue', ROUTES._DEFAULT_V1_ROUTE_IDS)
+        self.assertEqual(ROUTES.resolve_cpa_route('cpa-auto-free')[:3], ('http://127.0.0.1:8317/v1', 'cpa-v1', 'OPENAI_LOCAL_8317_TOKEN'))
         self.assertEqual(ROUTES.resolve_cpa_route('cpa-custom-x')[:2], ('http://127.0.0.1:8317/v1', 'cpa-v1'))
         self.assertEqual(ROUTES.resolve_cpa_route('tool')[:2], ('http://127.0.0.1:8317/tool', 'cpa-tool'))
         self.assertEqual(ROUTES.resolve_cpa_route('cpa-tool')[:2], ('http://127.0.0.1:8317/tool', 'cpa-tool'))
@@ -102,7 +104,8 @@ class CpaRouteDefaultsTests(RouteTestCase):
         rows, note = ROUTES.route_rows(str(HERE))
         self.assertIn('http://127.0.0.1:19999', note)
         by_id = {r[0]: r for r in rows}
-        self.assertEqual(by_id['cpa-boyue'][1], 'http://127.0.0.1:19999/v1')
+        self.assertNotIn('cpa-boyue', by_id)
+        self.assertEqual(by_id['cpa-auto-free'][1], 'http://127.0.0.1:19999/v1')
         self.assertEqual(by_id['tool'][1], 'http://127.0.0.1:19999/tool')
         self.assertNotIn('cpa-ag', by_id)
 
@@ -158,7 +161,7 @@ class StatusFetcherTests(RouteTestCase):
         self.models_payload = {
             'generated_at': '2026-12-22T14:40:00Z',
             'usage_policy_source': 'pathtrove-docs/网关使用说明.md#模型通道',
-            'data': [{'id': 'boyue/gpt-6-luna', 'status': 'ok', 'usage_policy': {'billing': 'paid', 'use': 'direct'}}],
+            'data': [{'id': 'auto-free/deepseek-flash', 'status': 'ok', 'usage_policy': {'billing': 'free', 'use': 'direct'}}],
             'retired': [],
         }
         self.harnesses_payload = {
@@ -185,10 +188,31 @@ class StatusFetcherTests(RouteTestCase):
         h, hm = ROUTES.fetch_status_endpoint('harnesses', base_url=self.base, cache_dir=self.tmp / 'c')
         self.assertEqual(mm['source'], 'live')
         self.assertEqual(hm['source'], 'live')
-        self.assertEqual(m['data'][0]['id'], 'boyue/gpt-6-luna')
+        self.assertEqual(m['data'][0]['id'], 'auto-free/deepseek-flash')
         self.assertEqual(h['harnesses'][0]['id'], 'wsl/codex')
         self.assertTrue((self.tmp / 'c' / 'models.json').is_file())
         self.assertTrue((self.tmp / 'c' / 'harnesses.json').is_file())
+
+    def test_performance_endpoint_live_cache_and_400_fallback(self):
+        cdir = self.tmp / 'c_perf'
+        perf_payload = {'window': '24h', 'data': [{'id': 'auto-free/deepseek-flash', 'summary': {'sample_count': 20}}]}
+        self.state['routes']['/tools-status/performance?window=24h'] = (200, perf_payload)
+        p, pm = ROUTES.fetch_performance_endpoint(base_url=self.base, cache_dir=cdir)
+        self.assertEqual(pm['source'], 'live')
+        self.assertEqual(p['data'][0]['id'], 'auto-free/deepseek-flash')
+        self.assertTrue((cdir / 'performance.json').is_file())
+
+        # Legacy 400 with no cache silently degrades to unavailable
+        cdir_empty = self.tmp / 'c_perf_empty'
+        self.state['routes']['/tools-status/performance?window=24h'] = (400, {'error': 'model query parameter is required'})
+        p2, pm2 = ROUTES.fetch_performance_endpoint(base_url=self.base, cache_dir=cdir_empty)
+        self.assertIsNone(p2)
+        self.assertEqual(pm2['source'], 'unavailable')
+
+        # Legacy 400 with warm cache falls back to cache
+        p3, pm3 = ROUTES.fetch_performance_endpoint(base_url=self.base, cache_dir=cdir)
+        self.assertEqual(pm3['source'], 'cache')
+        self.assertEqual(p3['data'][0]['id'], 'auto-free/deepseek-flash')
 
     def test_single_side_failure_uses_cache_without_blocking_other_side(self):
         cdir = self.tmp / 'c'

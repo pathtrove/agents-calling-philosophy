@@ -6,7 +6,7 @@
 python3 "$SKILL/scripts/agents-query.py" ask "luna"
 python3 "$SKILL/scripts/agents-query.py" ask "claude" --host 71
 python3 "$SKILL/scripts/agents-query.py" ask "71 上 claude"
-python3 "$SKILL/scripts/agents-query.py" resolve "boyue/gpt-6-luna" --json [--host HOST] [--timeout 5]
+python3 "$SKILL/scripts/agents-query.py" resolve "auto-free/deepseek-flash" --json [--host HOST] [--timeout 5]
 python3 "$SKILL/scripts/agents-query.py" show gateway
 python3 "$SKILL/scripts/agents-query.py" show models
 python3 "$SKILL/scripts/agents-query.py" show harnesses

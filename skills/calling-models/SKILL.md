@@ -34,7 +34,7 @@ python3 "$SKILL/scripts/tool-call.py" jev --in items.jsonl --out results.jsonl -
 
 ## 3. 路由与凭据
 
-- **默认 CPA 路由**：未设置 `AGENTS_LOCAL_ROOT` 时，标准 CPA `--api` 名称（`cpa`、`cpa-v1`、`cpa-8317`、`cpa-boyue`、`cpa-*`、`auto`、`default`）自动解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317`）的 `/v1`（wire `cpa-v1`）；`tool` / `cpa-tool` 解析到 `/tool`（wire `cpa-tool`）；凭据变量名为 `OPENAI_LOCAL_8317_TOKEN`（`cpa-ag` 禁止直调）。
+- **默认 CPA 路由**：未设置 `AGENTS_LOCAL_ROOT` 时，标准 CPA `--api` 名称（`cpa`、`cpa-v1`、`cpa-8317`、`cpa-auto-free`、`cpa-*`、`auto`、`default`）自动解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317`）的 `/v1`（wire `cpa-v1`）；`tool` / `cpa-tool` 解析到 `/tool`（wire `cpa-tool`）；凭据变量名为 `OPENAI_LOCAL_8317_TOKEN`（`cpa-ag` 禁止直调）。
 - **独立容灾缓存**：`GET <CPA_BASE>/tools-status/{models,harnesses}` 各自缓存于 `$AGENTS_CACHE_DIR/{models,harnesses}.json`（默认 `~/.cache/agents-calling-philosophy/`）；实时失败时回退对应缓存并标注时间，或报「查不到」，单侧故障不拖垮另一侧。
 - **显式本地覆写（测试/特例）**：仅当设置非空 `AGENTS_LOCAL_ROOT` 时才严格读取 `<AGENTS_LOCAL_ROOT>/api-routes.tsv`（缺失、断链或格式无效直接报错，不回退）。
 - **凭据文件**：`AGENTS_CREDENTIALS_FILE`；未设时为数据根（`AGENTS_DATA_ROOT` 等首个非空值）下 `private/credentials.env`；没有数据根时为 `~/.config/agents/credentials.env`（若仅旧位置插件目录下 `private/credentials.env` 存在则继续兼容）。凭据值绝不进 prompt、文档、回显或仓库。
