@@ -6,13 +6,13 @@
 
 ## 路由、政策门禁与凭据
 
-- 默认情况下，`--api cpa` / `cpa-v1` / `cpa-8317` / `cpa-boyue` / `cpa-*` / `auto` / `default` 均解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317/v1`，wire `cpa-v1`），凭据环境变量默认 `OPENAI_LOCAL_8317_TOKEN`；若显式设置 `AGENTS_LOCAL_ROOT`（或 `--local-dir`），则严格按其中的 `api-routes.tsv` 解析（用于离线测试覆写）。
+- 默认情况下，`--api cpa` / `cpa-v1` / `cpa-8317` / `cpa-auto-free` / `cpa-*` / `auto` / `default` 均解析到 `AGENTS_CPA_BASE_URL`（默认 `http://127.0.0.1:8317/v1`，wire `cpa-v1`），凭据环境变量默认 `OPENAI_LOCAL_8317_TOKEN`；若显式设置 `AGENTS_LOCAL_ROOT`（或 `--local-dir`），则严格按其中的 `api-routes.tsv` 解析（用于离线测试覆写）。
 - 不认 `env:`、`file:` 前缀。`credential_ref` 只当变量名处理（`tool-call.py` 才认前缀）。
 - `--base-url` 不查路由表，要与 `--key-env` 一起用；`--key-env` 指向一个已设置的环境变量。
 - 发请求前会对照实时或缓存的 `GET <CPA_BASE>/tools-status/models` 执行门禁（退出码 2）：
-  - `ag/*` / `cpa-ag` 或 `usage_policy.use == "not_allowed"`：硬禁（附 `--user-approval` 也拒绝）。
+  - `ag/*` / `cpa-ag`（仅限原生 agy 客户端）、`suige/*` / `cpa-suige` 与 `fh/*` / `cpa-fh`（仅限原生 Codex 客户端），或 `usage_policy.use == "not_allowed"`：硬禁（附 `--user-approval` 也拒绝）。
   - 命中 `retired[]`：硬禁并报替代项（禁止静默替换）。
-  - `usage_policy.use == "ask_first"`、未单列的受控前缀（`yf/*`、`wb/*`、`suige/*`、`fh/*`、`zzz/*`、`auto-interactive/*`、`auto-batch/*`）、或未写全通道/模型 ID 的高价裸名（`opus`、`sonnet`、`fable`、`astra`、`luna`、`sol` 等）：必须附 `--user-approval "<用户原话>"` 才放行，且原话须点名目标模型（型号名、系列名或登记别名，不含仅通道前缀或 `claude`/`gpt`/`gemini`/`flash` 等泛称）；若用户只答“同意”，请把点名型号的提问与回答一并传入。
+  - `usage_policy.use == "ask_first"`、未单列的受控前缀（`yf/*`、`wb/*`、`zzz/*`、`auto-interactive/*`、`auto-batch/*`）、或未写全通道/模型 ID 的高价裸名（`opus`、`sonnet`、`fable`、`astra`、`luna`、`sol` 等）：必须附 `--user-approval "<用户原话>"` 才放行，且原话须点名目标模型（型号名、系列名或登记别名，不含仅通道前缀或 `claude`/`gpt`/`gemini`/`flash` 等泛称）；若用户只答“同意”，请把点名型号的提问与回答一并传入。
   - 若实时 `/tools-status/models` 与本地缓存**均不可用**，对上述受控前缀、受控通道与高价裸名执行 **fail-closed** 拦截。
 - 对 127.0.0.1、localhost、::1 的请求不走环境代理。
 

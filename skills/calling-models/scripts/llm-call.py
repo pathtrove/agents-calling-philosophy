@@ -173,7 +173,16 @@ _GATED_MODEL_PREFIXES = (
     'auto-interactive/', 'auto-batch/',
 )
 _ASK_FIRST_APIS = {'cpa-suige', 'cpa-fh', 'cpa-zzz', 'cpa-auto-interactive', 'cpa-auto-batch'}
-_DIRECT_APIS = {'cpa-boyue', 'cpa-pjlab', 'cpa-auto-free'}
+_DIRECT_APIS = {'cpa-pjlab', 'cpa-auto-free'}
+LLM_CALL_USER_AGENT = 'agents-llm-call/0.4.2'
+_GEMINI4_400_HINT = (
+    '提示：gemini4-* 不支持经 llm-call.py 直接调用（HTTP 400），请改用 cpa-gemini 或 tool-call.py gemini。'
+)
+
+
+def _is_gemini4_model(model):
+    tail = str(model or '').strip().casefold().rsplit('/', 1)[-1]
+    return tail.startswith('gemini4-')
 _ROUTE_ASK_RE = re.compile(
     r'(先问|ask_first|须文浩点名|未授权|requires\s+wenhao\s+approval|require\s+asking\s+wenhao)',
     re.I,
@@ -678,7 +687,10 @@ def post(opener, url, headers, body, a):
         body = dict(body, stream=True)
         if a.protocol == 'chat':
             body['stream_options'] = {'include_usage': True}
-    q = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    req_headers = dict(headers or {})
+    if not any(str(k).casefold() == 'user-agent' for k in req_headers):
+        req_headers['User-Agent'] = LLM_CALL_USER_AGENT
+    q = urllib.request.Request(url, data=json.dumps(body).encode(), headers=req_headers)
     t0 = time.time()
     try:
         # The socket timeout applies to each read: with streaming it is the idle limit.
@@ -695,6 +707,8 @@ def post(opener, url, headers, body, a):
             wait = float(ra) if ra and ra.replace('.', '', 1).isdigit() and float(ra) <= 120 else None
             raise Retry('HTTP %d %s' % (e.code, detail), wait)
         hint = '; this route requires an output limit, pass --max-tokens' if 'max_tokens' in detail else ''
+        if e.code == 400 and _is_gemini4_model(body.get('model') or a.model):
+            hint += '; ' + _GEMINI4_400_HINT
         raise RuntimeError('HTTP %d %s%s' % (e.code, detail, hint))
     except (urllib.error.URLError, OSError) as e:
         if not stream and 'timed out' in str(e) and time.time() - t0 > LATE_S:
@@ -881,7 +895,7 @@ def main():
         _, creds = data_paths()
         key = read_credential(creds, pending_cred)
     url = base + ('/chat/completions' if a.protocol == 'chat' else '/messages')
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': 'application/json', 'User-Agent': LLM_CALL_USER_AGENT}
     if a.protocol == 'chat':
         headers['Authorization'] = 'Bearer ' + key
     else:
@@ -923,7 +937,7 @@ def main():
 
     ctx = {'opener': opener, 'url': url, 'headers': headers}
     lock, stop = threading.Lock(), threading.Event()
-    state = {'ok': 0, 'fail': 0, 'streak': 0, 'tok': {}, 'models': {}, 'finish': {}, 'thought': 0}
+    state = {'ok': 0, 'fail': 0, 'streak': 0, 'tok': {}, 'models': {}, 'finish': {}, 'thought': 0, 'gemini4_400': False}
     out = open(a.out, 'a', encoding='utf-8')
 
     def work(it):
@@ -947,6 +961,8 @@ def main():
             else:
                 state['fail'] += 1
                 state['streak'] += 1
+                if _is_gemini4_model(a.model) and str(rec.get('error') or '').startswith('HTTP 400'):
+                    state['gemini4_400'] = True
                 print('llm-call: %s failed after %d tries: %s' % (rec['id'], rec['attempts'], rec['error'][:200]), file=sys.stderr)
                 if state['streak'] >= a.stop_after_failures:
                     stop.set()
@@ -978,7 +994,7 @@ def main():
         print('llm-call: stopped after %d consecutive failures; rerun the same command to resume' % a.stop_after_failures,
               file=sys.stderr)
     if state['ok'] == 0 and state['fail'] > 0:
-        print(_STOP_ASK_FAIL_HINT, file=sys.stderr)
+        print(_GEMINI4_400_HINT if state['gemini4_400'] else _STOP_ASK_FAIL_HINT, file=sys.stderr)
     return 0 if state['fail'] == 0 and skipped == 0 else 1
 
 

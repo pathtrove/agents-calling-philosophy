@@ -60,10 +60,6 @@ CHEAP_EXACT = {
     "luna",
     "gpt-6-luna",
     "auto-free/deepseek-flash",
-    "boyue/gpt-6-luna",
-    "boyue/deepseek-flash",
-    "boyue/gemini-3.8-flash",
-    "boyue/glm-5.3-flash",
     "yf/deepseek-flash",
     "gemini-helium",
     "gemini-helium-high",
@@ -84,9 +80,6 @@ CHEAP_PREFIXES = (
     "flash",
     "luna",
     "gpt-6-luna",
-    "boyue/gpt-6-luna",
-    "boyue/deepseek",
-    "boyue/gemini-3.8-flash",
     "yf/deepseek-flash",
     "auto-free/",
 )
@@ -312,14 +305,14 @@ def is_known_direct_fallback_model(model):
     raw = str(model or "").strip().casefold()
     if not raw:
         return False
-    if raw.startswith(_FALLBACK_GATED_PREFIXES):
+    if raw.startswith(_FALLBACK_GATED_PREFIXES) or raw.startswith("boyue/"):
         return False
     tail = raw.rsplit("/", 1)[-1]
     norm_raw = re.sub(r"[\s_]+", "-", normalize_for_match(raw)).strip("-")
     norm_tail = re.sub(r"[\s_]+", "-", normalize_for_match(tail)).strip("-")
     if norm_tail == "haiku" or norm_tail.startswith("claude-haiku-"):
         return True
-    if norm_tail in ("luna", "gpt-6-luna") or norm_raw in ("luna", "gpt-6-luna", "boyue/gpt-6-luna"):
+    if norm_tail in ("luna", "gpt-6-luna") or norm_raw in ("luna", "gpt-6-luna"):
         return True
     if norm_tail in ("helium", "gemini-helium") or norm_tail.startswith("gemini-helium-"):
         return True
