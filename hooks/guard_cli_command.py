@@ -313,7 +313,11 @@ def _slow_main(data, harness, cmd, default_host):
     )
     ASK_FIRST_APIS = {"cpa-suige", "cpa-fh", "cpa-zzz", "cpa-auto-interactive", "cpa-auto-batch"}
 
-    _VAR_REF_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*]|\$\(|`")
+    CODEX_CHANNEL_PREFIXES = frozenset(
+        p.rstrip("/").casefold() for p in GATED_MODEL_PREFIXES
+    ) | frozenset({"boyue", "pj-lab", "auto-free"})
+    _VAR_REF_RE = re.compile(r"\$\{[A-Za-z_][^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`")
+    _VAR_EXPR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:(:?)-([\s\S]*))?$")
     _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
     _FOR_HEADER_RE = re.compile(
         r"(?:^|[;\n&|])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+?)\s*(?:;|\n)\s*do(?:\s|;|\n|$)",
@@ -929,12 +933,21 @@ def _slow_main(data, harness, cmd, default_host):
             return None, None, start_idx
         nxt = text[start_idx + 1]
         if nxt == "{":
-            j = text.find("}", start_idx + 2)
-            if j == -1:
+            depth = 1
+            j = start_idx + 2
+            while j < n and depth > 0:
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth != 0:
                 return None, None, start_idx
             expr = text[start_idx + 2 : j]
             raw = text[start_idx : j + 1]
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", expr):
+            if _VAR_EXPR_RE.match(expr):
                 return expr, raw, j + 1
             return None, raw, j + 1
         if nxt.isalpha() or nxt == "_":
@@ -942,7 +955,55 @@ def _slow_main(data, harness, cmd, default_host):
             while j < n and (text[j].isalnum() or text[j] == "_"):
                 j += 1
             return text[start_idx + 1 : j], text[start_idx:j], j
+        if nxt.isdigit():
+            return nxt, text[start_idx : start_idx + 2], start_idx + 2
         return None, None, start_idx
+
+    def _expand_var_expr(expr, raw_expr, svars, *, allow_positional=True, depth=0):
+        if expr is None:
+            return raw_expr
+        m = _VAR_EXPR_RE.match(expr)
+        if not m:
+            return raw_expr
+        name, colon, default = m.group(1), m.group(2), m.group(3)
+        if name.isdigit():
+            if not allow_positional:
+                return raw_expr
+            if default is None:
+                return svars[name] if name in svars else raw_expr
+            if colon == ":":
+                if svars.get(name):
+                    return svars[name]
+                return _expand_var_refs_in_str(default, svars, allow_positional=allow_positional, depth=depth + 1)
+            if name in svars:
+                return svars[name]
+            return _expand_var_refs_in_str(default, svars, allow_positional=allow_positional, depth=depth + 1)
+        if default is None:
+            return svars[name] if name in svars else raw_expr
+        if name in svars:
+            if colon == ":":
+                if svars[name]:
+                    return svars[name]
+                return _expand_var_refs_in_str(default, svars, allow_positional=allow_positional, depth=depth + 1)
+            return svars[name]
+        return raw_expr
+
+    def _expand_var_refs_in_str(text, svars, *, allow_positional=True, depth=0):
+        if depth > 4 or "$" not in text:
+            return text
+        out = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if text[pos] == "$":
+                expr, raw_expr, end_p = _read_var_ref(text, pos)
+                if raw_expr is not None:
+                    out.append(_expand_var_expr(expr, raw_expr, svars, allow_positional=allow_positional, depth=depth))
+                    pos = end_p
+                    continue
+            out.append(text[pos])
+            pos += 1
+        return "".join(out)
 
     def _parse_shell_segments(script_text, shell_vars=None, written_files=None, cwd=None, is_local=True, subst_depth=0):
         svars = shell_vars if isinstance(shell_vars, dict) else {}
@@ -1039,7 +1100,7 @@ def _slow_main(data, harness, cmd, default_host):
                 vname, raw_expr, end_p = _read_var_ref(script_text, pos)
                 if raw_expr is not None:
                     has_tok = True
-                    cur_tok.append(svars[vname] if (vname is not None and vname in svars) else raw_expr)
+                    cur_tok.append(_expand_var_expr(vname, raw_expr, svars, allow_positional=True))
                     return True, end_p
             return False, pos
 
@@ -1694,6 +1755,12 @@ def _slow_main(data, harness, cmd, default_host):
     visited_scripts = set()
     remote_files = {}
 
+    def _with_script_args(base_vars, script_args):
+        child = {k: v for k, v in (base_vars or {}).items() if not (isinstance(k, str) and k.isdigit())}
+        for pos_i, pos_val in enumerate(script_args or (), 1):
+            child[str(pos_i)] = pos_val
+        return child
+
     def _inspect_script(
         script_text,
         target_host,
@@ -1747,13 +1814,14 @@ def _slow_main(data, harness, cmd, default_host):
                             else:
                                 svars[vk] = vv
                     continue
-                # Expand simple $VAR / ${VAR} captured from earlier pipelines in this command
+                # Expand simple $VAR / ${VAR} / ${VAR:-default} captured from earlier pipelines in this command
                 if svars:
-                    def _sub_svar(m):
-                        vname = m.group(1) or m.group(2)
-                        return svars[vname] if vname in svars else m.group(0)
-                    _SIMPLE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-                    tokens = [_SIMPLE_VAR_RE.sub(_sub_svar, t) for t in tokens]
+                    named_svars = {k: v for k, v in svars.items() if isinstance(k, str) and not k.isdigit()}
+                    if named_svars:
+                        tokens = [
+                            _expand_var_refs_in_str(t, named_svars, allow_positional=False) if "$" in t else t
+                            for t in tokens
+                        ]
 
                 # Deferred re-expansion of inline $(...) / `...` that could not resolve before
                 # an earlier pipeline wrote a brand-new file into written_files (e.g. heredoc then
@@ -2085,14 +2153,16 @@ def _slow_main(data, harness, cmd, default_host):
                     elif not c_found:
                         if j < len(args) and args[j] != "-":
                             spath = args[j]
+                            script_args = args[j + 1 :]
                             ns = _norm_script_path(spath, cwd)
-                            if ns not in visited_scripts:
+                            vkey = (ns, tuple(script_args))
+                            if vkey not in visited_scripts:
                                 content, is_disk = _read_written_or_local_ex(spath, written_files, cwd, is_local)
                                 if content is not None:
-                                    visited_scripts.add(ns)
+                                    visited_scripts.add(vkey)
                                     _inspect_script(
                                         content, target_host, depth + 1, os.path.dirname(ns) or cwd,
-                                        written_files, svars, in_script_file=is_disk,
+                                        written_files, _with_script_args(svars, script_args), in_script_file=is_disk,
                                     )
                         elif eff_stdin:
                             _inspect_script("\n".join(eff_stdin), target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
@@ -2103,14 +2173,16 @@ def _slow_main(data, harness, cmd, default_host):
                 # source / . <script>
                 if base in ("source", ".") and args:
                     spath = args[0]
+                    script_args = args[1:]
                     ns = _norm_script_path(spath, cwd)
-                    if ns not in visited_scripts:
+                    vkey = (ns, tuple(script_args))
+                    if vkey not in visited_scripts:
                         content, is_disk = _read_written_or_local_ex(spath, written_files, cwd, is_local)
                         if content is not None:
-                            visited_scripts.add(ns)
+                            visited_scripts.add(vkey)
                             _inspect_script(
                                 content, target_host, depth + 1, os.path.dirname(ns) or cwd,
-                                written_files, svars, in_script_file=is_disk,
+                                written_files, _with_script_args(svars, script_args), in_script_file=is_disk,
                             )
                     pipe_payloads = []
                     pipe_from_literal = False
@@ -2218,7 +2290,8 @@ def _slow_main(data, harness, cmd, default_host):
                 # Direct execution of written or local script (e.g. ./run.sh, /dir/run.sh, sub/a.sh)
                 if "/" in cmd_tok and base not in DIRECT_EXEC_SKIP_CMDS:
                     ns = _norm_script_path(cmd_tok, cwd)
-                    if ns and ns not in visited_scripts:
+                    vkey = (ns, tuple(args))
+                    if ns and ns not in visited_scripts and vkey not in visited_scripts:
                         content, is_disk = _read_written_or_local_ex(cmd_tok, written_files, cwd, is_local)
                         if content is not None:
                             first_line = content.splitlines()[0].casefold() if content else ""
@@ -2232,10 +2305,10 @@ def _slow_main(data, harness, cmd, default_host):
                                             written_files, svars, in_script_file=is_disk,
                                         )
                             elif content.startswith("#!") or ns.endswith((".sh", ".bash", ".zsh")):
-                                visited_scripts.add(ns)
+                                visited_scripts.add(vkey)
                                 _inspect_script(
                                     content, target_host, depth + 1, os.path.dirname(ns) or cwd,
-                                    written_files, svars, in_script_file=is_disk,
+                                    written_files, _with_script_args(svars, args), in_script_file=is_disk,
                                 )
 
                 pipe_payloads = []
@@ -2402,12 +2475,11 @@ def _slow_main(data, harness, cmd, default_host):
             return "direct", merged_aliases
         return "ask_first", merged_aliases
 
-    def _resolve_model_policy_in_entry(model, entry):
+    def _resolve_model_policy_in_entry(model, entry, *, strip_channel_for_entry=False):
         m_norm = normalize_for_match(model)
         if isinstance(entry, dict):
-            for me in entry.get("models") or []:
-                if not isinstance(me, dict):
-                    continue
+            entry_models = [me for me in (entry.get("models") or []) if isinstance(me, dict)]
+            for me in entry_models:
                 cand_names = []
                 if isinstance(me.get("model"), str):
                     cand_names.append(me["model"])
@@ -2417,6 +2489,20 @@ def _slow_main(data, harness, cmd, default_host):
                 if any(normalize_for_match(c) == m_norm for c in cand_names if c):
                     use = str(me.get("use") or "").strip().casefold()
                     return use or "ask_first", [c for c in cand_names if c]
+            if strip_channel_for_entry and "/" in str(model or ""):
+                prefix, bare = str(model).strip().split("/", 1)
+                if prefix.casefold() in CODEX_CHANNEL_PREFIXES and bare.strip():
+                    bare_norm = normalize_for_match(bare)
+                    for me in entry_models:
+                        cand_names = []
+                        if isinstance(me.get("model"), str):
+                            cand_names.append(me["model"])
+                        for a in (me.get("aliases") or []):
+                            if isinstance(a, str):
+                                cand_names.append(a)
+                        if any(normalize_for_match(c) == bare_norm for c in cand_names if c):
+                            use = str(me.get("use") or "").strip().casefold()
+                            return use or "ask_first", [c for c in cand_names if c]
         hp = _get_harnesses_payload()
         mp_use, mp_aliases = _lookup_models_payload_policy(model)
         if mp_use is not None:
@@ -2750,7 +2836,7 @@ def _slow_main(data, harness, cmd, default_host):
                     continue
                 eff_host = _norm_host(raw_host)
                 entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
-                st, aliases = _resolve_model_policy_in_entry(m, entry)
+                st, aliases = _resolve_model_policy_in_entry(m, entry, strip_channel_for_entry=(prog in ("codex", "codex-api")))
                 if st in ("ask_first", "not_allowed"):
                     findings.append({"program": prog, "model": m, "aliases": aliases, "host": eff_host})
                 elif st == "unknown" and classify_expensive_family(m) is not None:
@@ -2763,7 +2849,7 @@ def _slow_main(data, harness, cmd, default_host):
             prof_model = _resolve_codex_profile_model(profile, inv.get("codex_home"), is_local_inv)
             if prof_model:
                 entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
-                st, aliases = _resolve_model_policy_in_entry(prof_model, entry)
+                st, aliases = _resolve_model_policy_in_entry(prof_model, entry, strip_channel_for_entry=True)
                 if st in ("ask_first", "not_allowed"):
                     findings.append({"program": prog, "model": prof_model, "aliases": aliases, "host": eff_host})
                 elif st == "unknown" and classify_expensive_family(prof_model) is not None:
@@ -2777,7 +2863,7 @@ def _slow_main(data, harness, cmd, default_host):
             if resumed:
                 eff_host = _norm_host(raw_host)
                 entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
-                st, aliases = _resolve_model_policy_in_entry(resumed, entry)
+                st, aliases = _resolve_model_policy_in_entry(resumed, entry, strip_channel_for_entry=(prog in ("codex", "codex-api")))
                 if st in ("ask_first", "not_allowed") or (st == "unknown" and classify_expensive_family(resumed) is not None):
                     findings.append({"program": prog, "model": resumed, "aliases": aliases, "host": eff_host})
                 continue
@@ -2789,7 +2875,7 @@ def _slow_main(data, harness, cmd, default_host):
         if isinstance(entry, dict):
             def_model = entry.get("default_model")
             if isinstance(def_model, str) and def_model.strip():
-                st, aliases = _resolve_model_policy_in_entry(def_model, entry)
+                st, aliases = _resolve_model_policy_in_entry(def_model, entry, strip_channel_for_entry=(prog in ("codex", "codex-api")))
                 if st == "direct":
                     continue
                 findings.append({"program": prog, "model": def_model.strip(), "aliases": aliases, "host": eff_host})

@@ -30,6 +30,10 @@
   - 宿主模型表未列到时继续查询 `/tools-status/models`（精确 `id` 与非受控前缀别名），修复 `codex exec -m deepseek-flash` / `-m auto-free/deepseek-flash` 误拦，同时保持未登记及受控前缀模型拦截；
   - 修复 `test_guard_v041.py` 中依赖运行宿主机名的用例，确保跨机器无凭据离线通过。
 
+- **位置参数代换与 `codex` 通道前缀归一化（Commit 6，`docs#678`）**：
+  - 本地脚本调用（`bash`/`sh`/`zsh`/`dash`、`source`/`.`、直接路径执行）收集位置参数构造子 `svars`（清除外层数字键避免误继承），支持 `$1`..`$9`、`${1}`/`${10}`、`${1:-default}`/`${1-default}`（及已定义命名变量的 `${VAR:-default}`/`${VAR-default}`），并在 `_VAR_REF_RE` 中移出 `$[0-9@*]` 与非命名 `${...}` 使缺失位置参数按未登记模型拦截（保留脚本内靠环境变量给的 `$MODEL` 已知限制放行）；
+  - 仅对 `codex` / `codex-api`（含 `-m`、`-c model=`、`--profile`、`resume`/`fork`、`default_model`）在匹配宿主模型表 `entry["models"]` 时去掉通道前缀再查，`claude`/`agy`/`grok` 与 `llm-call.py` 保持不变。
+
 ### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
 
 - 无法在本地读取的远端脚本内容；

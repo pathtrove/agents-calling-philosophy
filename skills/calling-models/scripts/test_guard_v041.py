@@ -2703,13 +2703,13 @@ class Commit5ClosingFixesTests(unittest.TestCase):
 
     def test_in_script_file_propagates_into_nested_bash_c(self):
         nested_sh = self.work_dir / "nested_var.sh"
-        nested_sh.write_text("#!/bin/bash\nbash -c 'codex exec -m \"$1\" hi' _ \"$1\"\n", encoding="utf-8")
+        nested_sh.write_text("#!/bin/bash\nbash -c 'codex exec -m \"$MODEL\" hi'\n", encoding="utf-8")
         os.chmod(nested_sh, 0o755)
         denied_disk, r_disk = self._run_cli(str(nested_sh))
-        self.assertFalse(denied_disk, f"existing disk script nested bash -c $1 should allow: {r_disk}")
+        self.assertFalse(denied_disk, f"existing disk script nested bash -c $MODEL should allow: {r_disk}")
 
-        denied_cmd, r_cmd = self._run_cli("bash -c 'codex exec -m \"$1\" hi'")
-        self.assertTrue(denied_cmd, f"top-level bash -c $1 must deny: {r_cmd}")
+        denied_cmd, r_cmd = self._run_cli("bash -c 'codex exec -m \"$MODEL\" hi'")
+        self.assertTrue(denied_cmd, f"top-level bash -c $MODEL must deny: {r_cmd}")
 
     def test_codex_dash_p_before_management_subcmd_allowed(self):
         hp = copy.deepcopy(self.orig_harnesses)
@@ -2731,3 +2731,129 @@ class Commit5ClosingFixesTests(unittest.TestCase):
                 self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
         denied_cl, r_cl = self._run_cli("claude -p doctor")
         self.assertTrue(denied_cl, f"claude -p doctor must stay denied: {r_cl}")
+
+    def test_script_positional_args_and_defaults(self):
+        g_sh = self.work_dir / "g.sh"
+        g_sh.write_text(
+            "#!/bin/bash\nMODEL=$1; EFF=$2\ngrok --model \"$MODEL\" --reasoning-effort \"$EFF\" --prompt-file \"$3\" > \"$4\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(g_sh, 0o755)
+
+        c_sh = self.work_dir / "c.sh"
+        c_sh.write_text(
+            "#!/bin/bash\ncodex exec --model \"$1\" -c model_reasoning_effort=\"$2\" - < \"$3\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(c_sh, 0o755)
+
+        f_sh = self.work_dir / "f.sh"
+        f_sh.write_text(
+            "#!/bin/bash\nM=${1:-gpt-6.3-astra}\ncodex exec -m \"$M\" x\n",
+            encoding="utf-8",
+        )
+        os.chmod(f_sh, 0o755)
+
+        none_sh = self.work_dir / "none.sh"
+        none_sh.write_text(
+            "#!/bin/bash\nM=$1\ncodex exec -m \"$M\" x\n",
+            encoding="utf-8",
+        )
+        os.chmod(none_sh, 0o755)
+
+        braced_sh = self.work_dir / "braced.sh"
+        braced_sh.write_text(
+            "#!/bin/bash\ncodex exec -m \"${1}\" x\n",
+            encoding="utf-8",
+        )
+        os.chmod(braced_sh, 0o755)
+
+        inner_sh = self.work_dir / "inner.sh"
+        inner_sh.write_text("#!/bin/bash\ncodex exec -m \"$1\" x\n", encoding="utf-8")
+        os.chmod(inner_sh, 0o755)
+
+        outer_sh = self.work_dir / "outer.sh"
+        outer_sh.write_text("#!/bin/bash\nbash inner.sh\n", encoding="utf-8")
+        os.chmod(outer_sh, 0o755)
+
+        env_sh = self.work_dir / "env_only.sh"
+        env_sh.write_text("#!/bin/bash\ncodex exec -m \"$MODEL\" x\n", encoding="utf-8")
+        os.chmod(env_sh, 0o755)
+
+        for cmd in (
+            "bash g.sh grok-4.5 high p o",
+            "./g.sh grok-4.5 high p o",
+            "for g in G1 G2; do bash g.sh grok-4.5 high $PWD/$g.md o; done",
+            "(setsid nohup ./g.sh grok-4.5 high p o >/dev/null 2>&1 &)",
+            "bash c.sh gpt-6.3-astra high p",
+            "M=gpt-6.3-astra; bash c.sh $M high p",
+            "for m in gpt-6.3-astra; do bash c.sh $m high p; done",
+            "for m in gpt-6-luna gpt-6.3-astra; do bash c.sh $m max p; done",
+            "bash f.sh",
+            "bash f.sh gpt-6.3-astra",
+            "bash c.sh",
+            "bash none.sh",
+            "bash none.sh gpt-6.3-astra",
+            "bash braced.sh",
+            "source c.sh gpt-6.3-astra high p",
+            ". c.sh gpt-6.3-astra high p",
+            "bash outer.sh gpt-6-luna",
+        ):
+            with self.subTest(deny_pos=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+        for cmd in (
+            "bash c.sh gpt-6-luna max p",
+            "bash f.sh gpt-6-luna",
+            "source c.sh gpt-6-luna max p",
+            "bash env_only.sh",
+        ):
+            with self.subTest(allow_pos=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+
+    def test_codex_strips_channel_prefix_for_entry_only(self):
+        (self.codex_home / "fh-luna-max.config.toml").write_text(
+            'model = "fh/gpt-6-luna"\n', encoding="utf-8"
+        )
+        mp = copy.deepcopy(self.orig_models)
+        mp["data"].extend([
+            {
+                "id": "fh/gpt-6-luna",
+                "aliases": ["gpt-6-luna"],
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
+            {
+                "id": "suige/gpt-6.1-sol",
+                "aliases": ["gpt-6.1-sol"],
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
+            {
+                "id": "fh/gpt-6.3-astra",
+                "aliases": ["gpt-6.3-astra"],
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
+        ])
+        self.mock.models = mp
+
+        for cmd in (
+            "codex exec -p fh-luna-max x",
+            "codex exec -m fh/gpt-6-luna x",
+        ):
+            with self.subTest(allow_codex_chan=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+
+        for cmd in (
+            "codex exec -m suige/gpt-6.1-sol x",
+            "codex exec -m fh/gpt-6.3-astra x",
+            "claude -p --model fh/haiku x",
+            "python3 llm-call.py --api cpa --model fh/gpt-6-luna",
+        ):
+            with self.subTest(deny_chan=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
