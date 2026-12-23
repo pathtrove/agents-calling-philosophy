@@ -5,6 +5,7 @@ guard_cli_command (Claude Code & AGY), comm hub_sig verifier, and llm-call integ
 
 from datetime import datetime, timedelta, timezone
 import base64
+import copy
 import hashlib
 import http.server
 import importlib.util
@@ -809,6 +810,7 @@ class GuardCliCommandTests(unittest.TestCase):
         self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         self.env["AGENTS_NO_CACHE"] = "1"
         self.env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        self.env["AGENTS_HOST"] = "workstation"
         self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         Path(self.env["HOME"]).mkdir(parents=True, exist_ok=True)
         Path(self.env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
@@ -1179,12 +1181,14 @@ class AuditFixRegressionTests(unittest.TestCase):
         self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
         self.env["AGENTS_NO_CACHE"] = "1"
         self.env["AGENTS_DATA_ROOT"] = str(self.td / "data")
+        self.env["AGENTS_HOST"] = "workstation"
         self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
         Path(self.env["HOME"]).mkdir(parents=True, exist_ok=True)
         Path(self.env["AGENTS_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
         self._env_patch = mock.patch.dict(os.environ, {
             "HOME": self.env["HOME"],
             "AGENTS_DATA_ROOT": self.env["AGENTS_DATA_ROOT"],
+            "AGENTS_HOST": "workstation",
             "AGENTS_CPA_BASE_URL": self.mock.base_url,
             "OPENAI_LOCAL_8317_TOKEN": "test-placeholder-token",
             "AGENTS_CACHE_DIR": self.env["AGENTS_CACHE_DIR"],
@@ -2178,12 +2182,24 @@ class Commit4HardeningTests(unittest.TestCase):
             "claude -p --model foo-9 x",
             "python3 /x/llm-call.py --in a --out b --api cpa --model unregistered-xyz",
             f'wsl-shell --cwd {self.work_dir} -c "$(cat {r_sh})"',
-            f'for h in remote-box; do OUT=$(wsl-shell --cwd {self.work_dir} -c "ssh $h bash -s < r.sh"); done',
         ]
         for cmd in deny_cmds:
             with self.subTest(deny=cmd):
                 denied, r = self._run_cli(cmd)
                 self.assertTrue(denied, f"expected deny for: {cmd} (got allow, {r})")
+
+        # Nested wsl-shell reading local r.sh: pin AGENTS_HOST=wsl so test passes on non-WSL Linux hosts too.
+        wsl_nested_cmd = f'for h in remote-box; do OUT=$(wsl-shell --cwd {self.work_dir} -c "ssh $h bash -s < r.sh"); done'
+        prev_host = self.env.get("AGENTS_HOST")
+        try:
+            self.env["AGENTS_HOST"] = "wsl"
+            denied, r = self._run_cli(wsl_nested_cmd)
+            self.assertTrue(denied, f"expected deny for: {wsl_nested_cmd} (got allow, {r})")
+        finally:
+            if prev_host is not None:
+                self.env["AGENTS_HOST"] = prev_host
+            else:
+                self.env.pop("AGENTS_HOST", None)
 
         m_json_cmd = (
             "cat > m.json <<'EOF'\n"
@@ -2258,3 +2274,460 @@ class Commit4HardeningTests(unittest.TestCase):
         self.assertEqual(set(last["jev_scores"].keys()), {"d", "a", "y", "r"})
         for k in ("d", "a", "y", "r"):
             self.assertIsInstance(last["jev_scores"][k], (int, float))
+
+
+class Commit5ClosingFixesTests(unittest.TestCase):
+    """Offline tests for Commit 5 closing fixes (docs#678)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mock = _MockStatusServer()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.mock.close()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.td = Path(self.tmp.name)
+        self.home_dir = self.td / "home"
+        self.data_dir = self.td / "data"
+        self.work_dir = self.td / "work"
+        self.codex_home = self.home_dir / ".codex"
+        for d in (self.home_dir, self.data_dir, self.work_dir, self.codex_home):
+            d.mkdir(parents=True, exist_ok=True)
+        self.env = os.environ.copy()
+        self.env["HOME"] = str(self.home_dir)
+        self.env["AGENTS_DATA_ROOT"] = str(self.data_dir)
+        self.env["AGENTS_CPA_BASE_URL"] = self.mock.base_url
+        self.env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
+        self.env["AGENTS_CACHE_DIR"] = str(self.td / "cache")
+        self.env["AGENTS_NO_CACHE"] = "1"
+        self.env["AGENTS_HOST"] = "workstation"
+        self.empty_tp = str(self.td / "empty.jsonl")
+        Path(self.empty_tp).write_text(
+            json.dumps({
+                "type": "user", "origin": {"kind": "human"}, "timestamp": _iso_offset(-30),
+                "message": {"role": "user", "content": "接着干活"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        self.orig_harnesses = copy.deepcopy(self.mock.harnesses)
+        self.orig_models = copy.deepcopy(self.mock.models)
+        self.mock.harnesses_status = 200
+        self.mock.models_status = 200
+        self.mock.jev_status = 200
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+
+    def tearDown(self):
+        self.mock.harnesses = self.orig_harnesses
+        self.mock.models = self.orig_models
+        self.mock.harnesses_status = 200
+        self.mock.models_status = 200
+        self.mock.jev_status = 200
+        self.tmp.cleanup()
+
+    def _run_cli(self, command, cwd=None, harness="claude", env_override=None):
+        run_env = dict(self.env)
+        if env_override:
+            run_env.update(env_override)
+        if harness == "agy":
+            payload = {
+                "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+                "transcriptPath": self.empty_tp,
+                "cwd": str(cwd or self.work_dir),
+            }
+        else:
+            payload = {
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "transcript_path": self.empty_tp,
+                "cwd": str(cwd or self.work_dir),
+            }
+        proc = subprocess.run(
+            [sys.executable, "-B", str(CLI_HOOK_PY), "--harness", harness],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True, text=True, timeout=15, env=run_env, cwd=str(cwd or self.work_dir),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = proc.stdout.strip()
+        if harness == "agy":
+            data = json.loads(out) if out else {}
+            return data.get("decision") == "deny", data.get("reason", "")
+        if not out:
+            return False, ""
+        data = json.loads(out)
+        hso = data["hookSpecificOutput"]
+        return hso.get("permissionDecision") == "deny", hso.get("permissionDecisionReason", "")
+
+    def test_direct_path_scripts_and_zero_network_allowlist(self):
+        sub = self.work_dir / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        for rel in ("a.sh", "sub/a.sh"):
+            fp = self.work_dir / rel
+            fp.write_text("#!/bin/bash\ncodex exec -m gpt-6.3-astra \"x\"\n", encoding="utf-8")
+            os.chmod(fp, 0o755)
+        ok_fp = sub / "ok.sh"
+        ok_fp.write_text("#!/bin/bash\ncodex exec -m gpt-6-luna \"x\"\n", encoding="utf-8")
+        os.chmod(ok_fp, 0o755)
+        py_exec = sub / "run_py_noext"
+        py_exec.write_text(
+            "#!/usr/bin/env python3\nimport subprocess\nsubprocess.run(['codex','exec','-m','gpt-6.3-astra','x'])\n",
+            encoding="utf-8",
+        )
+        os.chmod(py_exec, 0o755)
+
+        deny_cmds = [
+            f"{self.work_dir}/a.sh",
+            "./a.sh",
+            "sub/a.sh",
+            "sub/a.sh 11",
+            "nohup setsid sub/a.sh 11 >/dev/null 2>&1 &",
+            f"cd {self.work_dir}; for n in 1 2; do sub/a.sh $n; done",
+            f"P={self.work_dir}; $P/sub/a.sh",
+            "sub/run_py_noext",
+        ]
+        for cmd in deny_cmds:
+            with self.subTest(deny=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+        # Safe script with gpt-6-luna allowed
+        denied, r = self._run_cli("sub/ok.sh 11")
+        self.assertFalse(denied, f"unexpected deny for sub/ok.sh: {r}")
+
+        # Ordinary system paths must stay allowed with ZERO network calls
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        for cmd in ("/bin/ls", "/usr/bin/git status", "ls /tmp/foo"):
+            with self.subTest(allow_zero_net=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+        self.assertEqual(self.mock.harnesses_calls, 0)
+        self.assertEqual(self.mock.models_calls, 0)
+        self.assertEqual(self.mock.jev_calls, 0)
+
+    def test_script_size_cap_binary_skip_timeout_and_single_file_data_path(self):
+        # 1. > 300 KB (307201 bytes) skipped
+        big_sh = self.work_dir / "big.sh"
+        header = "#!/bin/bash\ncodex exec -m gpt-6.3-astra \"x\"\n"
+        big_sh.write_text(header + ("#" * (307201 - len(header))), encoding="utf-8")
+        os.chmod(big_sh, 0o755)
+        denied, r = self._run_cli(str(big_sh))
+        self.assertFalse(denied, f">300KB script should be skipped: {r}")
+
+        # 2. Binary file containing NUL in first 512 bytes skipped
+        bin_f = self.work_dir / "fake_bin"
+        bin_f.write_bytes(b"\x7fELF\x00" + b"codex exec -m gpt-6.3-astra x\n" * 5)
+        os.chmod(bin_f, 0o755)
+        denied, r = self._run_cli(str(bin_f))
+        self.assertFalse(denied, f"binary file should be skipped: {r}")
+
+        # 3. Single file resolving under /data/... IS read (no _is_fuse_path skip on single-file read)
+        # and read timeout (0.5s) gracefully allows.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("guard_cli_c5", str(CLI_HOOK_PY))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        data_sh = self.work_dir / "data_run.sh"
+        data_sh.write_text("#!/bin/bash\ncodex exec -m gpt-6.3-astra \"x\"\n", encoding="utf-8")
+        real_os_realpath = os.path.realpath
+        real_os_stat = os.stat
+        real_open = open
+
+        def _fake_realpath(pth, *a, **kw):
+            if str(pth).endswith("data_run.sh"):
+                return "/data/project/data_run.sh"
+            return real_os_realpath(pth, *a, **kw)
+
+        def _fake_stat(pth, *a, **kw):
+            if str(pth) == "/data/project/data_run.sh":
+                return real_os_stat(str(data_sh), *a, **kw)
+            return real_os_stat(pth, *a, **kw)
+
+        def _fake_open(pth, *a, **kw):
+            if str(pth) == "/data/project/data_run.sh":
+                return real_open(str(data_sh), *a, **kw)
+            return real_open(pth, *a, **kw)
+
+        import io
+        buf = io.StringIO()
+        payload = {"tool_name": "Bash", "tool_input": {"command": str(data_sh)}, "transcript_path": self.empty_tp, "cwd": str(self.work_dir)}
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch("os.path.realpath", side_effect=_fake_realpath), \
+             mock.patch("os.stat", side_effect=_fake_stat), \
+             mock.patch("builtins.open", side_effect=_fake_open), \
+             mock.patch("sys.stdout", buf):
+            mod._slow_main(payload, "claude", str(data_sh), None)
+        self.assertIn("deny", buf.getvalue(), "single file under /data must be read and intercepted")
+
+        # 4. Slow read exceeding 0.5s timeout allows gracefully
+        def _slow_stat(pth, *a, **kw):
+            if str(pth).endswith("slow_run.sh"):
+                time.sleep(0.8)
+            return real_os_stat(pth, *a, **kw)
+
+        slow_sh = self.work_dir / "slow_run.sh"
+        slow_sh.write_text("#!/bin/bash\ncodex exec -m gpt-6.3-astra \"x\"\n", encoding="utf-8")
+        buf2 = io.StringIO()
+        payload2 = {"tool_name": "Bash", "tool_input": {"command": str(slow_sh)}, "transcript_path": self.empty_tp, "cwd": str(self.work_dir)}
+        t0 = time.monotonic()
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch("os.stat", side_effect=_slow_stat), \
+             mock.patch("sys.stdout", buf2):
+            mod._slow_main(payload2, "claude", str(slow_sh), None)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(buf2.getvalue().strip(), "", f"timeout should allow: {buf2.getvalue()}")
+        self.assertLess(elapsed, 1.5, f"read timeout took too long: {elapsed:.2f}s")
+
+    def test_management_subcommands_allow_even_with_expensive_defaults(self):
+        hp = copy.deepcopy(self.orig_harnesses)
+        for item in hp["harnesses"]:
+            if item["host"] == "workstation":
+                if item["harness"] == "claude":
+                    item["default_model"] = "opus"
+                elif item["harness"] == "codex":
+                    item["default_model"] = "gpt-6.3-astra"
+                elif item["harness"] == "grok":
+                    item["default_model"] = "grok-3"
+                elif item["harness"] == "agy":
+                    item["default_model"] = "Gemini 4 Neon (XHigh)"
+        self.mock.harnesses = hp
+
+        allow_cmds = [
+            "claude logs abc123",
+            "claude stop abc123",
+            "claude kill abc123",
+            "claude daemon status",
+            "claude daemon restart",
+            "claude agents --json",
+            "claude attach abc123",
+            "claude rm abc123",
+            "claude respawn abc123",
+            "claude project purge x",
+            "claude purge x",
+            "claude gateway",
+            "claude import",
+            "claude auto-mode defaults",
+            "claude auth status",
+            "claude doctor",
+            "claude update",
+            "grok mcp list",
+            "grok inspect",
+            "grok sessions list",
+            "grok update",
+            "grok doctor",
+            "grok export s1",
+            "grok memory list",
+            "grok models",
+            "grok plugin list",
+            "grok du",
+            "grok trace",
+            "grok worktree list",
+            "grok usage",
+            "codex doctor",
+            "codex update",
+            "codex archive x",
+            "codex unarchive x",
+            "codex delete x",
+            "codex queue x",
+            "codex agents",
+            "codex remote-control status",
+            "codex migrate-rollouts",
+            "codex migrate-nfs-db",
+            "codex cloud list",
+            "codex cloud status t1",
+            "codex cloud diff t1",
+            "codex cloud apply t1",
+            "codex cloud help",
+            "agy models",
+            "agy plugin list",
+            "agy mcp list",
+            "agy agents",
+            "agy update",
+            "agy install",
+            "agy changelog",
+            "agy usage",
+            "agy conversations list",
+            "agy server status",
+        ]
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        for cmd in allow_cmds:
+            with self.subTest(allow_mgmt=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"false positive deny for {cmd}: {r}")
+        self.assertEqual(self.mock.harnesses_calls, 0)
+        self.assertEqual(self.mock.jev_calls, 0)
+
+        deny_cmds = [
+            "claude ultrareview",
+            "claude --bg --model opus x",
+            "grok agent x",
+            "grok --model grok-3 -p x",
+            "grok --single mcp",
+        ]
+        for cmd in deny_cmds:
+            with self.subTest(deny_invoke=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+    def test_codex_profile_all_forms_fork_and_cloud_exec(self):
+        # Layout 1: standalone <codex_home>/<profile>.config.toml
+        (self.codex_home / "luna-max.config.toml").write_text('model = "gpt-6-luna"\n', encoding="utf-8")
+        (self.codex_home / "astra-p.config.toml").write_text('model = "gpt-6.3-astra"\n', encoding="utf-8")
+        # Layout 2: merged <codex_home>/config.toml [profiles.<name>] / [profiles."<name>"]
+        (self.codex_home / "config.toml").write_text(
+            '[profiles.okprof]\nmodel = "gpt-6-luna"\n\n[profiles."badprof"]\nmodel = "gpt-6.3-astra"\n',
+            encoding="utf-8",
+        )
+        # Custom CODEX_HOME override dir
+        alt_home = self.td / "alt_codex_home"
+        alt_home.mkdir(parents=True, exist_ok=True)
+        (alt_home / "altok.config.toml").write_text('model = "gpt-6-luna"\n', encoding="utf-8")
+
+        allow_cmds = [
+            "codex exec -p luna-max x",
+            "codex exec --profile luna-max x",
+            "codex exec --profile=luna-max x",
+            "codex exec -pluna-max x",
+            'codex exec -c profile="luna-max" x',
+            "codex exec -p okprof x",
+            "codex exec -p astra -m gpt-6-luna x",
+            'codex exec -p astra -c model="gpt-6-luna" x',
+            f"env CODEX_HOME={alt_home} codex exec -p altok x",
+            f"CODEX_HOME={alt_home}; codex exec -p altok x",
+            'claude -p "hello" --model haiku',
+        ]
+        for cmd in allow_cmds:
+            with self.subTest(allow_prof=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+
+        # AGY -p="hello" must NOT be confused with codex -p profile
+        denied_agy, r_agy = self._run_cli('agy -p="hello" --model "Gemini Helium (High)"', harness="agy")
+        self.assertFalse(denied_agy, f"unexpected agy deny: {r_agy}")
+
+        deny_cmds = [
+            "codex exec --profile astra x",
+            "codex exec --profile=astra x",
+            "codex exec -p astra x",
+            "codex exec -p=astra x",
+            "codex exec -pastra x",
+            'codex exec -c profile="astra" x',
+            "codex exec -c profile='astra' x",
+            "codex exec -c profile=astra x",
+            "codex exec --config profile=astra x",
+            "codex exec --config=profile=astra x",
+            "codex --profile astra exec x",
+            "codex exec -p astra-p x",
+            "codex exec -p badprof x",
+            "codex exec -p ../../etc/passwd x",
+            'ssh devbox "codex exec -p luna-max x"',
+            "ssh devbox \"codex fork abc\"",
+            "ssh devbox \"codex cloud exec x\"",
+            "ssh devbox \"codex cloud unknownsub x\"",
+        ]
+        for cmd in deny_cmds:
+            with self.subTest(deny_prof=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+    def test_models_endpoint_fallback_and_conflict_fail_closed(self):
+        mp = copy.deepcopy(self.orig_models)
+        mp["data"].extend([
+            {
+                "id": "auto-free/deepseek-flash",
+                "aliases": ["auto-free", "deepseek", "ds", "deepseek-flash", "ds-flash"],
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+            },
+            {
+                "id": "zzz/deepseek-flash",
+                "aliases": [],
+                "status": "unknown",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
+            {
+                "id": "auto-interactive/deepseek-flash",
+                "aliases": ["auto-interactive"],
+                "status": "unknown",
+                "usage_policy": {"billing": "mixed", "use": "ask_first"},
+            },
+            {
+                "id": "auto-batch/deepseek-flash",
+                "aliases": ["auto-batch"],
+                "status": "ok",
+                "usage_policy": {"billing": "mixed", "use": "ask_first"},
+            },
+            {
+                "id": "boyue/ambig-flash",
+                "aliases": ["ambig-flash"],
+                "status": "ok",
+                "usage_policy": {"billing": "free", "use": "direct"},
+            },
+            {
+                "id": "zzz/ambig-flash",
+                "aliases": ["ambig-flash"],
+                "status": "unknown",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
+        ])
+        self.mock.models = mp
+
+        for cmd in (
+            "codex exec -m deepseek-flash x",
+            "codex exec -m auto-free/deepseek-flash x",
+        ):
+            with self.subTest(allow_ds=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+
+        for cmd in (
+            "codex exec -m gpt-6.2-sol x",
+            "codex exec -m suige/deepseek-flash x",
+            "codex exec -m zzz/deepseek-flash x",
+            "codex exec -m auto-interactive/deepseek-flash x",
+            "codex exec -m auto-batch/deepseek-flash x",
+            "codex exec -m ambig-flash x",
+            "claude -p --model foo-9 x",
+        ):
+            with self.subTest(deny_ds=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+    def test_in_script_file_propagates_into_nested_bash_c(self):
+        nested_sh = self.work_dir / "nested_var.sh"
+        nested_sh.write_text("#!/bin/bash\nbash -c 'codex exec -m \"$1\" hi' _ \"$1\"\n", encoding="utf-8")
+        os.chmod(nested_sh, 0o755)
+        denied_disk, r_disk = self._run_cli(str(nested_sh))
+        self.assertFalse(denied_disk, f"existing disk script nested bash -c $1 should allow: {r_disk}")
+
+        denied_cmd, r_cmd = self._run_cli("bash -c 'codex exec -m \"$1\" hi'")
+        self.assertTrue(denied_cmd, f"top-level bash -c $1 must deny: {r_cmd}")
+
+    def test_codex_dash_p_before_management_subcmd_allowed(self):
+        hp = copy.deepcopy(self.orig_harnesses)
+        for item in hp["harnesses"]:
+            if item["host"] == "workstation":
+                if item["harness"] == "codex":
+                    item["default_model"] = "gpt-6.3-astra"
+                elif item["harness"] == "claude":
+                    item["default_model"] = "opus"
+        self.mock.harnesses = hp
+        for cmd in (
+            "codex -p any-prof doctor",
+            "codex -p=any-prof doctor",
+            "codex -pany-prof doctor",
+            "codex --profile any-prof doctor",
+        ):
+            with self.subTest(allow_codex_prof_mgmt=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+        denied_cl, r_cl = self._run_cli("claude -p doctor")
+        self.assertTrue(denied_cl, f"claude -p doctor must stay denied: {r_cl}")

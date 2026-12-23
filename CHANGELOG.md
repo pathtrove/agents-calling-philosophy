@@ -23,10 +23,22 @@
   - 审计日志 `ask-first-approvals.jsonl` 在 `jev` 判通过时写入 `jev_model`（`d3-ultra`）与 `jev_scores`（`d`/`a`/`y`/`r`）；
   - 单测全部接入本地离线 mock（含 `/tool/jev/systemone` 与 `/tools-status/*`），在无网关凭据隔离环境下全量通过。
 
+- **真实命令审计收口修复（Commit 5，`docs#678`）**：
+  - 补齐直接路径执行脚本拦截（`/dir/a.sh`、`sub/a.sh`、`$P/sub/a.sh`、`setsid`/`nohup` 无后缀脚本及 Python shebang），单文件精准读取放开 `/data`、`/shared` 限制并加 `300 KB` 上限、`512` 字节 `\x00` 二进制跳过与 `0.5s` 读超时保护（`os.walk` 目录扫描仍跳过 `/data`、`/shared`）；
+  - 对照真实 `--help` 补齐 `claude`、`codex`、`grok`、`agy` 只读/管理子命令，消除默认高价模型主机上的误拦；
+  - 补齐 `codex exec --profile` / `-p` / `-p<name>` / `-c profile=...`（兼容 `<codex_home>/<profile>.config.toml` 与 `<codex_home>/config.toml` 的 `[profiles.<name>]`，远端/不可读/缺字段/越界一律 `ask_first`），并将 `codex fork` 与 `codex cloud exec`（及未知 `cloud` 子命令）纳入拦截检查；
+  - 宿主模型表未列到时继续查询 `/tools-status/models`（精确 `id` 与非受控前缀别名），修复 `codex exec -m deepseek-flash` / `-m auto-free/deepseek-flash` 误拦，同时保持未登记及受控前缀模型拦截；
+  - 修复 `test_guard_v041.py` 中依赖运行宿主机名的用例，确保跨机器无凭据离线通过。
+
 ### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
 
 - 无法在本地读取的远端脚本内容；
-- 用 `sed` 现场拼脚本、把脚本打包后在函数里调用、整条命令放进变量或数组、`eval`、`find -exec`、`sudo -u`、`tmux new`、函数传参；
+- 用 `sed` 现场拼脚本、把脚本打包后在 shell 函数内调用（普通命令行函数传参无法静态算出模型名时会直接拦截并提示写明模型，不会放行）、整条命令放进变量或数组、`eval`、`find -exec`、`sudo -u`、`tmux new`；
+- 单个本地脚本超过 300 KB 或读取超时（`0.5s`）时默认放行；
+- 未写模型、但通过 `claude --settings` 或 `--agent` 切换了模型；
+- 通过 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 将 `haiku` 替换为高价模型；
+- `uv run python …/llm-call.py`、`python3.12 …/llm-call.py` 等非标准 Python 启动入口；
+- 写好脚本后经 `cp` 或 `mv` 改名再执行；
 - 本地既有脚本文件内无法静态算出的变量模型名（如磁盘上已存在的 `batch.sh` 内 `codex exec -m "$MODEL"`）默认放行；
 - `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
 - `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；

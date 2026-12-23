@@ -18,7 +18,7 @@ Design invariants:
   printf '%s', tar czf - | base64, gzip -c | base64, scp/rsync/wsl-cp + ssh,
   ssh 'cat > run.sh && bash run.sh' / stdin heredoc / base64 -d > run.sh),
   simple shell variable assignments & for-loops, and local regular scripts
-  (skipping /data/ and /shared/ FUSE paths, capped at 256 KiB).
+  (capped at 300 KiB with 0.5s read timeout; os.walk scans skip /data/ and /shared/).
 - Unresolved variable/placeholder model names on the command line are denied;
   unresolved variable model names inside already-existing local script files are allowed.
 - Fail-closed once an ask_first invocation is confirmed and transcript is missing/unreadable/unapproved.
@@ -34,8 +34,10 @@ import sys
 _FAST_TRIGGER_RE = re.compile(
     r"(?:codex|agy|claude|grok|dsh|llm-call|wsl-shell|\bssh\b|\bscp\b|\brsync\b|wsl-cp|"
     r"\bbase64\b|\btar\b|\bgzip\b|\bgunzip\b|\bzcat\b|\bsource\b|"
+    r"\bsetsid\b|\bnohup\b|\.(?:sh|bash|zsh|py)\b|"
     r"(?:^|[\s;|&(])(?:sh|bash|zsh|dash|python3?|env)\b|"
-    r"(?:^|[\s;|&(])\.(?:\s|/)|\./)",
+    r"(?:^|[\s;|&(])\.(?:\s|/)|\./|"
+    r"(?:^|[;\n|&({!])[ \t]*(?:(?:do|then|else|elif|setsid|nohup|time|exec)[ \t]+)*[\"']?[A-Za-z0-9_.$~{}%-]*/[A-Za-z0-9_.$~{}%/-]+)",
     re.I,
 )
 
@@ -156,9 +158,13 @@ def _slow_main(data, harness, cmd, default_host):
     import base64
     from pathlib import Path
     import shlex
+    import signal
     import socket
+    import threading
+    import time
 
-    MAX_SCRIPT_BYTES = 262144
+    MAX_SCRIPT_BYTES = 307200
+    SCRIPT_READ_TIMEOUT_SEC = 0.5
     MAX_DEPTH = 12
     STATUS_TIMEOUT = 1.5
     _ESC_DOLLAR = "\x00PT_ESC_D\x00"
@@ -202,55 +208,54 @@ def _slow_main(data, harness, cmd, default_host):
     }
     XARGS_REPLACE_LONG = {"--replace"}
 
-    # Complete management / non-invocation subcommands (gate real-command audit)
+    CODEX_CLOUD_NON_INVOKE_SUBCMDS = {"list", "status", "diff", "apply", "help"}
+    DIRECT_EXEC_SKIP_CMDS = (
+        NON_EXEC_CMDS
+        | GUARDED_CLIS
+        | SHELL_CMDS
+        | PYTHON_CMDS
+        | {"wsl-shell", "ssh", "scp", "rsync", "wsl-cp", "tar", "gzip", "gunzip", "zcat", "xargs", "base64"}
+    )
+
+    _CLAUDE_NON_INVOKE = {
+        "agents", "attach", "auth", "auto-mode", "config", "daemon", "doctor",
+        "gateway", "help", "import", "install", "kill", "login", "logout",
+        "logs", "mcp", "mcp-server", "migrate-installer", "models", "plugin",
+        "plugins", "project", "purge", "respawn", "rm", "rollback", "sandbox",
+        "setup-token", "status", "stop", "update", "upgrade", "version",
+        "versions", "whoami",
+    }
+    _CODEX_NON_INVOKE = {
+        "agents", "app-server", "apply", "archive", "completion", "debug",
+        "delete", "doctor", "exec-server", "execpolicy", "features", "help",
+        "login", "logout", "mcp", "mcp-server", "migrate-nfs-db",
+        "migrate-rollouts", "plugin", "plugins", "queue", "remote-control",
+        "sandbox", "status", "unarchive", "update", "version", "whoami",
+    }
+    _AGY_NON_INVOKE = {
+        "acp", "agent", "agents", "agentview", "auth", "changelog", "config",
+        "conversations", "help", "install", "list", "login", "logout", "mcp",
+        "mic-serve", "models", "plugin", "plugins", "remote-control", "server",
+        "status", "update", "usage", "version", "whoami",
+    }
+    _GROK_NON_INVOKE = {
+        "auth", "clone", "completions", "config", "cursor-worker", "dashboard",
+        "disk-usage", "doctor", "du", "export", "help", "inspect", "leader",
+        "login", "logout", "mcp", "memory", "models", "plugin", "sessions",
+        "setup", "trace", "update", "usage", "version", "worktree",
+    }
+
+    # Complete management / non-invocation subcommands (verified against CLI --help)
     NON_INVOKE_SUBCMDS = {
-        "codex": {
-            "login", "logout", "mcp", "mcp-server", "app-server", "completion",
-            "features", "sandbox", "debug", "cloud", "help", "version", "apply",
-            "fork", "plugin", "plugins", "execpolicy", "status", "whoami",
-        },
-        "codex-api": {
-            "login", "logout", "mcp", "mcp-server", "app-server", "completion",
-            "features", "sandbox", "debug", "cloud", "help", "version", "apply",
-            "fork", "plugin", "plugins", "execpolicy", "status", "whoami",
-        },
-        "agy": {
-            "acp", "agent", "agents", "agentview", "changelog", "conversations",
-            "help", "install", "login", "logout", "mcp", "mic-serve", "models",
-            "plugin", "plugins", "remote-control", "server", "update", "usage",
-            "auth", "version", "status", "config", "list", "whoami",
-        },
-        "agy-min": {
-            "acp", "agent", "agents", "agentview", "changelog", "conversations",
-            "help", "install", "login", "logout", "mcp", "mic-serve", "models",
-            "plugin", "plugins", "remote-control", "server", "update", "usage",
-            "auth", "version", "status", "config", "list", "whoami",
-        },
-        "claude": {
-            "auth", "config", "doctor", "install", "login", "logout", "mcp",
-            "migrate-installer", "plugin", "plugins", "setup-token", "update",
-            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
-            "auto-mode", "models", "versions", "rollback", "status", "whoami",
-        },
-        "claude_old": {
-            "auth", "config", "doctor", "install", "login", "logout", "mcp",
-            "migrate-installer", "plugin", "plugins", "setup-token", "update",
-            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
-            "auto-mode", "models", "versions", "rollback", "status", "whoami",
-        },
-        "claude-old": {
-            "auth", "config", "doctor", "install", "login", "logout", "mcp",
-            "migrate-installer", "plugin", "plugins", "setup-token", "update",
-            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
-            "auto-mode", "models", "versions", "rollback", "status", "whoami",
-        },
-        "claude-launch.sh": {
-            "auth", "config", "doctor", "install", "login", "logout", "mcp",
-            "migrate-installer", "plugin", "plugins", "setup-token", "update",
-            "upgrade", "help", "version", "sandbox", "mcp-server", "agents",
-            "auto-mode", "models", "versions", "rollback", "status", "whoami",
-        },
-        "grok": {"plugin", "auth", "login", "logout", "help", "version", "config", "models"},
+        "codex": _CODEX_NON_INVOKE,
+        "codex-api": _CODEX_NON_INVOKE,
+        "agy": _AGY_NON_INVOKE,
+        "agy-min": _AGY_NON_INVOKE,
+        "claude": _CLAUDE_NON_INVOKE,
+        "claude_old": _CLAUDE_NON_INVOKE,
+        "claude-old": _CLAUDE_NON_INVOKE,
+        "claude-launch.sh": _CLAUDE_NON_INVOKE,
+        "grok": _GROK_NON_INVOKE,
     }
 
     # Leading flags taking an argument before a CLI positional subcommand
@@ -308,7 +313,7 @@ def _slow_main(data, harness, cmd, default_host):
     )
     ASK_FIRST_APIS = {"cpa-suige", "cpa-fh", "cpa-zzz", "cpa-auto-interactive", "cpa-auto-batch"}
 
-    _VAR_REF_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`")
+    _VAR_REF_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*]|\$\(|`")
     _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
     _FOR_HEADER_RE = re.compile(
         r"(?:^|[;\n&|])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+?)\s*(?:;|\n)\s*do(?:\s|;|\n|$)",
@@ -360,28 +365,61 @@ def _slow_main(data, harness, cmd, default_host):
         norm = os.path.normpath(str(path_str or ""))
         return norm == "/data" or norm.startswith("/data/") or norm == "/shared" or norm.startswith("/shared/")
 
+    class _ScriptReadTimeout(Exception):
+        pass
+
     def _safe_read_local_script(path_str, cwd):
         if not path_str or path_str.startswith("-"):
             return None
         p = os.path.expanduser(path_str)
         if not os.path.isabs(p) and cwd:
             p = os.path.join(cwd, p)
-        if _is_fuse_path(p):
-            return None
+
+        use_timer = (
+            threading.current_thread() is threading.main_thread()
+            and hasattr(signal, "setitimer")
+            and hasattr(signal, "SIGALRM")
+        )
+        old_handler = None
+        old_timer = (0.0, 0.0)
+        start_mono = 0.0
+
+        def _on_alarm(_signum, _frame):
+            raise _ScriptReadTimeout()
+
         try:
+            if use_timer:
+                old_timer = signal.getitimer(signal.ITIMER_REAL)
+                old_handler = signal.signal(signal.SIGALRM, _on_alarm)
+                start_mono = time.monotonic()
+                signal.setitimer(signal.ITIMER_REAL, SCRIPT_READ_TIMEOUT_SEC)
+
             real = os.path.realpath(p)
-            if _is_fuse_path(real):
-                return None
             st = os.stat(real)
-            if not os.path.isfile(real) or st.st_size > MAX_SCRIPT_BYTES:
-                return None
             import stat as _stat
-            if not _stat.S_ISREG(st.st_mode):
+            if not _stat.S_ISREG(st.st_mode) or st.st_size > MAX_SCRIPT_BYTES:
                 return None
-            with open(real, "r", encoding="utf-8", errors="replace") as fh:
-                return fh.read(MAX_SCRIPT_BYTES)
-        except OSError:
+            with open(real, "rb") as fh:
+                head = fh.read(512)
+                if b"\x00" in head:
+                    return None
+                rest = fh.read(MAX_SCRIPT_BYTES - len(head) + 1)
+            raw = head + rest
+            if len(raw) > MAX_SCRIPT_BYTES:
+                return None
+            return raw.decode("utf-8", errors="replace")
+        except (_ScriptReadTimeout, TimeoutError, OSError):
             return None
+        finally:
+            if use_timer:
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                if old_handler is not None:
+                    signal.signal(signal.SIGALRM, old_handler)
+                prev_delay, prev_interval = old_timer
+                if prev_delay > 0.0:
+                    elapsed = time.monotonic() - start_mono
+                    rem = max(0.001, prev_delay - elapsed)
+                    signal.setitimer(signal.ITIMER_REAL, rem, prev_interval)
 
     def _norm_script_path(path_str, cwd):
         p = os.path.expanduser(str(path_str or "").strip())
@@ -1500,7 +1538,11 @@ def _slow_main(data, harness, cmd, default_host):
                 a = args[i]
                 if a == "--":
                     break
-                if a in ("-p", "--print", "--prompt") or a.startswith("--prompt="):
+                if (
+                    (a == "-p" and prog not in ("codex", "codex-api"))
+                    or a in ("--print", "--prompt", "--single", "--prompt-file", "--prompt-json")
+                    or a.startswith(("--prompt=", "--single=", "--prompt-file=", "--prompt-json="))
+                ):
                     has_prompt_exec = True
                     break
                 if a in flags_with_arg:
@@ -1514,6 +1556,24 @@ def _slow_main(data, harness, cmd, default_host):
                     continue
                 if not has_prompt_exec and a in subcmds:
                     return True
+                if not has_prompt_exec and prog in ("codex", "codex-api") and a == "cloud":
+                    j = i + 1
+                    cloud_skip = {"-c", "--config", "--enable", "--disable"}
+                    while j < len(args):
+                        ca = args[j]
+                        if ca == "--":
+                            break
+                        if ca in cloud_skip:
+                            j += 2
+                            continue
+                        if ca.startswith("--") and "=" in ca:
+                            j += 1
+                            continue
+                        if ca.startswith("-") and ca != "-":
+                            j += 1
+                            continue
+                        return ca in CODEX_CLOUD_NON_INVOKE_SUBCMDS
+                    return False
                 break
         return False
 
@@ -1940,7 +2000,7 @@ def _slow_main(data, harness, cmd, default_host):
                         w_stdin = eff_stdin if eff_stdin else ([heredoc] if heredoc is not None else None)
                         _inspect_script(
                             args[c_idx], "wsl", depth + 1, w_cwd, w_written, svars,
-                            in_script_file=False, stdin_payloads=w_stdin,
+                            in_script_file=in_script_file, stdin_payloads=w_stdin,
                         )
                     pipe_payloads = []
                     pipe_from_literal = False
@@ -1975,14 +2035,14 @@ def _slow_main(data, harness, cmd, default_host):
                         if rem_args:
                             rem_cmd = " ".join(rem_args)
                             if rem_stdin and re.fullmatch(r"(?:ba|z|da)?sh(?:\s+-s)?", rem_cmd.strip()):
-                                _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=False)
+                                _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=in_script_file)
                             else:
                                 _inspect_script(
                                     rem_cmd, ssh_host, depth + 1, None, rem_written, svars,
-                                    in_script_file=False, stdin_payloads=rem_stdin,
+                                    in_script_file=in_script_file, stdin_payloads=rem_stdin,
                                 )
                         elif rem_stdin:
-                            _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=False)
+                            _inspect_script("\n".join(rem_stdin), ssh_host, depth + 1, None, rem_written, svars, in_script_file=in_script_file)
                     pipe_payloads = []
                     pipe_from_literal = False
                     continue
@@ -2019,9 +2079,9 @@ def _slow_main(data, harness, cmd, default_host):
                         pipe_from_literal = False
                         continue
                     if heredoc is not None:
-                        _inspect_script(heredoc, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                        _inspect_script(heredoc, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
                     if c_found and c_script is not None:
-                        _inspect_script(c_script, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                        _inspect_script(c_script, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
                     elif not c_found:
                         if j < len(args) and args[j] != "-":
                             spath = args[j]
@@ -2035,7 +2095,7 @@ def _slow_main(data, harness, cmd, default_host):
                                         written_files, svars, in_script_file=is_disk,
                                     )
                         elif eff_stdin:
-                            _inspect_script("\n".join(eff_stdin), target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                            _inspect_script("\n".join(eff_stdin), target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
                     pipe_payloads = []
                     pipe_from_literal = False
                     continue
@@ -2066,7 +2126,7 @@ def _slow_main(data, harness, cmd, default_host):
                                 written_files[_norm_script_path(wf_path, cwd)] = wf_content
                                 written_files[wf_path] = wf_content
                             elif kind == "exec_shell":
-                                _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                                _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
                     else:
                         j = 0
                         while j < len(args) and args[j].startswith("-") and args[j] != "-":
@@ -2115,7 +2175,7 @@ def _slow_main(data, harness, cmd, default_host):
                                         written_files[_norm_script_path(wf_path, cwd)] = wf_content
                                         written_files[wf_path] = wf_content
                                     elif kind == "exec_shell":
-                                        _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=False)
+                                        _inspect_script(val, target_host, depth + 1, cwd, written_files, svars, in_script_file=in_script_file)
                     pipe_payloads = []
                     pipe_from_literal = False
                     continue
@@ -2146,6 +2206,7 @@ def _slow_main(data, harness, cmd, default_host):
                             "program": base,
                             "args": args,
                             "env_vars": env_vars,
+                            "codex_home": env_vars.get("CODEX_HOME") or svars.get("CODEX_HOME"),
                             "raw_host": target_host,
                             "in_script_file": in_script_file,
                             "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
@@ -2154,25 +2215,28 @@ def _slow_main(data, harness, cmd, default_host):
                     pipe_from_literal = False
                     continue
 
-                # Direct execution of written or local script (e.g. ./run.sh, /tmp/run.sh)
-                if "/" in cmd_tok:
+                # Direct execution of written or local script (e.g. ./run.sh, /dir/run.sh, sub/a.sh)
+                if "/" in cmd_tok and base not in DIRECT_EXEC_SKIP_CMDS:
                     ns = _norm_script_path(cmd_tok, cwd)
-                    if ns not in visited_scripts:
+                    if ns and ns not in visited_scripts:
                         content, is_disk = _read_written_or_local_ex(cmd_tok, written_files, cwd, is_local)
-                        if content is not None and (content.startswith("#!") or ns.endswith((".sh", ".bash", ".zsh"))):
-                            visited_scripts.add(ns)
-                            _inspect_script(
-                                content, target_host, depth + 1, os.path.dirname(ns) or cwd,
-                                written_files, svars, in_script_file=is_disk,
-                            )
-                        elif content is not None and ns.endswith(".py"):
-                            visited_scripts.add(ns)
-                            for kind, val in _extract_python_inline_payloads(content):
-                                if kind == "exec_shell":
-                                    _inspect_script(
-                                        val, target_host, depth + 1, os.path.dirname(ns) or cwd,
-                                        written_files, svars, in_script_file=is_disk,
-                                    )
+                        if content is not None:
+                            first_line = content.splitlines()[0].casefold() if content else ""
+                            is_py_script = ns.endswith(".py") or (first_line.startswith("#!") and "python" in first_line)
+                            if is_py_script:
+                                visited_scripts.add(ns)
+                                for kind, val in _extract_python_inline_payloads(content):
+                                    if kind == "exec_shell":
+                                        _inspect_script(
+                                            val, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                            written_files, svars, in_script_file=is_disk,
+                                        )
+                            elif content.startswith("#!") or ns.endswith((".sh", ".bash", ".zsh")):
+                                visited_scripts.add(ns)
+                                _inspect_script(
+                                    content, target_host, depth + 1, os.path.dirname(ns) or cwd,
+                                    written_files, svars, in_script_file=is_disk,
+                                )
 
                 pipe_payloads = []
                 pipe_from_literal = False
@@ -2194,7 +2258,8 @@ def _slow_main(data, harness, cmd, default_host):
                     in_script_file=in_script_file, xargs_placeholders=xargs_placeholders,
                 )
 
-    _inspect_script(cmd, default_host, 0, None, {}, {}, in_script_file=False)
+    init_cwd = data.get("cwd") if isinstance(data.get("cwd"), str) and data.get("cwd").strip() else None
+    _inspect_script(cmd, default_host, 0, init_cwd, {}, {}, in_script_file=False)
 
     # FAST EXIT: ZERO network calls and ZERO heavy imports for non-invoking commands!
     if not invocations:
@@ -2286,6 +2351,57 @@ def _slow_main(data, harness, cmd, default_host):
                 return item
         return None
 
+    def _lookup_models_payload_policy(model):
+        mp = _get_models_payload()
+        if not isinstance(mp, dict):
+            return None, []
+        items = mp.get("data")
+        if not isinstance(items, list):
+            return None, []
+        m_norm = normalize_for_match(model)
+        m_key = normalize_key(model)
+        m_raw_low = str(model or "").strip().casefold()
+        has_gated_prefix = m_raw_low.startswith(GATED_MODEL_PREFIXES)
+
+        id_matches = []
+        alias_matches = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_id = str(item.get("id") or "")
+            use = str((item.get("usage_policy") or {}).get("use") or "").strip().casefold() or "ask_first"
+            als = [a for a in (item.get("aliases") or []) if isinstance(a, str) and a]
+            cand_aliases = list(als)
+            if raw_id:
+                cand_aliases.append(raw_id)
+            if raw_id and (normalize_for_match(raw_id) == m_norm or normalize_key(raw_id) == m_key):
+                id_matches.append((use, cand_aliases))
+                continue
+            if not has_gated_prefix:
+                alias_hit = any(normalize_for_match(a) == m_norm or normalize_key(a) == m_key for a in als)
+                tail_hit = False
+                if not alias_hit and "/" not in m_raw_low and "/" in raw_id:
+                    id_low = raw_id.strip().casefold()
+                    if not id_low.startswith(GATED_MODEL_PREFIXES):
+                        tail = raw_id.rsplit("/", 1)[-1]
+                        tail_hit = (normalize_for_match(tail) == m_norm or normalize_key(tail) == m_key)
+                if alias_hit or tail_hit:
+                    alias_matches.append((use, cand_aliases))
+
+        matches = id_matches if id_matches else alias_matches
+        if not matches:
+            return None, []
+        merged_aliases = []
+        seen = set()
+        for _u, als in matches:
+            for a in als:
+                if a not in seen:
+                    seen.add(a)
+                    merged_aliases.append(a)
+        if all(u == "direct" for u, _a in matches):
+            return "direct", merged_aliases
+        return "ask_first", merged_aliases
+
     def _resolve_model_policy_in_entry(model, entry):
         m_norm = normalize_for_match(model)
         if isinstance(entry, dict):
@@ -2301,13 +2417,115 @@ def _slow_main(data, harness, cmd, default_host):
                 if any(normalize_for_match(c) == m_norm for c in cand_names if c):
                     use = str(me.get("use") or "").strip().casefold()
                     return use or "ask_first", [c for c in cand_names if c]
-            return "ask_first", []
         hp = _get_harnesses_payload()
+        mp_use, mp_aliases = _lookup_models_payload_policy(model)
+        if mp_use is not None:
+            return mp_use, mp_aliases
         if isinstance(hp, dict) and isinstance(hp.get("harnesses"), list):
             return "ask_first", []
         if is_known_direct_fallback_model(model):
             return "direct", []
         return "ask_first", []
+
+    def _strip_toml_comment(line):
+        in_sq = False
+        in_dq = False
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "\\" and in_dq and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                return line[:i]
+            i += 1
+        return line
+
+    def _extract_toml_model(toml_text, profile_name=None):
+        if not toml_text:
+            return None
+        try:
+            import tomllib  # Python 3.11+
+            doc = tomllib.loads(toml_text)
+            if isinstance(doc, dict):
+                if profile_name is None:
+                    m = doc.get("model")
+                    if isinstance(m, str) and m.strip():
+                        return m.strip()
+                    return None
+                profs = doc.get("profiles")
+                if isinstance(profs, dict) and isinstance(profs.get(profile_name), dict):
+                    m = profs[profile_name].get("model")
+                    if isinstance(m, str) and m.strip():
+                        return m.strip()
+                return None
+        except ImportError:
+            pass
+        except Exception:
+            return None
+
+        # Python 3.10 fallback parser (handles top-level and [profiles.<name>] / [profiles."<name>"])
+        cur_sec = ""
+        target_secs = set()
+        if profile_name is not None:
+            target_secs = {
+                f"profiles.{profile_name}",
+                f'profiles."{profile_name}"',
+                f"profiles.'{profile_name}'",
+            }
+        for raw_line in toml_text.splitlines():
+            line = _strip_toml_comment(raw_line).strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
+                inner = line[1:-1].strip()
+                inner = re.sub(r"\s*\.\s*", ".", inner)
+                cur_sec = inner
+                continue
+            in_target = (cur_sec == "") if profile_name is None else (cur_sec in target_secs)
+            if not in_target:
+                continue
+            m_kv = re.match(r"^model\s*=\s*(?:\"(.*)\"|'(.*)')\s*$", line)
+            if m_kv:
+                val = (m_kv.group(1) if m_kv.group(1) is not None else m_kv.group(2)).strip()
+                if val:
+                    return val
+        return None
+
+    def _resolve_codex_profile_model(profile_name, codex_home_override, is_local_target):
+        if not is_local_target:
+            return None
+        prof = str(profile_name or "").strip()
+        if (
+            not prof
+            or "/" in prof
+            or "\\" in prof
+            or ".." in prof
+            or prof.startswith((".", "-"))
+        ):
+            return None
+        codex_home = str(codex_home_override or "").strip() or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+        codex_home = os.path.expanduser(codex_home)
+        # Layout 1: <codex_home>/<profile>.config.toml (top-level model = "...")
+        p1 = os.path.join(codex_home, f"{prof}.config.toml")
+        t1 = _safe_read_local_script(p1, None)
+        if t1 is not None:
+            m1 = _extract_toml_model(t1, profile_name=None)
+            if m1:
+                return m1
+        # Layout 2: <codex_home>/config.toml ([profiles.<profile>] model = "...")
+        p2 = os.path.join(codex_home, "config.toml")
+        t2 = _safe_read_local_script(p2, None)
+        if t2 is not None:
+            m2 = _extract_toml_model(t2, profile_name=prof)
+            if m2:
+                return m2
+        return None
 
     def _find_resumed_session_model(prog, session_id):
         sid = str(session_id or "").strip()
@@ -2445,6 +2663,7 @@ def _slow_main(data, harness, cmd, default_host):
         # Guarded CLI
         models = []
         resume_id = None
+        profile = None
         i = 0
         while i < len(args):
             a = args[i]
@@ -2469,13 +2688,33 @@ def _slow_main(data, harness, cmd, default_host):
                 m_cfg = re.match(r"^\s*model\s*=\s*['\"]?([^'\"]+)['\"]?\s*$", val)
                 if m_cfg:
                     models.append(m_cfg.group(1).strip())
+                else:
+                    m_prof = re.match(r"^\s*profile\s*=\s*['\"]?([^'\"]+)['\"]?\s*$", val)
+                    if m_prof:
+                        profile = m_prof.group(1).strip()
                 i += 2
                 continue
-            if a.startswith("--config=") and prog in ("codex", "codex-api"):
+            if a.startswith(("--config=", "-c=")) and prog in ("codex", "codex-api"):
                 val = a.split("=", 1)[1]
                 m_cfg = re.match(r"^\s*model\s*=\s*['\"]?([^'\"]+)['\"]?\s*$", val)
                 if m_cfg:
                     models.append(m_cfg.group(1).strip())
+                else:
+                    m_prof = re.match(r"^\s*profile\s*=\s*['\"]?([^'\"]+)['\"]?\s*$", val)
+                    if m_prof:
+                        profile = m_prof.group(1).strip()
+                i += 1
+                continue
+            if a in ("-p", "--profile") and i + 1 < len(args) and prog in ("codex", "codex-api"):
+                profile = args[i + 1]
+                i += 2
+                continue
+            if a.startswith(("--profile=", "-p=")) and prog in ("codex", "codex-api"):
+                profile = a.split("=", 1)[1]
+                i += 1
+                continue
+            if a.startswith("-p") and len(a) > 2 and prog in ("codex", "codex-api"):
+                profile = a[2:]
                 i += 1
                 continue
             if a in ("--conversation", "-r", "--resume") and i + 1 < len(args) and not args[i + 1].startswith("-"):
@@ -2490,7 +2729,7 @@ def _slow_main(data, harness, cmd, default_host):
                 resume_id = a.split("=", 1)[1]
                 i += 1
                 continue
-            if a == "resume" and i + 1 < len(args) and not args[i + 1].startswith("-") and prog == "codex":
+            if a in ("resume", "fork") and i + 1 < len(args) and not args[i + 1].startswith("-") and prog in ("codex", "codex-api"):
                 resume_id = args[i + 1]
                 i += 2
                 continue
@@ -2516,6 +2755,21 @@ def _slow_main(data, harness, cmd, default_host):
                     findings.append({"program": prog, "model": m, "aliases": aliases, "host": eff_host})
                 elif st == "unknown" and classify_expensive_family(m) is not None:
                     findings.append({"program": prog, "model": m, "aliases": aliases, "host": eff_host})
+            continue
+
+        if not models and profile and prog in ("codex", "codex-api"):
+            eff_host = _norm_host(raw_host)
+            is_local_inv = _is_raw_host_local(raw_host)
+            prof_model = _resolve_codex_profile_model(profile, inv.get("codex_home"), is_local_inv)
+            if prof_model:
+                entry = _find_harness_entry(eff_host, _canonical_harness_key(prog))
+                st, aliases = _resolve_model_policy_in_entry(prof_model, entry)
+                if st in ("ask_first", "not_allowed"):
+                    findings.append({"program": prog, "model": prof_model, "aliases": aliases, "host": eff_host})
+                elif st == "unknown" and classify_expensive_family(prof_model) is not None:
+                    findings.append({"program": prog, "model": prof_model, "aliases": aliases, "host": eff_host})
+                continue
+            findings.append({"program": prog, "model": f"codex --profile {profile}", "aliases": [], "host": eff_host})
             continue
 
         if not models and resume_id:
