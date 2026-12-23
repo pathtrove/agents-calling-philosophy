@@ -313,9 +313,7 @@ def _slow_main(data, harness, cmd, default_host):
     )
     ASK_FIRST_APIS = {"cpa-suige", "cpa-fh", "cpa-zzz", "cpa-auto-interactive", "cpa-auto-batch"}
 
-    CODEX_CHANNEL_PREFIXES = frozenset(
-        p.rstrip("/").casefold() for p in GATED_MODEL_PREFIXES
-    ) | frozenset({"boyue", "pj-lab", "auto-free"})
+    CODEX_CHANNEL_PREFIXES = frozenset({"suige"})
     _VAR_REF_RE = re.compile(r"\$\{[A-Za-z_][^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\(|`")
     _VAR_EXPR_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*|[0-9]+)(?:(:?)-([\s\S]*))?$")
     _ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
@@ -651,6 +649,38 @@ def _slow_main(data, harness, cmd, default_host):
                     return "extract", out
         return None, None
 
+    def _parse_heredoc_delim_at(text, k):
+        """Parse heredoc delimiter immediately after '<<' at index k."""
+        n = len(text)
+        strip_tabs = False
+        if k < n and text[k] == "-":
+            strip_tabs = True
+            k += 1
+        while k < n and text[k] in " \t":
+            k += 1
+        delim_chars = []
+        dsq = False
+        ddq = False
+        while k < n:
+            c = text[k]
+            if c == "\\" and not dsq and k + 1 < n:
+                delim_chars.append(text[k + 1])
+                k += 2
+                continue
+            if c == "'" and not ddq:
+                dsq = not dsq
+                k += 1
+                continue
+            if c == '"' and not dsq:
+                ddq = not ddq
+                k += 1
+                continue
+            if not dsq and not ddq and c in " \t\r\n;|&<>()":
+                break
+            delim_chars.append(c)
+            k += 1
+        return "".join(delim_chars), strip_tabs, k
+
     def _strip_heredoc_bodies(script_text):
         """Remove heredoc body contents before scanning command substitutions.
 
@@ -668,6 +698,8 @@ def _slow_main(data, harness, cmd, default_host):
                 raw_no_nl = line.rstrip("\r\n")
                 cmp_line = raw_no_nl.lstrip("\t") if strip_tabs else raw_no_nl
                 if cmp_line == delim:
+                    if "$(" not in line and "`" not in line:
+                        out.append(line)
                     pending.pop(0)
                 i += 1
                 continue
@@ -695,35 +727,7 @@ def _slow_main(data, harness, cmd, default_host):
                     if j + 2 < n and line[j + 2] == "<":
                         j += 3
                         continue
-                    k = j + 2
-                    strip_tabs = False
-                    if k < n and line[k] == "-":
-                        strip_tabs = True
-                        k += 1
-                    while k < n and line[k] in " \t":
-                        k += 1
-                    delim_chars = []
-                    dsq = False
-                    ddq = False
-                    while k < n:
-                        c = line[k]
-                        if c == "\\" and not dsq and k + 1 < n:
-                            delim_chars.append(line[k + 1])
-                            k += 2
-                            continue
-                        if c == "'" and not ddq:
-                            dsq = not dsq
-                            k += 1
-                            continue
-                        if c == '"' and not dsq:
-                            ddq = not ddq
-                            k += 1
-                            continue
-                        if not dsq and not ddq and c in " \t\r\n;|&<>":
-                            break
-                        delim_chars.append(c)
-                        k += 1
-                    delim = "".join(delim_chars)
+                    delim, strip_tabs, k = _parse_heredoc_delim_at(line, j + 2)
                     if delim:
                         pending.append((delim, strip_tabs))
                     j = k
@@ -752,28 +756,10 @@ def _slow_main(data, harness, cmd, default_host):
                 if i + 2 < n and cleaned[i + 2] == "(":
                     i += 3
                     continue
-                depth = 1
-                j = i + 2
-                sq2 = False
-                dq2 = False
-                while j < n and depth > 0:
-                    c2 = cleaned[j]
-                    if c2 == "\\" and not sq2 and j + 1 < n:
-                        j += 2
-                        continue
-                    if c2 == "'" and not dq2:
-                        sq2 = not sq2
-                    elif c2 == '"' and not sq2:
-                        dq2 = not dq2
-                    elif not sq2 and not dq2:
-                        if c2 == "(":
-                            depth += 1
-                        elif c2 == ")":
-                            depth -= 1
-                    j += 1
-                if depth == 0:
-                    subs.append(cleaned[i + 2 : j - 1])
-                    i = j
+                body, end_p = _read_dollar_subst(cleaned, i)
+                if body is not None:
+                    subs.append(body)
+                    i = end_p
                     continue
             if not in_sq and ch == "`":
                 j = i + 1
@@ -817,16 +803,30 @@ def _slow_main(data, harness, cmd, default_host):
             pipe_buf = []
             for seg in pipe:
                 raw_tokens = seg["tokens"]
+                heredoc = seg["heredoc"]
                 if not raw_tokens:
                     continue
                 tokens, _env = _strip_wrappers(raw_tokens)
                 if not tokens:
                     continue
+                if any(("$(" in t or "`" in t) for t in tokens):
+                    tokens = [
+                        _expand_subst_and_vars(
+                            t, written_files, cwd, is_local, shell_vars,
+                            expand_named_vars=False, subst_depth=subst_depth + 1,
+                        )
+                        if ("$(" in t or "`" in t) else t
+                        for t in tokens
+                    ]
+                if any((_ESC_DOLLAR in t or _ESC_BT in t) for t in tokens):
+                    tokens = [t.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`") for t in tokens]
                 base = os.path.basename(tokens[0])
                 args = tokens[1:]
                 out = None
                 if base == "cat":
-                    if args and not args[0].startswith("-"):
+                    if heredoc is not None:
+                        out = heredoc
+                    elif args and not args[0].startswith("-"):
                         parts = []
                         for fp in args:
                             txt = _read_written_or_local(fp, written_files, cwd, is_local)
@@ -847,6 +847,8 @@ def _slow_main(data, harness, cmd, default_host):
                             raw_src = _read_written_or_local(fargs[0], written_files, cwd, is_local)
                             if raw_src is not None:
                                 out = _encode_gz_manifest(raw_src)
+                        elif heredoc is not None:
+                            out = _encode_gz_manifest(heredoc)
                         elif pipe_buf:
                             out = _encode_gz_manifest("\n".join(pipe_buf))
                 elif base in ("gunzip", "zcat"):
@@ -857,7 +859,7 @@ def _slow_main(data, harness, cmd, default_host):
                 elif base == "base64":
                     is_decode, file_args = _parse_base64_args(args)
                     if is_decode:
-                        src_b64 = "\n".join(pipe_buf)
+                        src_b64 = "\n".join(pipe_buf) if pipe_buf else (heredoc if heredoc is not None else "")
                         if file_args and file_args[0] != "-":
                             txt = _read_written_or_local(file_args[0], written_files, cwd, is_local)
                             if txt is not None:
@@ -867,11 +869,14 @@ def _slow_main(data, harness, cmd, default_host):
                         raw_src = _read_written_or_local(file_args[0], written_files, cwd, is_local)
                         if raw_src is not None:
                             out = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
+                    elif heredoc is not None:
+                        out = base64.b64encode(heredoc.encode("utf-8")).decode("ascii")
                     elif pipe_buf:
                         raw_src = "\n".join(pipe_buf)
                         out = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
-                elif base == "tr" and pipe_buf:
-                    out = _apply_tr_filter("\n".join(pipe_buf), args)
+                elif base == "tr" and (pipe_buf or heredoc is not None):
+                    tr_in = "\n".join(pipe_buf) if pipe_buf else heredoc
+                    out = _apply_tr_filter(tr_in, args)
                 elif base == "echo":
                     a_start = 0
                     while a_start < len(args) and args[a_start] in ("-n", "-e", "-E"):
@@ -896,16 +901,53 @@ def _slow_main(data, harness, cmd, default_host):
         j = start_idx + 2
         sq2 = False
         dq2 = False
+        pending_hd = []
         while j < n and depth > 0:
             c2 = text[j]
             if c2 == "\\" and not sq2 and j + 1 < n:
                 j += 2
                 continue
+            if not sq2 and c2 == "$" and j + 1 < n and text[j + 1] == "(":
+                nested_body, nested_end = _read_dollar_subst(text, j)
+                if nested_body is not None:
+                    j = nested_end
+                    continue
             if c2 == "'" and not dq2:
                 sq2 = not sq2
-            elif c2 == '"' and not sq2:
+                j += 1
+                continue
+            if c2 == '"' and not sq2:
                 dq2 = not dq2
-            elif not sq2 and not dq2:
+                j += 1
+                continue
+            if not sq2 and not dq2:
+                if c2 == "<" and j + 1 < n and text[j + 1] == "<":
+                    if j + 2 < n and text[j + 2] == "<":
+                        j += 3
+                        continue
+                    delim, strip_tabs, k = _parse_heredoc_delim_at(text, j + 2)
+                    if delim:
+                        pending_hd.append((delim, strip_tabs))
+                    j = k
+                    continue
+                if c2 == "\n" and pending_hd:
+                    j += 1
+                    queue = list(pending_hd)
+                    pending_hd.clear()
+                    for delim, strip_tabs in queue:
+                        while j < n:
+                            nl = text.find("\n", j)
+                            if nl == -1:
+                                line = text[j:]
+                                j = n
+                            else:
+                                line = text[j:nl]
+                                j = nl + 1
+                            raw_no_nl = line.rstrip("\r")
+                            cmp_line = raw_no_nl.lstrip("\t") if strip_tabs else raw_no_nl
+                            if cmp_line == delim:
+                                break
+                    continue
                 if c2 == "(":
                     depth += 1
                 elif c2 == ")":
@@ -914,6 +956,50 @@ def _slow_main(data, harness, cmd, default_host):
         if depth == 0:
             return text[start_idx + 2 : j - 1], j
         return None, start_idx
+
+    def _expand_subst_and_vars(tok_str, written_files, cwd, is_local, svars, *, expand_named_vars=True, subst_depth=0):
+        out_c = []
+        pos = 0
+        tlen = len(tok_str)
+        named_svars = (
+            {k: v for k, v in svars.items() if isinstance(k, str) and not k.isdigit()}
+            if (expand_named_vars and isinstance(svars, dict) and svars)
+            else None
+        )
+        while pos < tlen:
+            ch = tok_str[pos]
+            if ch == "$" and pos + 1 < tlen and tok_str[pos + 1] == "(":
+                body, end_p = _read_dollar_subst(tok_str, pos)
+                if body is not None:
+                    val = (
+                        _eval_subst_output(body, written_files, cwd, is_local, svars, subst_depth=subst_depth)
+                        if subst_depth <= 4
+                        else None
+                    )
+                    out_c.append(val if val is not None else tok_str[pos:end_p])
+                    pos = end_p
+                    continue
+            if ch == "`":
+                body, end_p = _read_backtick_subst(tok_str, pos)
+                if body is not None:
+                    unesc = re.sub(r'\\(["$`\\])', r"\1", body)
+                    val = (
+                        _eval_subst_output(unesc, written_files, cwd, is_local, svars, subst_depth=subst_depth)
+                        if subst_depth <= 4
+                        else None
+                    )
+                    out_c.append(val if val is not None else tok_str[pos:end_p])
+                    pos = end_p
+                    continue
+            if ch == "$" and named_svars:
+                expr, raw_expr, end_p = _read_var_ref(tok_str, pos)
+                if raw_expr is not None:
+                    out_c.append(_expand_var_expr(expr, raw_expr, named_svars, allow_positional=False))
+                    pos = end_p
+                    continue
+            out_c.append(ch)
+            pos += 1
+        return "".join(out_c)
 
     def _read_backtick_subst(text, start_idx):
         n = len(text)
@@ -1077,26 +1163,21 @@ def _slow_main(data, harness, cmd, default_host):
         def _try_expand_dollar_or_backtick(pos):
             nonlocal has_tok
             ch = script_text[pos]
-            if not can_expand:
-                return False, pos
             if ch == "$" and pos + 1 < n and script_text[pos + 1] == "(":
                 body, end_p = _read_dollar_subst(script_text, pos)
                 if body is not None:
                     has_tok = True
-                    val = _eval_subst_output(body, wfiles, cwd, is_local, svars, subst_depth=subst_depth + 1)
-                    cur_tok.append(val if val is not None else script_text[pos:end_p])
+                    cur_tok.append(script_text[pos:end_p])
                     return True, end_p
                 return False, pos
             if ch == "`":
                 body, end_p = _read_backtick_subst(script_text, pos)
                 if body is not None:
                     has_tok = True
-                    unesc = re.sub(r'\\(["$`\\])', r"\1", body)
-                    val = _eval_subst_output(unesc, wfiles, cwd, is_local, svars, subst_depth=subst_depth + 1)
-                    cur_tok.append(val if val is not None else script_text[pos:end_p])
+                    cur_tok.append(script_text[pos:end_p])
                     return True, end_p
                 return False, pos
-            if ch == "$":
+            if can_expand and ch == "$":
                 vname, raw_expr, end_p = _read_var_ref(script_text, pos)
                 if raw_expr is not None:
                     has_tok = True
@@ -1806,61 +1887,39 @@ def _slow_main(data, harness, cmd, default_host):
                 if not tokens:
                     if env_vars:
                         for vk, vv in env_vars.items():
-                            s_vv = vv.strip()
-                            if (s_vv.startswith("$(") and s_vv.endswith(")")) or (len(s_vv) >= 2 and s_vv[0] == "`" and s_vv[-1] == "`"):
-                                inner = s_vv[2:-1] if s_vv.startswith("$(") else s_vv[1:-1]
-                                eval_v = _eval_subst_output(inner, written_files, cwd, is_local, svars)
-                                svars[vk] = eval_v if eval_v is not None else vv
-                            else:
-                                svars[vk] = vv
+                            ev = _expand_subst_and_vars(
+                                vv, written_files, cwd, is_local, svars,
+                                expand_named_vars=True, subst_depth=0,
+                            )
+                            if _ESC_DOLLAR in ev or _ESC_BT in ev:
+                                ev = ev.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`")
+                            svars[vk] = ev
                     continue
-                # Expand simple $VAR / ${VAR} / ${VAR:-default} captured from earlier pipelines in this command
-                if svars:
-                    named_svars = {k: v for k, v in svars.items() if isinstance(k, str) and not k.isdigit()}
-                    if named_svars:
-                        tokens = [
-                            _expand_var_refs_in_str(t, named_svars, allow_positional=False) if "$" in t else t
-                            for t in tokens
-                        ]
-
-                # Deferred re-expansion of inline $(...) / `...` that could not resolve before
-                # an earlier pipeline wrote a brand-new file into written_files (e.g. heredoc then
-                # wsl-shell -c "$(cat /tmp/new.sh)" or ssh host "echo $(base64 -w0 /tmp/new.sh) | ...").
-                if (written_files or svars) and any(("$(" in t or "`" in t) for t in tokens):
-                    def _expand_inline_substs(tok_str):
-                        out_c = []
-                        pos = 0
-                        tlen = len(tok_str)
-                        while pos < tlen:
-                            ch = tok_str[pos]
-                            if ch == "$" and pos + 1 < tlen and tok_str[pos + 1] == "(":
-                                body, end_p = _read_dollar_subst(tok_str, pos)
-                                if body is not None:
-                                    val = _eval_subst_output(body, written_files, cwd, is_local, svars)
-                                    if val is not None:
-                                        out_c.append(val)
-                                        pos = end_p
-                                        continue
-                                    out_c.append(tok_str[pos:end_p])
-                                    pos = end_p
-                                    continue
-                            if ch == "`":
-                                body, end_p = _read_backtick_subst(tok_str, pos)
-                                if body is not None:
-                                    unesc = re.sub(r'\\(["$`\\])', r"\1", body)
-                                    val = _eval_subst_output(unesc, written_files, cwd, is_local, svars)
-                                    if val is not None:
-                                        out_c.append(val)
-                                        pos = end_p
-                                        continue
-                                    out_c.append(tok_str[pos:end_p])
-                                    pos = end_p
-                                    continue
-                            out_c.append(ch)
-                            pos += 1
-                        return "".join(out_c)
-
-                    tokens = [_expand_inline_substs(t) if ("$(" in t or "`" in t) else t for t in tokens]
+                if env_vars:
+                    new_env = {}
+                    for vk, vv in env_vars.items():
+                        ev = (
+                            _expand_subst_and_vars(
+                                vv, written_files, cwd, is_local, svars,
+                                expand_named_vars=True, subst_depth=0,
+                            )
+                            if ("$(" in vv or "`" in vv or "$" in vv) else vv
+                        )
+                        if _ESC_DOLLAR in ev or _ESC_BT in ev:
+                            ev = ev.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`")
+                        new_env[vk] = ev
+                    env_vars = new_env
+                # Sequential single-pass expansion of inline $(...) / `...` and named $VAR
+                # using the LIVE written_files and svars updated by earlier pipelines.
+                if any(("$" in t or "`" in t) for t in tokens):
+                    tokens = [
+                        _expand_subst_and_vars(
+                            t, written_files, cwd, is_local, svars,
+                            expand_named_vars=True, subst_depth=0,
+                        )
+                        if ("$" in t or "`" in t) else t
+                        for t in tokens
+                    ]
                 if any((_ESC_DOLLAR in t or _ESC_BT in t) for t in tokens):
                     tokens = [t.replace(_ESC_DOLLAR, "$").replace(_ESC_BT, "`") for t in tokens]
                 cmd_tok = tokens[0]
@@ -1961,7 +2020,7 @@ def _slow_main(data, harness, cmd, default_host):
                 elif base == "base64":
                     is_decode, file_args = _parse_base64_args(args)
                     if is_decode:
-                        src_b64 = "\n".join(eff_stdin)
+                        src_b64 = "\n".join(eff_stdin) if eff_stdin else (heredoc if heredoc is not None else "")
                         if file_args and file_args[0] != "-":
                             txt = _read_written_or_local(file_args[0], written_files, cwd, is_local)
                             if txt is not None:
@@ -1973,6 +2032,8 @@ def _slow_main(data, harness, cmd, default_host):
                         raw_src = _read_written_or_local(file_args[0], written_files, cwd, is_local)
                         if raw_src is not None:
                             pipe_payloads.append(base64.b64encode(raw_src.encode("utf-8")).decode("ascii"))
+                    elif heredoc is not None:
+                        produced = base64.b64encode(heredoc.encode("utf-8")).decode("ascii")
                     elif eff_stdin:
                         raw_src = "\n".join(eff_stdin)
                         produced = base64.b64encode(raw_src.encode("utf-8")).decode("ascii")
@@ -2511,6 +2572,16 @@ def _slow_main(data, harness, cmd, default_host):
             return "ask_first", []
         if is_known_direct_fallback_model(model):
             return "direct", []
+        if strip_channel_for_entry and "/" in str(model or ""):
+            prefix, bare = str(model).strip().split("/", 1)
+            bare = bare.strip()
+            if (
+                prefix.casefold() in CODEX_CHANNEL_PREFIXES
+                and bare
+                and normalize_for_match(bare) in ("luna", "gpt-6-luna")
+                and is_known_direct_fallback_model(bare)
+            ):
+                return "direct", []
         return "ask_first", []
 
     def _strip_toml_comment(line):

@@ -32,7 +32,12 @@
 
 - **位置参数代换与 `codex` 通道前缀归一化（Commit 6，`docs#678`）**：
   - 本地脚本调用（`bash`/`sh`/`zsh`/`dash`、`source`/`.`、直接路径执行）收集位置参数构造子 `svars`（清除外层数字键避免误继承），支持 `$1`..`$9`、`${1}`/`${10}`、`${1:-default}`/`${1-default}`（及已定义命名变量的 `${VAR:-default}`/`${VAR-default}`），并在 `_VAR_REF_RE` 中移出 `$[0-9@*]` 与非命名 `${...}` 使缺失位置参数按未登记模型拦截（保留脚本内靠环境变量给的 `$MODEL` 已知限制放行）；
-  - 仅对 `codex` / `codex-api`（含 `-m`、`-c model=`、`--profile`、`resume`/`fork`、`default_model`）在匹配宿主模型表 `entry["models"]` 时去掉通道前缀再查，`claude`/`agy`/`grok` 与 `llm-call.py` 保持不变。
+  - 仅对 `codex` / `codex-api`（含 `-m`、`-c model=`、`--profile`、`resume`/`fork`、`default_model`）在匹配宿主模型表 `entry["models"]` 时去掉 `suige/` 通道前缀再查（不去掉 `fh/`，`fh/` 仍按 `ask_first` 拦截）；`claude`/`agy`/`grok` 与 `llm-call.py` 保持不变。
+
+- **`codex` 前缀收敛、同命令先写后用与 `$(...)` 内嵌 heredoc（Commit 7，`docs#678`）**：
+  - `CODEX_CHANNEL_PREFIXES` 收窄为仅 `suige`（不再剥离 `fh/`）；状态接口不可达时仅对 `codex` / `codex-api` 放行 `suige/gpt-6-luna`（与裸名 `gpt-6-luna` 一致），`fh/gpt-6-luna`、`suige/gpt-6.1-sol` 与 `llm-call.py --model suige/gpt-6-luna` 在线及离线均继续拦截；
+  - 推迟 `$(...)` / 反引号求值至管道执行循环内按顺序进行（单遍展开），确保同命令先写后用（含覆盖盘上既有文件、空文件与多次覆写）始终读取新写入内容，不再误读旧文件；
+  - `_read_dollar_subst` 与 `_eval_subst_output` 支持 `$(...)` 内嵌 heredoc（`cat`/`base64`/`gzip`/`tr`，兼容 `<<'EOF'`/`<<"EOF"`/`<<EOF`/`<<-'EOF'` 与管道写法），正文仅作为数据传递、仅在后续执行时才按命令检查（同时修复含 `'claude|codex|tmux'` 的 `ps | grep` 误拦）。
 
 ### 诚实的已知限制（`0.4.1` 第一步**未**覆盖）
 
@@ -43,6 +48,8 @@
 - 通过 `ANTHROPIC_DEFAULT_HAIKU_MODEL` 将 `haiku` 替换为高价模型；
 - `uv run python …/llm-call.py`、`python3.12 …/llm-call.py` 等非标准 Python 启动入口；
 - 写好脚本后经 `cp` 或 `mv` 改名再执行；
+- 经自写转发脚本执行远端命令（例如 `/tmp/rs.sh a.sh`、`/tmp/h.sh "echo $B | base64 -d | bash"` 等脚本内再 ssh 远端执行）；
+- 用 `sed` 等原地修改盘上既有脚本后再执行；
 - 本地既有脚本文件内无法静态算出的变量模型名（如磁盘上已存在的 `batch.sh` 内 `codex exec -m "$MODEL"`）默认放行；
 - `tmux send-keys`、交互式打开 `codex` / `agy` / `claude` 后再在界面内切换模型；
 - `agentbus` 的 `create_session` / `set_session_model` 以及 Claude Code Workflow 工具；

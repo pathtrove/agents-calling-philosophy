@@ -2814,11 +2814,20 @@ class Commit5ClosingFixesTests(unittest.TestCase):
                 self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
 
     def test_codex_strips_channel_prefix_for_entry_only(self):
+        (self.codex_home / "suige-luna-max.config.toml").write_text(
+            'model = "suige/gpt-6-luna"\n', encoding="utf-8"
+        )
         (self.codex_home / "fh-luna-max.config.toml").write_text(
             'model = "fh/gpt-6-luna"\n', encoding="utf-8"
         )
         mp = copy.deepcopy(self.orig_models)
         mp["data"].extend([
+            {
+                "id": "suige/gpt-6-luna",
+                "aliases": ["gpt-6-luna"],
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "ask_first"},
+            },
             {
                 "id": "fh/gpt-6-luna",
                 "aliases": ["gpt-6-luna"],
@@ -2841,19 +2850,204 @@ class Commit5ClosingFixesTests(unittest.TestCase):
         self.mock.models = mp
 
         for cmd in (
-            "codex exec -p fh-luna-max x",
-            "codex exec -m fh/gpt-6-luna x",
+            "codex exec -p suige-luna-max x",
+            "codex exec -m suige/gpt-6-luna x",
         ):
-            with self.subTest(allow_codex_chan=cmd):
+            with self.subTest(allow_codex_suige=cmd):
                 denied, r = self._run_cli(cmd)
                 self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
 
         for cmd in (
+            "codex exec -p fh-luna-max x",
+            "codex exec -m fh/gpt-6-luna x",
             "codex exec -m suige/gpt-6.1-sol x",
             "codex exec -m fh/gpt-6.3-astra x",
+            "claude -p --model suige/haiku x",
             "claude -p --model fh/haiku x",
+            "python3 llm-call.py --api cpa --model suige/gpt-6-luna",
             "python3 llm-call.py --api cpa --model fh/gpt-6-luna",
         ):
             with self.subTest(deny_chan=cmd):
                 denied, r = self._run_cli(cmd)
                 self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+
+    def test_codex_suige_luna_offline_consistency(self):
+        (self.codex_home / "suige-luna-max.config.toml").write_text(
+            'model = "suige/gpt-6-luna"\n', encoding="utf-8"
+        )
+        (self.codex_home / "fh-luna-max.config.toml").write_text(
+            'model = "fh/gpt-6-luna"\n', encoding="utf-8"
+        )
+        self.mock.harnesses_status = 503
+        self.mock.models_status = 503
+
+        for cmd in (
+            "codex exec -m gpt-6-luna x",
+            "codex exec -m suige/gpt-6-luna x",
+            "codex exec -p suige-luna-max x",
+        ):
+            with self.subTest(allow_offline_codex=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected offline deny for {cmd}: {r}")
+
+        for cmd in (
+            "codex exec -m fh/gpt-6-luna x",
+            "codex exec -p fh-luna-max x",
+            "codex exec -m suige/gpt-6.1-sol x",
+            "codex exec -m suige/deepseek-flash x",
+            "codex exec -m fh/gpt-6.3-astra x",
+            "python3 llm-call.py --api cpa --model suige/gpt-6-luna",
+            "python3 llm-call.py --api cpa --model fh/gpt-6-luna",
+        ):
+            with self.subTest(deny_offline_codex=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected offline deny for {cmd}, got allow ({r})")
+
+    def test_same_command_write_shadows_existing_disk_file(self):
+        f = self.work_dir / "a.sh"
+        astra = "codex exec -m gpt-6.3-astra x"
+        harmless = "echo hi"
+        forms = {
+            "var_b64": f'B=$(base64 -w0 {f}); remote_run="echo $B | base64 -d | bash"; bash -c "$remote_run"',
+            "inline_b64": f'bash -c "echo $(base64 -w0 {f}) | base64 -d | bash"',
+            "inline_cat": f'bash -c "$(cat {f})"',
+            "var_b64_wrap": f'B=$(base64 -w0 {f}); wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"',
+            "inline_b64_wrap": f'wsl-shell --cwd /tmp -c "echo $(base64 -w0 {f}) | base64 -d | bash"',
+            "inline_cat_wrap": f'wsl-shell --cwd /tmp -c "$(cat {f})"',
+        }
+
+        # Disk harmless -> command overwrites with astra -> must DENY
+        for name, tail in forms.items():
+            f.write_text(harmless + "\n", encoding="utf-8")
+            cmd = f"cat > {f} <<'EOF'\n{astra}\nEOF\n{tail}"
+            with self.subTest(direction="harmless_to_astra", form=name):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {name}: {r}")
+
+        # Disk astra -> command overwrites with harmless -> must ALLOW with 0 network calls
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        for name, tail in forms.items():
+            f.write_text(astra + "\n", encoding="utf-8")
+            cmd = f"cat > {f} <<'EOF'\n{harmless}\nEOF\n{tail}"
+            with self.subTest(direction="astra_to_harmless", form=name):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {name}: {r}")
+        self.assertEqual(self.mock.harnesses_calls, 0)
+        self.assertEqual(self.mock.models_calls, 0)
+        self.assertEqual(self.mock.jev_calls, 0)
+
+        # Disk astra -> command overwrites with empty heredoc -> must ALLOW (0 net calls)
+        f.write_text(astra + "\n", encoding="utf-8")
+        empty_cmd = f"cat > {f} <<'EOF'\nEOF\nwsl-shell --cwd /tmp -c \"$(cat {f})\""
+        denied, r = self._run_cli(empty_cmd)
+        self.assertFalse(denied, f"empty heredoc should shadow disk astra: {r}")
+
+        # Double write in same command (later write wins)
+        f.write_text(astra + "\n", encoding="utf-8")
+        double_cmd = (
+            f"cat > {f} <<'EOF'\n{astra}\nEOF\n"
+            f"cat > {f} <<'EOF'\n{harmless}\nEOF\n"
+            f'wsl-shell --cwd /tmp -c "$(cat {f})"'
+        )
+        denied, r = self._run_cli(double_cmd)
+        self.assertFalse(denied, f"later write should win: {r}")
+
+        self.assertEqual(self.mock.harnesses_calls, 0)
+        self.assertEqual(self.mock.models_calls, 0)
+        self.assertEqual(self.mock.jev_calls, 0)
+
+        # printf overwrite harmless disk -> astra -> must DENY
+        f.write_text(harmless + "\n", encoding="utf-8")
+        printf_cmd = f"printf '%s\\n' '{astra}' > {f}; wsl-shell --cwd /tmp -c \"$(cat {f})\""
+        denied, r = self._run_cli(printf_cmd)
+        self.assertTrue(denied, f"printf overwrite with astra should deny: {r}")
+
+    def test_heredoc_inside_command_substitution(self):
+        astra = "codex exec -m gpt-6.3-astra x"
+        ps_grep = "ps -eo pid,args | grep -E 'claude|codex|tmux' | grep -v grep"
+
+        # 5 exact cases (generic remote name host-a) + edge cases
+        deny_cases = {
+            "b64_hd": (
+                f"B=$(base64 -w0 <<'EOF'\n{astra}\nEOF\n); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "cat_pipe_b64_hd": (
+                f"B=$(cat <<'EOF' | base64 -w0\n{astra}\nEOF\n); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "s_printf_b64_hd": (
+                f"S=$(cat <<'EOF'\n{astra}\nEOF\n); "
+                "B=$(printf '%s' \"$S\" | base64 -w0); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "inline_cat_hd": (
+                f'wsl-shell --cwd /tmp -c "$(cat <<\'EOF\'\n{astra}\nEOF\n)"'
+            ),
+            "remote_write_astra": (
+                f"B=$(base64 -w0 <<'EOF'\n{astra}\nEOF\n)\n"
+                "wsl-shell --cwd /tmp -c \"ssh host-a 'echo $B | base64 -d > /tmp/d.sh && bash /tmp/d.sh'\""
+            ),
+            "dquote_delim": (
+                f'B=$(base64 -w0 <<"EOF"\n{astra}\nEOF\n); '
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "unquoted_delim": (
+                f"B=$(base64 -w0 <<EOF\n{astra}\nEOF\n); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "strip_tabs_delim": (
+                f"B=$(base64 -w0 <<-'EOF'\n\t{astra}\n\tEOF\n); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "quotes_and_paren_in_body": (
+                "B=$(base64 -w0 <<'EOF'\n"
+                "echo \"it's ) ok\"\n"
+                f"{astra}\n"
+                "EOF\n); "
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "echo_s_pipe_b64": (
+                f"S=$(cat <<'EOF'\n{astra}\nEOF\n); "
+                'B=$(echo "$S" | base64 -w0); '
+                'wsl-shell --cwd /tmp -c "echo $B | base64 -d | bash"'
+            ),
+            "direct_exec_in_subst": f"X=$({astra})",
+            "hd_then_cmd_in_subst": (
+                "B=$(cat <<'EOF'\n"
+                "echo hi\n"
+                "EOF\n"
+                "codex exec -m gpt-6.3-astra hi)"
+            ),
+        }
+        for name, cmd in deny_cases.items():
+            with self.subTest(deny_hd=name):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {name}, got allow ({r})")
+
+        # Case 5 (ps | grep false positive fix) + safe heredoc cases -> ALLOW with 0 network calls
+        self.mock.harnesses_calls = 0
+        self.mock.models_calls = 0
+        self.mock.jev_calls = 0
+        allow_cases = {
+            "remote_write_ps_grep": (
+                f"B=$(base64 -w0 <<'EOF'\n{ps_grep}\nEOF\n)\n"
+                "wsl-shell --cwd /tmp -c \"ssh host-a 'echo $B | base64 -d > /tmp/d.sh && bash /tmp/d.sh'\""
+            ),
+            "inline_cat_hd_safe": (
+                'wsl-shell --cwd /tmp -c "$(cat <<\'EOF\'\necho hi\nEOF\n)"'
+            ),
+            "unused_data_heredoc": (
+                f"S=$(cat <<'EOF'\n{astra}\nEOF\n)\n"
+                'echo "$S" > /tmp/notes.txt'
+            ),
+        }
+        for name, cmd in allow_cases.items():
+            with self.subTest(allow_hd=name):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {name}: {r}")
+        self.assertEqual(self.mock.harnesses_calls, 0)
+        self.assertEqual(self.mock.models_calls, 0)
+        self.assertEqual(self.mock.jev_calls, 0)
