@@ -3061,3 +3061,84 @@ class Commit5ClosingFixesTests(unittest.TestCase):
         self.assertEqual(self.mock.harnesses_calls, 0)
         self.assertEqual(self.mock.models_calls, 0)
         self.assertEqual(self.mock.jev_calls, 0)
+
+    def test_models_not_allowed_does_not_hard_block_native_codex(self):
+        """When /tools-status/models marks codex API models not_allowed, native codex must follow harness policy."""
+        mp = copy.deepcopy(self.orig_models)
+        _override_ids = {"suige/gpt-6-luna", "suige/gpt-6.3-astra", "fh/gpt-6-luna", "fh/gpt-6.3-astra", "gpt-6-luna", "gpt-6.3-astra"}
+        mp["data"] = [x for x in mp.get("data", []) if x.get("id") not in _override_ids]
+        for mid, als in (
+            ("suige/gpt-6-luna", ["gpt-6-luna", "luna"]),
+            ("suige/gpt-6.3-astra", ["gpt-6.3-astra", "astra"]),
+            ("fh/gpt-6-luna", ["gpt-6-luna", "luna"]),
+            ("fh/gpt-6.3-astra", ["gpt-6.3-astra", "astra"]),
+            ("gpt-6-luna", ["luna"]),
+            ("gpt-6.3-astra", ["astra"]),
+        ):
+            mp["data"].append({
+                "id": mid,
+                "aliases": als,
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                "note": "use native codex client",
+            })
+        self.mock.models = mp
+
+        def _run_with_tp(cmd, tp):
+            payload = {
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd},
+                "transcript_path": str(tp),
+                "cwd": str(self.work_dir),
+            }
+            proc = subprocess.run(
+                [sys.executable, "-B", str(CLI_HOOK_PY), "--harness", "claude"],
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True, text=True, timeout=15, env=self.env, cwd=str(self.work_dir),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = proc.stdout.strip()
+            if not out:
+                return False, ""
+            hso = json.loads(out)["hookSpecificOutput"]
+            return hso.get("permissionDecision") == "deny", hso.get("permissionDecisionReason", "")
+
+        # 1) gpt-6-luna via native codex uses harness direct policy -> ALLOW without approval
+        for cmd in (
+            "codex exec -m gpt-6-luna hello",
+            "codex exec -m suige/gpt-6-luna hello",
+        ):
+            with self.subTest(allow_luna=cmd):
+                denied, reason = _run_with_tp(cmd, self.empty_tp)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {reason}")
+
+        # 2) gpt-6.3-astra / fh/gpt-6.3-astra / suige/gpt-6.3-astra behave as ask_first (never hard-blocked)
+        tp_astra = self.td / "approve_astra_exact.jsonl"
+        tp_astra.write_text(
+            json.dumps({
+                "type": "user", "origin": {"kind": "human"}, "timestamp": _iso_offset(-20),
+                "message": {"role": "user", "content": "同意用 gpt-6.3-astra"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        tp_fh_astra = self.td / "approve_fh_astra_exact.jsonl"
+        tp_fh_astra.write_text(
+            json.dumps({
+                "type": "user", "origin": {"kind": "human"}, "timestamp": _iso_offset(-20),
+                "message": {"role": "user", "content": "同意用 fh/gpt-6.3-astra"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        for cmd, tp_ok in (
+            ("codex exec -m gpt-6.3-astra hello", tp_astra),
+            ("codex exec -m suige/gpt-6.3-astra hello", tp_astra),
+            ("codex exec -m fh/gpt-6.3-astra hello", tp_fh_astra),
+            ("codex exec -m fh/gpt-6.3-astra hello", tp_astra),
+        ):
+            with self.subTest(ask_first_codex=cmd, tp=tp_ok.name):
+                denied_no_app, _ = _run_with_tp(cmd, self.empty_tp)
+                self.assertTrue(denied_no_app, f"expected ask_first deny without approval for {cmd}")
+                denied_with_app, reason_app = _run_with_tp(cmd, tp_ok)
+                self.assertFalse(denied_with_app, f"not_allowed leaked into native codex for {cmd}: {reason_app}")
+
+        # 3) Verified: direct API hard-block in llm-call.py is covered in test_philosophy_guards.py

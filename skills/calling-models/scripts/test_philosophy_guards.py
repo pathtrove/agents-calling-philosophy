@@ -2485,6 +2485,207 @@ class DualEndpointQueryTests(unittest.TestCase):
             th.join(timeout=3)
 
 
+    def test_cross_host_discoverability_when_local_host_lacks_client(self):
+        self.mock.models_payload = {
+            "generated_at": _iso_offset(-20),
+            "usage_policy_source": "test/policy",
+            "channel_quotas": {
+                "chan-a": {
+                    "limit": 300,
+                    "used": 119.5,
+                    "remaining": 180.5,
+                    "remaining_pct": 60.2,
+                    "unit": "USD",
+                    "window": "1d",
+                    "reset_at": "2026-12-24T00:00:00+08:00",
+                    "captured_at": _iso_offset(-20),
+                    "shared": "chan-a 整组共用",
+                },
+            },
+            "data": [
+                {
+                    "id": "chan-a/gpt-6.3-astra",
+                    "aliases": ["astra", "gpt-6.3-astra"],
+                    "status": "ok",
+                    "context_tokens": 1050000,
+                    "max_output_tokens": 128000,
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "请走原生 Codex 客户端",
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "chan-b/gpt-6.3-astra",
+                    "aliases": ["astra", "gpt-6.3-astra"],
+                    "status": "unknown",
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "请走原生 Codex 客户端",
+                    "endpoints": ["responses"],
+                },
+                {
+                    "id": "gpt-6.3-astra",
+                    "aliases": ["astra"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "请走原生 Codex 客户端",
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "chan-a/gpt-6-luna",
+                    "aliases": ["luna", "gpt-6-luna"],
+                    "status": "ok",
+                    "context_tokens": 1050000,
+                    "max_output_tokens": 128000,
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "请走原生 Codex 客户端",
+                    "endpoints": ["chat"],
+                },
+                {
+                    "id": "gpt-6-luna",
+                    "aliases": ["luna"],
+                    "status": "ok",
+                    "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                    "note": "请走原生 Codex 客户端",
+                    "endpoints": ["chat"],
+                },
+            ],
+            "retired": [],
+        }
+        self.mock.performance_status = 200
+        self.mock.performance_payload = {
+            "object": "list",
+            "generated_at": _iso_offset(-20),
+            "window": "24h",
+            "data": [
+                {
+                    "id": "chan-a/gpt-6.3-astra",
+                    "model": "chan-a/gpt-6.3-astra",
+                    "pricing": {"display": "每天 $300 共享额度，不按 token 单独计价"},
+                    "summary": {"sample_count": 42, "success_count": 42, "error_count": 0, "success_rate": 1.0, "ttft_ms_p50": 1200, "tokens_per_second_p50": 52.0, "cache_read_ratio": 0.9},
+                },
+                {
+                    "id": "chan-a/gpt-6-luna",
+                    "model": "chan-a/gpt-6-luna",
+                    "pricing": {"display": "每天 $300 共享额度，不按 token 单独计价"},
+                    "summary": {"sample_count": 88, "success_count": 87, "error_count": 1, "success_rate": 0.9886, "ttft_ms_p50": 1800, "tokens_per_second_p50": 60.0, "cache_read_ratio": 0.95},
+                },
+            ],
+        }
+        self.mock.harnesses_payload = {
+            "generated_at": _iso_offset(-20),
+            "freshness_seconds": 600,
+            "host_aliases": {},
+            "harnesses": [
+                {
+                    "id": "host-no-codex/claude",
+                    "host": "host-no-codex",
+                    "harness": "claude",
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": _iso_offset(-20),
+                    "models": [{"model": "claude-haiku", "use": "direct"}],
+                    "launch": {"command": "claude -p"},
+                },
+                {
+                    "id": "host-b/codex",
+                    "host": "host-b",
+                    "harness": "codex",
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": _iso_offset(-20),
+                    "quota": {"channel": "chan-a"},
+                    "models": [
+                        {"model": "gpt-6-luna", "aliases": ["luna"], "use": "direct"},
+                        {"model": "gpt-6.3-astra", "aliases": ["astra"], "use": "ask_first"},
+                    ],
+                    "launch": {"command": "codex exec -m <model> - < <task>"},
+                },
+                {
+                    "id": "host-a/codex",
+                    "host": "host-a",
+                    "harness": "codex",
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": _iso_offset(-20),
+                    "quota": {"channel": "chan-a"},
+                    "models": [
+                        {"model": "gpt-6-luna", "aliases": ["luna"], "use": "direct"},
+                        {"model": "gpt-6.3-astra", "aliases": ["astra"], "use": "ask_first"},
+                    ],
+                    "launch": {"command": "CODEX_HOME=/opt/codex codex exec -m <model> - < <task>"},
+                },
+                {
+                    "id": "host-down/codex",
+                    "host": "host-down",
+                    "harness": "codex",
+                    "status": "down",
+                    "login_status": "need_relogin",
+                    "checked_at": _iso_offset(-20),
+                    "quota": {"channel": "chan-a"},
+                    "models": [
+                        {"model": "gpt-6-luna", "aliases": ["luna"], "use": "direct"},
+                        {"model": "gpt-6.3-astra", "aliases": ["astra"], "use": "ask_first"},
+                    ],
+                    "launch": {"command": "codex exec -m <model>"},
+                },
+            ],
+            "retired": [],
+        }
+
+        # 1) Host without codex: ask astra / gpt-6.3-astra / chan-a/gpt-6.3-astra / chan-b/gpt-6.3-astra
+        for q in ("astra", "gpt-6.3-astra", "chan-a/gpt-6.3-astra", "chan-b/gpt-6.3-astra"):
+            with self.subTest(query=q):
+                p = self.run_cli("ask", "--", q, host="host-no-codex")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                out = p.stdout
+                self.assertIn("【其他机器可用宿主（本机无对应客户端）】", out)
+                self.assertLess(out.index("host-a/codex"), out.index("host-b/codex"))
+                self.assertNotIn("host-down/codex", out)
+                self.assertIn("模型：gpt-6.3-astra [须先问", out)
+                self.assertIn("样本42", out)
+                self.assertIn("chan-a 整组共用: 余$180.5/$300", out)
+                self.assertIn("CODEX_HOME=/opt/codex codex exec -m <model>", out)
+                self.assertIn("禁止直调 API (not_allowed)", out)
+                self.assertLess(out.index("【其他机器可用宿主"), out.index("【直接调 API"))
+
+        # 2) Host without codex: ask gpt-6-luna shows direct permission
+        p_luna = self.run_cli("ask", "--", "gpt-6-luna", host="host-no-codex")
+        self.assertEqual(p_luna.returncode, 0, p_luna.stderr)
+        self.assertIn("【其他机器可用宿主（本机无对应客户端）】", p_luna.stdout)
+        self.assertIn("模型：gpt-6-luna [不用先问]", p_luna.stdout)
+        self.assertIn("样本88", p_luna.stdout)
+        self.assertNotIn("host-down/codex", p_luna.stdout)
+        self.assertIn("禁止直调 API (not_allowed)", p_luna.stdout)
+
+        # 3) Explicit --host with host lacking codex still surfaces cross-host entries
+        p_exp = self.run_cli("ask", "--host", "host-no-codex", "--", "astra", host="host-a")
+        self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
+        self.assertIn("【其他机器可用宿主（host-no-codex 无对应客户端）】", p_exp.stdout)
+        self.assertIn("host-a/codex", p_exp.stdout)
+        self.assertIn("host-b/codex", p_exp.stdout)
+
+        # 4) Host WITH active codex does NOT falsely trigger cross-host block (including channel-prefixed query)
+        for q in ("astra", "chan-a/gpt-6.3-astra", "gpt-6-luna"):
+            with self.subTest(local_codex=q):
+                p_loc = self.run_cli("ask", "--", q, host="host-a")
+                self.assertEqual(p_loc.returncode, 0, p_loc.stderr)
+                self.assertNotIn("【其他机器可用宿主", p_loc.stdout)
+                self.assertIn("【派 agent / 宿主（host-a）】", p_loc.stdout)
+                self.assertIn("host-a/codex", p_loc.stdout)
+
+        # 5) Host whose local codex is DOWN surfaces other in-service codex hosts
+        p_down = self.run_cli("ask", "--", "astra", host="host-down")
+        self.assertEqual(p_down.returncode, 0, p_down.stderr)
+        self.assertIn("【派 agent / 宿主（host-down）】", p_down.stdout)
+        self.assertIn("【其他机器可用宿主（本机无在役对应客户端）】", p_down.stdout)
+        self.assertIn("host-a/codex", p_down.stdout)
+        self.assertIn("host-b/codex", p_down.stdout)
+
+        # 6) Explicit harness query does NOT trigger cross-host fallback
+        p_h = self.run_cli("ask", "--", "host-no-codex/claude", host="host-no-codex")
+        self.assertEqual(p_h.returncode, 0, p_h.stderr)
+        self.assertNotIn("【其他机器可用宿主", p_h.stdout)
+
+
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -2585,6 +2786,40 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertEqual(p_ret.returncode, 2)
         self.assertIn("已下线", p_ret.stderr)
         self.assertIn("d3-ultra", p_ret.stderr)
+
+    def test_codex_api_models_not_allowed_hard_blocks_llm_call_even_with_approval(self):
+        custom = _sample_models_payload()
+        _override_ids = {"suige/gpt-6-luna", "suige/gpt-6.3-astra", "fh/gpt-6-luna", "fh/gpt-6.3-astra", "gpt-6-luna", "gpt-6.3-astra"}
+        custom["data"] = [x for x in custom.get("data", []) if x.get("id") not in _override_ids]
+        for mid, als in (
+            ("suige/gpt-6-luna", ["gpt-6-luna", "luna"]),
+            ("suige/gpt-6.3-astra", ["gpt-6.3-astra", "astra"]),
+            ("fh/gpt-6-luna", ["gpt-6-luna", "luna"]),
+            ("fh/gpt-6.3-astra", ["gpt-6.3-astra", "astra"]),
+            ("gpt-6-luna", ["luna"]),
+            ("gpt-6.3-astra", ["astra"]),
+        ):
+            custom["data"].append({
+                "id": mid,
+                "aliases": als,
+                "status": "ok",
+                "usage_policy": {"billing": "paid", "use": "not_allowed"},
+                "note": "请改用原生 Codex 客户端",
+            })
+        self.mock.models_payload = custom
+        for model in (
+            "suige/gpt-6-luna",
+            "suige/gpt-6.3-astra",
+            "fh/gpt-6-luna",
+            "fh/gpt-6.3-astra",
+            "gpt-6-luna",
+            "gpt-6.3-astra",
+        ):
+            with self.subTest(model=model):
+                p = self.run_llm("--model", model, "--user-approval", f"同意用 {model}", "--dry-run", api="cpa")
+                self.assertEqual(p.returncode, 2, f"expected exit 2 for {model}, got {p.returncode}: {p.stderr}")
+                self.assertIn("not_allowed", p.stderr)
+                self.assertNotIn("ask_first 已放行", p.stderr)
 
     def test_short_or_blank_approval_still_blocked(self):
         for bad_approval in ("", "   ", "a"):
@@ -2725,7 +2960,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
         self.assertEqual(p.returncode, 1)
         self.assertGreaterEqual(len(self.mock.chat_headers), 1)
-        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.2")
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.3")
 
         # Direct post() call preserves explicit caller User-Agent override
         llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")
