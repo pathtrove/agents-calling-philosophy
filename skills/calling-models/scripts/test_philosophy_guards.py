@@ -3065,6 +3065,110 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p_fs.returncode, 0, p_fs.stderr)
         self.assertIn("各种用法混在一起 | 会话样本12", p_fs.stdout)
 
+    def test_direct_examples_for_jev_and_llm_call_only(self):
+        # 1. Purpose query (judge) emits one runnable jev example with noul/choice/score schema and result fields
+        p_judge = self.run_cli("ask", "--host", "host-a", "--", "判定模型 jev")
+        self.assertEqual(p_judge.returncode, 0, p_judge.stderr)
+        self.assertEqual(p_judge.stdout.count("示例（jev"), 1, p_judge.stdout)
+        self.assertNotIn("示例（llm-call", p_judge.stdout)
+        self.assertIn("state 须字符串", p_judge.stdout)
+        self.assertIn("score(criteria=列表)", p_judge.stdout)
+        self.assertIn("printf '%s\\n'", p_judge.stdout)
+        self.assertIn("tool-call.py jev --model d3-ultra --in - --out /tmp/jev.jsonl", p_judge.stdout)
+        self.assertIn("answers.<题名>.noul", p_judge.stdout)
+        self.assertIn(".choice+.probabilities+.confidence", p_judge.stdout)
+        self.assertIn(".score+.legend", p_judge.stdout)
+        self.assertIn(STOP_ASK_FALLBACK, p_judge.stdout)
+
+        # 2. Cross-host harness + model_hits branch emits one deduplicated llm-call example
+        #    and folds harness model/launch verification notes onto compact lines
+        payload = _sample_models_payload()
+        payload["data"].append({
+            "id": "wb/deepseek-flash",
+            "aliases": ["deepseek-flash"],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "ok",
+            "usage_policy": {"billing": "free", "use": "direct"},
+            "endpoints": ["chat"],
+            "note": "free direct chat",
+        })
+        payload["data"].append({
+            "id": "zzz/deepseek-flash",
+            "aliases": ["deepseek-flash"],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "unknown",
+            "usage_policy": {"billing": "paid", "use": "ask_first"},
+            "endpoints": ["chat"],
+            "note": "ask first backup",
+        })
+        self.mock.models_payload = payload
+        hp = _sample_harnesses_payload()
+        hp["harnesses"].append({
+            "id": "host-b/dsh",
+            "host": "host-b",
+            "harness": "dsh",
+            "installed": True,
+            "status": "ok",
+            "login_status": "logged_in",
+            "checked_at": _iso_offset(-30),
+            "models": [{"model": "auto-free/deepseek-flash", "use": "direct"}],
+            "launch": {"command": "dsh --profile demo", "verification": "unverified"},
+        })
+        self.mock.harnesses_payload = hp
+
+        p_cross = self.run_cli("ask", "--host", "host-a", "--", "deepseek-flash")
+        self.assertEqual(p_cross.returncode, 0, p_cross.stderr)
+        self.assertEqual(p_cross.stdout.count("示例（llm-call"), 1, p_cross.stdout)
+        self.assertNotIn("示例（jev", p_cross.stdout)
+        self.assertIn("printf '%s\\n'", p_cross.stdout)
+        self.assertIn("llm-call.py --api cpa --model yf/deepseek-flash --in - --out /tmp/out.jsonl", p_cross.stdout)
+        self.assertIn("ok, text, reasoning, model, finish, error", p_cross.stdout)
+        self.assertIn("启动：`dsh --profile demo` | 启动命令未核验", p_cross.stdout)
+        p_cross_name = self.run_cli("ask", "--host", "host-a", "--", "dsh")
+        self.assertEqual(p_cross_name.returncode, 0, p_cross_name.stderr)
+        self.assertIn("启动：`dsh --profile demo` | 启动命令未核验", p_cross_name.stdout)
+        self.assertIn("（未单列模型默认须先问文浩/ask_first）", p_cross_name.stdout)
+
+        # 3. Normal model_hits branch (direct llm-call and direct jev)
+        p_norm_llm = self.run_cli("ask", "--host", "host-a", "--", "yf/deepseek-flash")
+        self.assertEqual(p_norm_llm.returncode, 0, p_norm_llm.stderr)
+        self.assertEqual(p_norm_llm.stdout.count("示例（llm-call"), 1, p_norm_llm.stdout)
+
+        p_norm_jev = self.run_cli("ask", "--host", "host-a", "--", "d3-ultra")
+        self.assertEqual(p_norm_jev.returncode, 0, p_norm_jev.stderr)
+        self.assertEqual(p_norm_jev.stdout.count("示例（jev"), 1, p_norm_jev.stdout)
+
+        # 4. Messages-only direct model includes --protocol messages
+        payload["data"].append({
+            "id": "demo/msg-only",
+            "aliases": [],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "ok",
+            "usage_policy": {"billing": "free", "use": "direct"},
+            "endpoints": ["messages"],
+        })
+        p_msg = self.run_cli("ask", "--host", "host-a", "--", "demo/msg-only")
+        self.assertEqual(p_msg.returncode, 0, p_msg.stderr)
+        self.assertIn("llm-call.py --api cpa --protocol messages --model demo/msg-only --in - --out /tmp/out.jsonl", p_msg.stdout)
+
+        # 5. ask_first / not_allowed / retired / down direct must NOT emit runnable examples
+        payload["data"].append({
+            "id": "demo/down-free",
+            "aliases": [],
+            "type": "chat",
+            "entry_kind": "chat",
+            "status": "down",
+            "usage_policy": {"billing": "free", "use": "direct"},
+            "endpoints": ["chat"],
+        })
+        for q in ("suige/gpt-6.3-astra", "ag/gemini-4-neon", "vela3-turbo", "demo/down-free"):
+            p_no = self.run_cli("ask", "--host", "host-a", "--", q)
+            self.assertEqual(p_no.returncode, 0, f"{q}: {p_no.stderr}")
+            self.assertNotIn("示例（", p_no.stdout, f"{q} unexpectedly emitted example:\n{p_no.stdout}")
+
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

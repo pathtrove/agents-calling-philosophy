@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import socket
 import sys
 import time
@@ -977,6 +978,83 @@ def _model_bare_cmd(entry):
     return f"llm-call.py --api cpa --model {mid} --in <in.jsonl> --out <out.jsonl>"
 
 
+def _render_direct_examples(model_entries):
+    """Return compact copy-paste examples (at most one jev and one llm-call) for direct models."""
+    jev_ok = jev_fb = llm_ok = llm_fb = None
+    for entry in model_entries or ():
+        if not isinstance(entry, dict) or _model_use(entry) != "direct":
+            continue
+        mid = str(entry.get("id") or "").strip()
+        if not mid:
+            continue
+        st = str(entry.get("status") or "unknown").strip().casefold()
+        if st == "down":
+            continue
+        kind = str(entry.get("entry_kind") or entry.get("type") or "").strip().casefold()
+        ep_low = [str(e).strip().casefold() for e in (entry.get("endpoints") or []) if isinstance(e, str)]
+        if kind == "tool_gemini_web" or any(e.startswith("/tool/gemini") for e in ep_low):
+            continue
+        if kind == "tool":
+            if _extract_tool_name(entry) != "jev":
+                continue
+            if st == "ok" and jev_ok is None:
+                jev_ok = mid
+            elif jev_fb is None:
+                jev_fb = mid
+        else:
+            if "responses" in ep_low and "chat" not in ep_low and "messages" not in ep_low:
+                continue
+            proto_flag = " --protocol messages" if ("messages" in ep_low and "chat" not in ep_low) else ""
+            if st == "ok" and llm_ok is None:
+                llm_ok = (mid, proto_flag)
+            elif llm_fb is None:
+                llm_fb = (mid, proto_flag)
+
+    script_dir = Path(__file__).resolve().parent
+    jev_mid = jev_ok or jev_fb
+    llm_pick = llm_ok or llm_fb
+    lines = []
+    if jev_mid:
+        tool_script = shlex.quote(str(script_dir / "tool-call.py"))
+        jev_model_arg = shlex.quote(jev_mid)
+        jev_sample = json.dumps(
+            {
+                "id": "1",
+                "state": "Weakly supervised WSI classification",
+                "questions": {
+                    "rel": {"type": "noul", "instructions": "Is this computational pathology?"},
+                    "kind": {
+                        "type": "choice",
+                        "instructions": "Area?",
+                        "criteria": {"cpath": "Pathology", "other": "Other"},
+                    },
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        lines.extend([
+            "示例（jev，改改就跑；state 须字符串；题型 noul / choice(criteria=对象) / score(criteria=列表)）：",
+            f"  printf '%s\\n' {shlex.quote(jev_sample)} | python3 {tool_script} jev --model {jev_model_arg} --in - --out /tmp/jev.jsonl",
+            "  结果（/tmp/jev.jsonl 每行 JSON）：ok, answers.<题名>.noul / .choice+.probabilities+.confidence / .score+.legend, error",
+        ])
+    if llm_pick:
+        llm_mid, proto_flag = llm_pick
+        llm_script = shlex.quote(str(script_dir / "llm-call.py"))
+        llm_model_arg = shlex.quote(llm_mid)
+        llm_sample = json.dumps(
+            {"id": "1", "prompt": "把 Hello 翻成中文"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        lines.extend([
+            '示例（llm-call，改改就跑；多轮改用 "messages":[{"role":"user","content":"..."}]）：',
+            f"  printf '%s\\n' {shlex.quote(llm_sample)} | python3 {llm_script} --api cpa{proto_flag} --model {llm_model_arg} --in - --out /tmp/out.jsonl",
+            "  结果（/tmp/out.jsonl 每行 JSON）：ok, text, reasoning, model, finish, error",
+        ])
+    return lines
+
+
 _PERF_MIN_SAMPLES = 20
 _PERF_PRICE_KEYS = (
     ("入", ("input", "input_per_1m", "input_price", "input_per_mtok")),
@@ -1692,27 +1770,36 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
                 u = _harness_model_use(m)
                 m_parts.append(f"{m.get('model')}({_USE_LABELS[u]})")
             if m_parts:
-                lines.append("  模型：" + ", ".join(m_parts))
-        lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+                lines.append("  模型：" + ", ".join(m_parts) + "（未单列模型默认须先问文浩/ask_first）")
+            else:
+                lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+        else:
+            lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
         lines.extend(_format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=None))
 
     launch = h.get("launch")
     if isinstance(launch, dict):
+        ver_status = str(launch.get("verification") or "").strip().casefold()
+        ver_at = str(launch.get("verified_at") or "").strip()
+        ver_note = ""
+        if ver_status == "verified":
+            ver_note = f"启动命令核过：{ver_at}" if ver_at else "启动命令核过"
+        elif ver_status == "unverified":
+            ver_note = f"启动命令未核验（{ver_at}）" if ver_at else "启动命令未核验"
+        elif ver_status:
+            ver_note = f"启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"启动命令状态：{launch['verification']}"
+        elif ver_at:
+            ver_note = f"启动命令核过：{ver_at}"
         if launch.get("command"):
-            lines.append(f"  启动：`{launch['command']}`")
+            cmd_line = f"  启动：`{launch['command']}`"
+            if ver_note:
+                cmd_line += f" | {ver_note}"
+            lines.append(cmd_line)
+        elif ver_note:
+            lines.append(f"  {ver_note}")
         lims = launch.get("limitations") or []
         if lims:
             lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))
-        ver_status = str(launch.get("verification") or "").strip().casefold()
-        ver_at = str(launch.get("verified_at") or "").strip()
-        if ver_status == "verified":
-            lines.append(f"  启动命令核过：{ver_at}" if ver_at else "  启动命令核过")
-        elif ver_status == "unverified":
-            lines.append(f"  启动命令未核验（{ver_at}）" if ver_at else "  启动命令未核验")
-        elif ver_status:
-            lines.append(f"  启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"  启动命令状态：{launch['verification']}")
-        elif ver_at:
-            lines.append(f"  启动命令核过：{ver_at}")
     return lines
 
 
@@ -1936,7 +2023,7 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                 if q_txt:
                     extra_lines.append(f"  额度：{q_txt}")
-            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line, "extra_lines": extra_lines}
+            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line, "extra_lines": extra_lines, "entry": m}
             if use == "direct":
                 direct_cpa.append(cand)
             else:
@@ -2045,6 +2132,8 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
         if retired_notes:
             lines.append("已下线提醒：" + ", ".join(retired_notes[:3]) + "（禁止静默替换）")
 
+    shown_direct_entries = [c["entry"] for c in direct_all[:4] if c.get("entry")]
+    lines.extend(_render_direct_examples(shown_direct_entries))
     lines.append(STOP_ASK_FALLBACK)
     return "\n".join(lines)
 
@@ -2287,6 +2376,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
                             q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                             if q_txt:
                                 lines.append(f"  额度：{q_txt}")
+                lines.extend(_render_direct_examples(model_hits))
             return "\n".join(lines), 0
 
     cross_host_hits = []
@@ -2368,6 +2458,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
                         q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                         if q_txt:
                             lines.append(f"  额度：{q_txt}")
+            lines.extend(_render_direct_examples(model_hits))
         return "\n".join(lines), 0
 
     # Priority 3: dynamic purpose match
