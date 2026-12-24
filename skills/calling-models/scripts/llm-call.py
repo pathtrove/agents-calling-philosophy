@@ -174,7 +174,7 @@ _GATED_MODEL_PREFIXES = (
 )
 _ASK_FIRST_APIS = {'cpa-suige', 'cpa-fh', 'cpa-zzz', 'cpa-auto-interactive', 'cpa-auto-batch'}
 _DIRECT_APIS = {'cpa-pjlab', 'cpa-auto-free'}
-LLM_CALL_USER_AGENT = 'agents-llm-call/0.4.4'
+LLM_CALL_USER_AGENT = 'agents-llm-call/0.4.5'
 _GEMINI4_400_HINT = (
     '提示：gemini4-* 不支持经 llm-call.py 直接调用（HTTP 400），请改用 cpa-gemini 或 tool-call.py gemini。'
 )
