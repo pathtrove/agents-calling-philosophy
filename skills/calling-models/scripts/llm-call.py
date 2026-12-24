@@ -305,15 +305,6 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
         )
         sys.exit(2)
     ag = _approval_guard()
-    if not ag.approval_names_model(approval, model, aliases=aliases):
-        print(
-            '[已拦截] 这句话没有点名 %s（型号名、系列名或登记别名），不算同意；'
-            '请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。'
-            '（若用户是在回答一个点明了该型号的问题，如“能不能用该型号？”→“同意”，请把提问和回答一起放进 --user-approval。）'
-            % model,
-            file=sys.stderr,
-        )
-        sys.exit(2)
     codex_tid = os.environ.get('CODEX_THREAD_ID', '').strip()
     if codex_tid:
         res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases)

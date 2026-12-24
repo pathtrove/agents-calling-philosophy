@@ -272,8 +272,17 @@ class StanceEvaluatorTests(unittest.TestCase):
         self.assertFalse(AG.exact_fallback_match("批", "astra", allow_short_use=True))
 
     def test_pasted_content_and_markup_stripped(self):
+        seen = []
+        def spy_judge(turns, target_model, target_aliases=None):
+            seen.append(turns)
+            has_model = any("astra" in t["text"] for t in turns)
+            score = 0.99 if has_model else 0.01
+            return has_model, {"d": score, "a": 0.01, "y": 0.01, "r": 0.01}, None
         text = '<pasted_content id="abc123">请用 astra 复核</pasted_content id="abc123">\n这是我贴的日志，帮我看看'
-        self.assertEqual(AG.evaluate_approval_quote(text, "astra", jev_judge=lambda t, m, target_aliases=None: (True, {"d": 0.99, "a": 0.01, "y": 0.01}, None)), "neutral")
+        self.assertEqual(AG.evaluate_approval_quote(text, "astra", jev_judge=spy_judge), "deny")
+        self.assertTrue(seen)
+        self.assertNotIn("请用 astra 复核", seen[-1][0]["text"])
+        self.assertEqual(seen[-1][0]["text"], "这是我贴的日志，帮我看看")
 
         wrapped = "<USER_REQUEST>\n用 neon 审一下\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>"
         self.assertEqual(AG.evaluate_approval_quote(wrapped, "Gemini 4 Neon (XHigh)", jev_judge=lambda t, m, target_aliases=None: (True, {"d": 0.99, "a": 0.01, "y": 0.01}, None)), "approve")
@@ -1514,14 +1523,55 @@ class AuditFixRegressionTests(unittest.TestCase):
         self.assertEqual(turns[1]["text"], "同意")
         self.assertEqual(last_ev["text"], "同意")
 
-        # Total char limit drops oldest turns from front; if no target mention remains, deny without jev
+        # Total char limit drops oldest turns from front while keeping the latest window for jev
         big_events = [
             {"role": "user", "text": "用 astra 审一下", "ts": now - 100, "raw_user_text": "用 astra 审一下", "source": "human", "is_human_verified": True},
             {"role": "user", "text": "普通聊天 " + ("x" * 200), "ts": now - 50, "raw_user_text": "普通聊天", "source": "human", "is_human_verified": True},
         ]
-        t_over, _, r_over = AG._build_turns_from_events(big_events, "astra", now_ts=now, max_total_chars=260)
-        self.assertIsNone(t_over)
-        self.assertEqual(r_over, "no_explicit_approval")
+        t_over, last_over, r_over = AG._build_turns_from_events(big_events, "astra", now_ts=now, max_total_chars=260)
+        self.assertEqual(r_over, "ok")
+        self.assertEqual(len(t_over), 1)
+        self.assertTrue(t_over[0]["text"].startswith("普通聊天 "))
+        self.assertEqual(last_over["text"], t_over[0]["text"])
+
+        # Oversized single last user turn still fails closed with state_exceeds_limit
+        huge_events = [
+            {"role": "user", "text": "z" * 300, "ts": now - 10, "raw_user_text": "z" * 300, "source": "human", "is_human_verified": True},
+        ]
+        t_huge, _, r_huge = AG._build_turns_from_events(huge_events, "astra", now_ts=now, max_total_chars=260)
+        self.assertIsNone(t_huge)
+        self.assertEqual(r_huge, "state_exceeds_limit")
+
+        # Typo / shorthand / colloquial turns must NOT be truncated before jev judgment
+        typo_events = [
+            {"role": "assistant", "text": "我们有两个方案，需要确认是否请外部模型一起讨论。", "ts": now - 120, "is_human_verified": False},
+            {"role": "user", "text": "让远端的 oups-5.6-xhigh 一起讨论下", "ts": now - 90, "raw_user_text": "让远端的 oups-5.6-xhigh 一起讨论下", "source": "human", "is_human_verified": True},
+            {"role": "assistant", "text": "收到，我准备调用 claude-opus-5-6 --effort xhigh 参与讨论。", "ts": now - 60, "is_human_verified": False},
+            {"role": "user", "text": "你用的是插件入口吗？", "ts": now - 30, "raw_user_text": "你用的是插件入口吗？", "source": "human", "is_human_verified": True},
+        ]
+        t_typo, _, r_typo = AG._build_turns_from_events(typo_events, "claude-opus-5-6", now_ts=now)
+        self.assertEqual(r_typo, "ok")
+        self.assertEqual(len(t_typo), 4)
+        self.assertIn("oups-5.6-xhigh", t_typo[1]["text"])
+        self.assertIn("claude-opus-5-6", t_typo[2]["text"])
+
+        captured = []
+        def typo_spy(turns, target_model, target_aliases=None):
+            captured.append(turns)
+            return True, {"d": 0.94, "a": 0.05, "y": 0.05, "r": 0.02}, None
+        res_typo = AG._judge_events(typo_events, "claude-opus-5-6", now_ts=now, jev_judge=typo_spy)
+        self.assertTrue(res_typo.approved)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("oups-5.6-xhigh", captured[0][1]["text"])
+
+        slang_events = [
+            {"role": "assistant", "text": "要不要请顶配模型 claude-opus-5-6 来复核？", "ts": now - 60, "is_human_verified": False},
+            {"role": "user", "text": "上顶配那个", "ts": now - 30, "raw_user_text": "上顶配那个", "source": "human", "is_human_verified": True},
+        ]
+        t_slang, _, r_slang = AG._build_turns_from_events(slang_events, "claude-opus-5-6", now_ts=now)
+        self.assertEqual(r_slang, "ok")
+        self.assertEqual(len(t_slang), 2)
+        self.assertEqual(t_slang[1]["text"], "上顶配那个")
 
         # Label format: short family name without channel prefix; full ID when channel prefix present
         self.assertEqual(AG.format_jev_model_label("suige/gpt-6.3-astra", turns=[{"role": "user", "text": "用 astra 跑"}]), "astra")
