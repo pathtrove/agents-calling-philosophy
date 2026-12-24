@@ -55,6 +55,10 @@ def resolve_route(api):
     if note:
         print('jev-call: ' + note, file=sys.stderr)
     matches = [r for r in rows if r and r[0] == api]
+    append_suffix = ''
+    if not matches and api == 'jev':
+        matches = [r for r in rows if r and r[0] == 'tool']
+        append_suffix = '/jev'
     if len(matches) != 1:
         raise RuntimeError('unregistered or duplicate API route: ' + api)
     row = matches[0]
@@ -67,7 +71,7 @@ def resolve_route(api):
     if parsed.scheme not in ('http', 'https') or not parsed.netloc:
         raise RuntimeError('route %s has an invalid base URL' % api)
     key = tc.read_credential(credential_ref, credentials_file)
-    return base.rstrip('/'), key, state
+    return base.rstrip('/') + append_suffix, key, state
 
 
 def make_opener():

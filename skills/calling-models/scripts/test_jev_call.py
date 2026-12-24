@@ -219,6 +219,69 @@ class JevCallTests(unittest.TestCase):
         self.assertTrue(uri.startswith('data:image/png;base64,'))
         self.assertEqual(base64.b64decode(uri.split(',', 1)[1]), PNG_1X1)
 
+    def test_resolve_route_jev_falls_back_to_tool_with_jev_suffix(self):
+        import importlib.util
+        import unittest.mock
+        spec = importlib.util.spec_from_file_location('jev_call_resolve_test', str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        env_patch = {
+            'AGENTS_LOCAL_ROOT': '',
+            'AGENTS_CPA_BASE_URL': 'http://127.0.0.1:8317/',
+            'OPENAI_LOCAL_8317_TOKEN': 'unit-test-key',
+        }
+        with unittest.mock.patch.dict(os.environ, env_patch, clear=False):
+            base, key, state = mod.resolve_route('jev')
+        self.assertEqual(base, 'http://127.0.0.1:8317/tool/jev')
+        self.assertEqual(key, 'unit-test-key')
+        self.assertEqual(state, 'available')
+
+    def test_resolve_route_jev_prefers_explicit_jev_row(self):
+        import importlib.util
+        import unittest.mock
+        spec = importlib.util.spec_from_file_location('jev_call_explicit_test', str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        routes_file = self.local / 'api-routes.tsv'
+        routes_file.write_text(
+            'api_id\tbase_url\twire\tcredential_ref\thealth_path\tauth\tstate\tnote\n'
+            'jev\thttp://127.0.0.1:9999/custom-jev/\tcpa-tool\tTEST_KEY\t/\tbearer\tavailable\texplicit\n',
+            encoding='utf-8',
+        )
+        env_patch = {
+            'AGENTS_LOCAL_ROOT': str(self.local),
+            'TEST_KEY': 'explicit-key',
+        }
+        with unittest.mock.patch.dict(os.environ, env_patch, clear=False):
+            base, key, state = mod.resolve_route('jev')
+        self.assertEqual(base, 'http://127.0.0.1:9999/custom-jev')
+        self.assertEqual(key, 'explicit-key')
+        self.assertEqual(state, 'available')
+
+    def test_resolve_route_tool_fallback_no_double_slash_and_missing_other_raises(self):
+        import importlib.util
+        import unittest.mock
+        spec = importlib.util.spec_from_file_location('jev_call_slash_test', str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        routes_file = self.local / 'api-routes.tsv'
+        routes_file.write_text(
+            'api_id\tbase_url\twire\tcredential_ref\thealth_path\tauth\tstate\tnote\n'
+            'tool\thttp://127.0.0.1:9999/tool/\tcpa-tool\tTEST_KEY\t/\tbearer\tavailable\ttool-only\n',
+            encoding='utf-8',
+        )
+        env_patch = {
+            'AGENTS_LOCAL_ROOT': str(self.local),
+            'TEST_KEY': 'tool-key',
+        }
+        with unittest.mock.patch.dict(os.environ, env_patch, clear=False):
+            base, key, state = mod.resolve_route('jev')
+            self.assertEqual(base, 'http://127.0.0.1:9999/tool/jev')
+            self.assertEqual(key, 'tool-key')
+            self.assertEqual(state, 'available')
+            with self.assertRaises(RuntimeError):
+                mod.resolve_route('nonexistent')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
