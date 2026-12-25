@@ -307,7 +307,7 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
     ag = _approval_guard()
     codex_tid = os.environ.get('CODEX_THREAD_ID', '').strip()
     if codex_tid:
-        res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases)
+        res = ag.verify_codex_approval(model, approval, thread_id=codex_tid, target_aliases=aliases, purpose="调用 API 模型")
         if not res.approved:
             print(
                 '[已拦截] Codex 会话记录中未能核验该 --user-approval 原话（原因：%s）；'
@@ -326,7 +326,7 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             jev_scores=res.jev_scores,
         )
     else:
-        res = ag.evaluate_approval_quote_detail(approval, model, target_aliases=aliases)
+        res = ag.evaluate_approval_quote_detail(approval, model, target_aliases=aliases, purpose="调用 API 模型")
         if not res.approved:
             print(
                 '[已拦截] 未能确认用户明确同意使用 %s（核验结果：%s）。'
@@ -344,7 +344,8 @@ def _block_ask_first(model, channel_label, reason, user_approval, aliases=None):
             jev_model=res.jev_model,
             jev_scores=res.jev_scores,
         )
-    print('[ask_first 已放行] user-approval: %s' % ag.scrub_secrets(approval), file=sys.stderr)
+    unverified_note = '（原话未核对会话记录）' if str(res.source or '').startswith('quote') else ''
+    print('[ask_first 已放行]%s user-approval: %s' % (unverified_note, ag.scrub_secrets(approval)), file=sys.stderr)
 
 
 def _is_local_8317_url(url):
