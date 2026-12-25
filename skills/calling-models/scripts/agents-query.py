@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import socket
 import sys
 import time
@@ -117,6 +118,8 @@ _VISION_BAN_RE = re.compile(r"(看不到图|不能看图|不支持看图|无视�
 _KNOWN_FAMILY_TOKENS = {"opus", "fable", "sonnet", "haiku", "luna", "astra", "sol"}
 _CLAUDE_NATIVE_FAMILIES = {"opus", "fable", "sonnet", "haiku"}
 _CLAUDE_NATIVE_RE = re.compile(r"^claude[-_\s]?(opus|fable|sonnet|haiku)\b", re.I)
+_CLAUDE_VENDOR_PREFIX_RE = re.compile(r"^claude[-_\s]+", re.I)
+_EFFORT_SUFFIX_RE = re.compile(r"[-_\s]+(?:low|medium|high|xhigh|max)$", re.I)
 _CLAUDE_NATIVE_NOTE = "Claude Code 原生子代理：opus/fable/sonnet 须先问文浩，haiku 免问直用"
 _STATUS_RANK = {"ok": 0, "unknown": 1, "degraded": 2, "down": 3}
 _DEFAULT_HOST_FALLBACKS = ("71", "wsl", "cc-docker", "docker3", "macmini", "cc-clean", "cc-docker2", "nku_3090", "nku_3090_g2a")
@@ -274,7 +277,7 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
         pattern = re.compile(
             r"(?:^|(?<=[\s，,]))(?<![a-z0-9_-])"
             + re.escape(t_low)
-            + r"(?:(?:\s*上的|\s*上|\s*里的|\s*里|\s+)|(?=[^\x00-\x7f])|(?=$))",
+            + r"(?:(?:\s*上的|\s*上|\s*里的|\s*里|\s*的|\s+)|(?=[^\x00-\x7f])|(?=$))",
             re.I | re.ASCII,
         )
         m = pattern.match(norm)
@@ -282,7 +285,7 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
             rest = norm[m.end():].strip()
             return normalize_host(tok, host_aliases), rest or "overview"
         m_mid = re.search(
-            r"(?:(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*(?:上的?|里的?)(?:\s*|$)"
+            r"(?:(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*(?:上的?|里的?|的)(?:\s*|$)"
             r"|(?:^|\s)(?:on|in)\s+(?<![a-z0-9_-])" + re.escape(t_low) + r"(?=$|[\s?？。!！,，]))",
             norm,
             re.I | re.ASCII,
@@ -577,6 +580,79 @@ def _family_tokens(text):
     return {tok for tok in re.split(r"[/_\-\s.:]+", normalize(text)) if tok}
 
 
+def _strip_effort_suffix(text):
+    """Strip trailing effort suffix (e.g. -xhigh, -high) when a non-empty model base remains."""
+    norm = normalize(text)
+    if not norm:
+        return ""
+    stripped = _EFFORT_SUFFIX_RE.sub("", norm).strip(" -_")
+    return stripped if stripped else norm
+
+
+def _model_version_tokens(text):
+    """Split normalized model name on separators (including dots) into exact token tuple."""
+    norm = normalize(text)
+    if not norm:
+        return ()
+    return tuple(tok for tok in re.split(r"[\s_.\-]+", norm) if tok)
+
+
+def _build_harness_model_keys(m_entry):
+    """Build (exact_keys, version_token_tuples, family_tokens_set) for a harness model entry."""
+    mname = str(m_entry.get("model") or "").strip()
+    if not mname:
+        return set(), set(), set()
+    raw_candidates = [mname]
+    if "/" in mname:
+        raw_candidates.append(mname.rsplit("/", 1)[-1])
+    raw_candidates.extend(_iter_aliases(m_entry))
+    exact_keys = set()
+    token_keys = set()
+    for cand in raw_candidates:
+        cn = normalize(cand)
+        if not cn:
+            continue
+        exact_keys.add(cn)
+        exact_keys.add(_compact_key(cn))
+        tk = _model_version_tokens(cn)
+        if tk:
+            token_keys.add(tk)
+        # Allow claude-opus-5-6 to match shorthand opus-5.6 / opus-5-6 without cross-version false hits
+        if _CLAUDE_VENDOR_PREFIX_RE.match(cn):
+            no_vendor = _CLAUDE_VENDOR_PREFIX_RE.sub("", cn).strip()
+            nv_tk = _model_version_tokens(no_vendor)
+            if nv_tk:
+                token_keys.add(nv_tk)
+    return exact_keys, token_keys, _family_tokens(mname)
+
+
+def _match_harness_model_hit(m_entry, q_norm, q_comp=None):
+    """Return True when q_norm matches m_entry (exact, alias, effort-stripped, claude- shorthand, or family token)."""
+    if not q_norm:
+        return False
+    exact_keys, token_keys, fam_tokens = _build_harness_model_keys(m_entry)
+    if not exact_keys and not token_keys:
+        return False
+    if q_norm in exact_keys or (q_comp and q_comp in exact_keys):
+        return True
+    if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in fam_tokens:
+        return True
+    q_base = _strip_effort_suffix(q_norm)
+    q_candidates = [q_norm]
+    if q_base and q_base != q_norm:
+        q_candidates.append(q_base)
+        q_base_comp = _compact_key(q_base)
+        if q_base in exact_keys or (q_base_comp and q_base_comp in exact_keys):
+            return True
+        if q_base in _KNOWN_FAMILY_TOKENS and q_base in fam_tokens:
+            return True
+    for qc in q_candidates:
+        q_tk = _model_version_tokens(qc)
+        if q_tk and q_tk in token_keys:
+            return True
+    return False
+
+
 _HARNESS_ONLY_SUBSTR_SKIP = {"claude", "codex", "agy", "dsh", "grok", "gemini"}
 
 
@@ -666,20 +742,7 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
         for m in h.get("models") or []:
             if not isinstance(m, dict):
                 continue
-            mname = str(m.get("model") or "").strip()
-            if not mname:
-                continue
-            m_keys = {normalize(mname), _compact_key(mname)}
-            if "/" in mname:
-                short = mname.rsplit("/", 1)[-1]
-                m_keys.add(normalize(short))
-                m_keys.add(_compact_key(short))
-            for alias in _iter_aliases(m):
-                m_keys.add(normalize(alias))
-                m_keys.add(_compact_key(alias))
-            if q_norm in m_keys or (q_comp and q_comp in m_keys):
-                matched_models.append(m)
-            elif q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+            if _match_harness_model_hit(m, q_norm, q_comp):
                 matched_models.append(m)
         if matched_models:
             for m in matched_models:
@@ -688,9 +751,9 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
 
         def_model = h.get("default_model")
         if isinstance(def_model, str) and def_model.strip():
-            dm_keys = {normalize(def_model), _compact_key(def_model)}
-            if q_norm in dm_keys or (q_comp and q_comp in dm_keys):
-                results.append((h, {"model": def_model, "use": "ask_first", "note": "未在 models 列表单列，默认须先问文浩"}, False))
+            dm_entry = {"model": def_model.strip(), "use": "ask_first", "note": "未在 models 列表单列，默认须先问文浩"}
+            if _match_harness_model_hit(dm_entry, q_norm, q_comp):
+                results.append((h, dm_entry, False))
     return results
 
 
@@ -751,25 +814,10 @@ def _harness_model_match_rank(h, m_entry, q_norm, q_comp, q_prefix=None, q_bare=
     mname = str(m_entry.get("model") or "").strip()
     if not mname:
         return None
-    m_keys = {normalize(mname), _compact_key(mname)}
-    if "/" in mname:
-        short = mname.rsplit("/", 1)[-1]
-        m_keys.add(normalize(short))
-        m_keys.add(_compact_key(short))
-    for alias in _iter_aliases(m_entry):
-        m_keys.add(normalize(alias))
-        m_keys.add(_compact_key(alias))
-    if q_norm in m_keys or (q_comp and q_comp in m_keys):
-        return 0
-    if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+    if _match_harness_model_hit(m_entry, q_norm, q_comp):
         return 0
     if q_prefix and q_bare:
-        bare_hit = (
-            q_bare in m_keys
-            or (q_bare_comp and q_bare_comp in m_keys)
-            or (q_bare in _KNOWN_FAMILY_TOKENS and q_bare in _family_tokens(mname))
-        )
-        if bare_hit:
+        if _match_harness_model_hit(m_entry, q_bare, q_bare_comp):
             ch = _resolve_harness_model_channel(h, mname)
             ch_norm = normalize(ch) if ch else ""
             if (ch_norm and ch_norm == q_prefix) or normalize(mname).startswith(f"{q_prefix}/"):
@@ -975,6 +1023,83 @@ def _model_bare_cmd(entry):
     if "responses" in ep_low and "chat" not in ep_low and "messages" not in ep_low:
         return f"POST /v1/responses (model={mid}; llm-call.py 暂仅支持 chat/messages)"
     return f"llm-call.py --api cpa --model {mid} --in <in.jsonl> --out <out.jsonl>"
+
+
+def _render_direct_examples(model_entries):
+    """Return compact copy-paste examples (at most one jev and one llm-call) for direct models."""
+    jev_ok = jev_fb = llm_ok = llm_fb = None
+    for entry in model_entries or ():
+        if not isinstance(entry, dict) or _model_use(entry) != "direct":
+            continue
+        mid = str(entry.get("id") or "").strip()
+        if not mid:
+            continue
+        st = str(entry.get("status") or "unknown").strip().casefold()
+        if st == "down":
+            continue
+        kind = str(entry.get("entry_kind") or entry.get("type") or "").strip().casefold()
+        ep_low = [str(e).strip().casefold() for e in (entry.get("endpoints") or []) if isinstance(e, str)]
+        if kind == "tool_gemini_web" or any(e.startswith("/tool/gemini") for e in ep_low):
+            continue
+        if kind == "tool":
+            if _extract_tool_name(entry) != "jev":
+                continue
+            if st == "ok" and jev_ok is None:
+                jev_ok = mid
+            elif jev_fb is None:
+                jev_fb = mid
+        else:
+            if "responses" in ep_low and "chat" not in ep_low and "messages" not in ep_low:
+                continue
+            proto_flag = " --protocol messages" if ("messages" in ep_low and "chat" not in ep_low) else ""
+            if st == "ok" and llm_ok is None:
+                llm_ok = (mid, proto_flag)
+            elif llm_fb is None:
+                llm_fb = (mid, proto_flag)
+
+    script_dir = Path(__file__).resolve().parent
+    jev_mid = jev_ok or jev_fb
+    llm_pick = llm_ok or llm_fb
+    lines = []
+    if jev_mid:
+        tool_script = shlex.quote(str(script_dir / "tool-call.py"))
+        jev_model_arg = shlex.quote(jev_mid)
+        jev_sample = json.dumps(
+            {
+                "id": "1",
+                "state": "Weakly supervised WSI classification",
+                "questions": {
+                    "rel": {"type": "noul", "instructions": "Is this computational pathology?"},
+                    "kind": {
+                        "type": "choice",
+                        "instructions": "Area?",
+                        "criteria": {"cpath": "Pathology", "other": "Other"},
+                    },
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        lines.extend([
+            "示例（jev，改改就跑；state 须字符串；题型 noul / choice(criteria=对象) / score(criteria=列表)）：",
+            f"  printf '%s\\n' {shlex.quote(jev_sample)} | python3 {tool_script} jev --model {jev_model_arg} --in - --out /tmp/jev.jsonl",
+            "  结果（/tmp/jev.jsonl 每行 JSON）：ok, answers.<题名>.noul / .choice+.probabilities+.confidence / .score+.legend, error",
+        ])
+    if llm_pick:
+        llm_mid, proto_flag = llm_pick
+        llm_script = shlex.quote(str(script_dir / "llm-call.py"))
+        llm_model_arg = shlex.quote(llm_mid)
+        llm_sample = json.dumps(
+            {"id": "1", "prompt": "把 Hello 翻成中文"},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        lines.extend([
+            '示例（llm-call，改改就跑；多轮改用 "messages":[{"role":"user","content":"..."}]）：',
+            f"  printf '%s\\n' {shlex.quote(llm_sample)} | python3 {llm_script} --api cpa{proto_flag} --model {llm_model_arg} --in - --out /tmp/out.jsonl",
+            "  结果（/tmp/out.jsonl 每行 JSON）：ok, text, reasoning, model, finish, error",
+        ])
+    return lines
 
 
 _PERF_MIN_SAMPLES = 20
@@ -1692,27 +1817,45 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
                 u = _harness_model_use(m)
                 m_parts.append(f"{m.get('model')}({_USE_LABELS[u]})")
             if m_parts:
-                lines.append("  模型：" + ", ".join(m_parts))
-        lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+                lines.append("  模型：" + ", ".join(m_parts) + "（未单列模型默认须先问文浩/ask_first）")
+            else:
+                lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
+        else:
+            lines.append("  说明：未在列表单列的模型默认须先问文浩（ask_first）")
         lines.extend(_format_harness_quota_lines(h, channel_quotas=channel_quotas, matched_model=None))
 
     launch = h.get("launch")
     if isinstance(launch, dict):
-        if launch.get("command"):
-            lines.append(f"  启动：`{launch['command']}`")
+        ver_status = str(launch.get("verification") or "").strip().casefold()
+        ver_at = str(launch.get("verified_at") or "").strip()
+        ver_note = ""
+        if ver_status == "verified":
+            ver_note = f"启动命令核过：{ver_at}" if ver_at else "启动命令核过"
+        elif ver_status == "unverified":
+            ver_note = f"启动命令未核验（{ver_at}）" if ver_at else "启动命令未核验"
+        elif ver_status:
+            ver_note = f"启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"启动命令状态：{launch['verification']}"
+        elif ver_at:
+            ver_note = f"启动命令核过：{ver_at}"
+        cmd_text = str(launch.get("command") or "")
+        remote_entry = launch.get("remote_entry")
+        remote_note = ""
+        if isinstance(remote_entry, dict) and "跨机：" not in cmd_text:
+            prefix = str(remote_entry.get("prefix") or "").strip()
+            if prefix:
+                remote_note = f"跨机：`{prefix}`"
+        if cmd_text:
+            cmd_line = f"  启动：`{cmd_text}`"
+            if ver_note:
+                cmd_line += f" | {ver_note}"
+            lines.append(cmd_line)
+        elif ver_note:
+            lines.append(f"  {ver_note}")
+        if remote_note:
+            lines.append(f"  {remote_note}")
         lims = launch.get("limitations") or []
         if lims:
             lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))
-        ver_status = str(launch.get("verification") or "").strip().casefold()
-        ver_at = str(launch.get("verified_at") or "").strip()
-        if ver_status == "verified":
-            lines.append(f"  启动命令核过：{ver_at}" if ver_at else "  启动命令核过")
-        elif ver_status == "unverified":
-            lines.append(f"  启动命令未核验（{ver_at}）" if ver_at else "  启动命令未核验")
-        elif ver_status:
-            lines.append(f"  启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"  启动命令状态：{launch['verification']}")
-        elif ver_at:
-            lines.append(f"  启动命令核过：{ver_at}")
     return lines
 
 
@@ -1936,7 +2079,7 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
                 q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                 if q_txt:
                     extra_lines.append(f"  额度：{q_txt}")
-            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line, "extra_lines": extra_lines}
+            cand = {"id": mid, "rank": _STATUS_RANK[st], "kind_rank": 1, "line": item_line, "perf_line": perf_line, "extra_lines": extra_lines, "entry": m}
             if use == "direct":
                 direct_cpa.append(cand)
             else:
@@ -2045,6 +2188,8 @@ def _render_purpose(purpose, target_host, host_is_explicit, models_payload, mode
         if retired_notes:
             lines.append("已下线提醒：" + ", ".join(retired_notes[:3]) + "（禁止静默替换）")
 
+    shown_direct_entries = [c["entry"] for c in direct_all[:4] if c.get("entry")]
+    lines.extend(_render_direct_examples(shown_direct_entries))
     lines.append(STOP_ASK_FALLBACK)
     return "\n".join(lines)
 
@@ -2287,6 +2432,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
                             q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                             if q_txt:
                                 lines.append(f"  额度：{q_txt}")
+                lines.extend(_render_direct_examples(model_hits))
             return "\n".join(lines), 0
 
     cross_host_hits = []
@@ -2368,6 +2514,7 @@ def _render_ask_with_payloads(name, host, models_payload, models_meta, harnesses
                         q_txt = _model_quota_suffix(m, None, channel_quotas=channel_quotas)
                         if q_txt:
                             lines.append(f"  额度：{q_txt}")
+            lines.extend(_render_direct_examples(model_hits))
         return "\n".join(lines), 0
 
     # Priority 3: dynamic purpose match
