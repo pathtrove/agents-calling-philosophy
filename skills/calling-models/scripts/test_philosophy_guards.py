@@ -4028,5 +4028,16 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         self.assertEqual(text_mm.count("跨机："), 1, msg=text_mm)
         self.assertIn("ssh macmini <cmd>", text_mm)
 
+
+    def test_scope_section_present_754(self):
+        repo_root = HERE.parents[2]
+        expected_line = "**agents**：想用哪个模型、哪个执行者，一查就知道怎么调、现在能不能用。"
+        for rel in ("skills/calling-models/SKILL.md", "README.md"):
+            txt = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertIn("## 范围", txt, rel)
+            self.assertIn(expected_line, txt, rel)
+            self.assertIn("- 管：", txt, rel)
+            self.assertIn("- 不管：", txt, rel)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

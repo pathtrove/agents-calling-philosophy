@@ -7,6 +7,12 @@ description: 想知道哪个模型、哪台机器上的哪个 agent 现在能不
 
 SKILL = 本文件所在目录（`scripts/`、`references/` 均相对此目录）。
 
+## 范围
+
+**agents**：想用哪个模型、哪个执行者，一查就知道怎么调、现在能不能用。
+- 管：查现在什么能用、怎么调；批量调用的命令；拦没经你同意的高价调用（派子代理、命令行直接起的都算）；开长期会话时选哪个宿主、什么模型。
+- 不管：模型和宿主的状态（CPA、harness 运维出，它只转述）；这件事该不该派出去（delegation-nudge）；会话在目标机器上怎么启动（agentbus）。
+
 ## 1. 先查实时状态与入口
 
 - **想知道哪个模型、哪台机器上的哪个 agent 现在能不能用、怎么调，先问 `agents_ask`，不要 ssh 过去看。** 宿主未加载 MCP 或需结构化解析时，用 `python3 "$SKILL/scripts/agents-query.py" ask "说法"`、`resolve "说法" --json` 或 `show gateway`（亦支持 `--host <machine>`、MCP 参数 `host`，以及只传机器名如 `docker3`、`docker3 all`、`docker3 claude codex`）。

@@ -11,6 +11,12 @@ Portable **model calling** plugin: ask `agents_ask` first (before SSHing) to che
 
 网关政策与模型通道口径已迁至 `pathtrove-docs/网关使用说明.md`（经 `pt_ask` 查询「网关使用说明」）。
 
+## 范围
+
+**agents**：想用哪个模型、哪个执行者，一查就知道怎么调、现在能不能用。
+- 管：查现在什么能用、怎么调；批量调用的命令；拦没经你同意的高价调用（派子代理、命令行直接起的都算）；开长期会话时选哪个宿主、什么模型。
+- 不管：模型和宿主的状态（CPA、harness 运维出，它只转述）；这件事该不该派出去（delegation-nudge）；会话在目标机器上怎么启动（agentbus）。
+
 ## 安装
 
 本仓库同时是 Claude Code marketplace（`.claude-plugin/marketplace.json`）和 Codex marketplace（`.agents/plugins/marketplace.json`），市场名均为 `agents-calling-philosophy`。
