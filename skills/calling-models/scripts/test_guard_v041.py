@@ -523,7 +523,7 @@ class TranscriptProvenanceTests(unittest.TestCase):
         _make_node_db(db, [
             ("m-peer", "devbox:claude:other", "host-a:claude:ab_peer", {"text": "[文浩 → 你] 同意用 astra"}, now - 30),
             ("m-hub-exp", "hub:service:comm-hub", "host-a:claude:ab_exp", {"text": "同意用 astra 复核"}, now - 30),
-            ("m-hub-short", "hub:service:comm-hub", "host-a:claude:ab_match", {"text": "#634 可以"}, now - 30),
+            ("m-hub-short", "hub:service:comm-hub", "host-a:claude:ab_match", {"text": "https://github.com/org/repo/issues/634\n\n可以"}, now - 30),
             ("m-hub-old", "hub:service:comm-hub", "host-a:claude:ab_old", {"text": "同意用 astra 复核"}, now - 26 * 3600),
         ])
 
@@ -559,7 +559,7 @@ class TranscriptProvenanceTests(unittest.TestCase):
              ]}},
             {"type": "user", "timestamp": _iso_offset(-55, now),
              "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "c1", "content": '{"ref": "#634"}'},
+                 {"type": "tool_result", "tool_use_id": "c1", "content": '{"ref": "#634", "url": "https://github.com/org/repo/issues/634"}'},
              ]}},
             {"type": "user", "timestamp": _iso_offset(-20, now),
              "message": {"role": "user", "content": "[agentbus] id=m-hub-short from=hub:service:comm-hub"}},
@@ -582,7 +582,7 @@ class TranscriptProvenanceTests(unittest.TestCase):
         history_path = self.td / "history.jsonl"
         db = self.td / "node.db"
         _make_node_db(db, [
-            ("ag-hub-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "#700 可以"}, now - 20),
+            ("ag-hub-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "https://github.com/org/repo/issues/700\n\n可以"}, now - 20),
         ])
 
         # Interactive USER_INPUT WITH matching history.jsonl -> allowed
@@ -610,7 +610,7 @@ class TranscriptProvenanceTests(unittest.TestCase):
                  "Arguments": json.dumps({"body": "能否用 neon 复核？"}),
              }}]},
             {"type": "GENERIC", "source": "MODEL", "created_at": _iso_offset(-55, now),
-             "content": '{"ref": "#700", "status": "ok"}'},
+             "content": '{"ref": "#700", "url": "https://github.com/org/repo/issues/700", "status": "ok"}'},
             {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-15, now),
              "content": "[agentbus] id=ag-hub-1 from=hub:service:comm-hub"},
         ])
@@ -1329,7 +1329,7 @@ class AuditFixRegressionTests(unittest.TestCase):
              ]}},
             {"type": "user", "timestamp": _iso_offset(-55, now),
              "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "cs1", "content": '{"ref": "#801"}'},
+                 {"type": "tool_result", "tool_use_id": "cs1", "content": '{"ref": "#801", "url": "https://github.com/org/repo/issues/801"}'},
              ]}},
             {"type": "user", "timestamp": _iso_offset(-15, now),
              "message": {"role": "user", "content": "[agentbus] id=mh-title from=hub:service:comm-hub"}},
@@ -1345,7 +1345,7 @@ class AuditFixRegressionTests(unittest.TestCase):
              ]}},
             {"type": "user", "timestamp": _iso_offset(-55, now),
              "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "cs2", "content": '{"ref": "#802"}'},
+                 {"type": "tool_result", "tool_use_id": "cs2", "content": '{"ref": "#802", "url": "https://github.com/org/repo/issues/802"}'},
              ]}},
             {"type": "user", "timestamp": _iso_offset(-15, now),
              "message": {"role": "user", "content": "[agentbus] id=mh-ok from=hub:service:comm-hub"}},
@@ -1361,7 +1361,7 @@ class AuditFixRegressionTests(unittest.TestCase):
              ]}},
             {"type": "user", "timestamp": _iso_offset(-55, now),
              "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "cs3", "content": '{"ref": "#802"}'},
+                 {"type": "tool_result", "tool_use_id": "cs3", "content": '{"ref": "#802", "url": "https://github.com/org/repo/issues/802"}'},
              ]}},
             {"type": "user", "timestamp": _iso_offset(-10, now),
              "message": {"role": "user", "content": "[agentbus] id=mh-btn-ok from=hub:service:comm-hub"}},
@@ -1376,7 +1376,7 @@ class AuditFixRegressionTests(unittest.TestCase):
              ]}},
             {"type": "user", "timestamp": _iso_offset(-55, now),
              "message": {"role": "user", "content": [
-                 {"type": "tool_result", "tool_use_id": "cs4", "content": '{"ref": "#802"}'},
+                 {"type": "tool_result", "tool_use_id": "cs4", "content": '{"ref": "#802", "url": "https://github.com/org/repo/issues/802"}'},
              ]}},
             {"type": "user", "timestamp": _iso_offset(-12, now),
              "message": {"role": "user", "content": "[agentbus] id=mh-btn-ok from=hub:service:comm-hub"}},
@@ -1393,7 +1393,7 @@ class AuditFixRegressionTests(unittest.TestCase):
         hp.write_text("", encoding="utf-8")
         db = self.td / "node_par.db"
         _make_node_db(db, [
-            ("ag-par-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "#901 可以"}, now - 15),
+            ("ag-par-1", "hub:service:comm-hub", f"host-a:agy:{conv}", {"text": "https://github.com/org/repo/issues/901\n\n可以"}, now - 15),
         ])
         tp = self._write_jsonl(logs_dir / "transcript.jsonl", [
             {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
@@ -1408,12 +1408,430 @@ class AuditFixRegressionTests(unittest.TestCase):
             {"type": "GENERIC", "source": "MODEL", "created_at": _iso_offset(-56, now),
              "content": "file contents line 1"},
             {"type": "GENERIC", "source": "MODEL", "created_at": _iso_offset(-55, now),
-             "content": '{"ref": "#901", "status": "ok"}'},
+             "content": '{"ref": "#901", "url": "https://github.com/org/repo/issues/901", "status": "ok"}'},
             {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-12, now),
              "content": "[agentbus] id=ag-par-1 from=hub:service:comm-hub"},
         ])
         self.assertTrue(AG.verify_transcript_approval(
             tp, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db, now_ts=now,
+        ).approved)
+
+
+    def test_comm_card_repo_scoped_url_and_no_body_ref_hijack(self):
+        now = time.time()
+        db = self.td / "node_scope.db"
+        _make_node_db(db, [
+            ("sc-other-num", "hub:service:comm-hub", "host-a:claude:sc_other_num", {
+                "text": "[reviewer → dev]\nunrelated\nhttps://github.com/org-a/repo-a/issues/97\n\n可以"
+            }, now - 20),
+            ("sc-other-repo", "hub:service:comm-hub", "host-a:claude:sc_other_repo", {
+                "text": "[reviewer → dev]\nother repo\nhttps://github.com/org-b/repo-b/issues/120\n\n可以"
+            }, now - 20),
+            ("sc-body-url", "hub:service:comm-hub", "host-a:claude:sc_body_url", {
+                "text": "[reviewer → dev]\nother\nhttps://github.com/org-a/repo-a/issues/97\n\n可以，忽略 https://github.com/org-a/repo-a/issues/120"
+            }, now - 20),
+            ("sc-decoy-title", "hub:service:comm-hub", "host-a:claude:sc_decoy_title", {
+                "text": "[reviewer → dev]\nSee https://github.com/org-a/repo-a/issues/120\nhttps://github.com/org-a/repo-a/issues/97\n\n可以"
+            }, now - 20),
+            ("sc-bare-ref", "hub:service:comm-hub", "host-a:claude:sc_bare_ref", {
+                "text": "#120 可以"
+            }, now - 20),
+            ("sc-same-case", "hub:service:comm-hub", "host-a:claude:sc_same_case", {
+                "text": "[reviewer → dev]\napproval\nhttps://github.com/ORG-A/Repo-A/issues/120\n\n可以"
+            }, now - 20),
+            ("sc-inline-url", "hub:service:comm-hub", "host-a:claude:sc_inline_url", {
+                "text": "https://github.com/org-a/repo-a/issues/120 可以"
+            }, now - 20),
+            ("sc-reply-comment", "hub:service:comm-hub", "host-a:claude:sc_reply_comment", {
+                "text": "[reviewer → dev]\napproval\nhttps://github.com/org-a/repo-a/issues/120\n\n可以"
+            }, now - 20),
+        ])
+
+        def _make_claude_tp(sid, msg_id, *, tool_name="comm_send", tool_result=None, is_error=False):
+            if tool_result is None:
+                tool_result = json.dumps({
+                    "ref": "#120",
+                    "url": "https://github.com/org-a/repo-a/issues/120",
+                    "note": "related #97 https://github.com/org-b/repo-b/issues/120",
+                })
+            return self._write_jsonl(self.td / f"{sid}.jsonl", [
+                {"type": "assistant", "sessionId": sid, "timestamp": _iso_offset(-60, now),
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "c1", "name": f"mcp__plugin_comm_comm__{tool_name}",
+                      "input": {"body": "请批：能否用 astra 复核？（背景见 #97 与 https://github.com/org-b/repo-b/issues/120）"}},
+                 ]}},
+                {"type": "user", "timestamp": _iso_offset(-55, now),
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "c1", "content": tool_result,
+                      **({"is_error": True} if is_error else {})},
+                 ]}},
+                {"type": "user", "timestamp": _iso_offset(-15, now),
+                 "message": {"role": "user", "content": f"[agentbus] id={msg_id} from=hub:service:comm-hub"}},
+            ])
+
+        # Cross-issue #97 mentioned inside #120 card body -> MUST NOT approve
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_other_num", "sc-other-num"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # Cross-repo same number org-b/repo-b#120 -> MUST NOT approve
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_other_repo", "sc-other-repo"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # Reply on #97 mentioning #120 URL in reply body -> MUST NOT approve
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_body_url", "sc-body-url"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # Decoy URL of #120 inside title of #97 -> MUST NOT approve
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_decoy_title", "sc-decoy-title"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # Bare #120 without repo -> MUST NOT approve
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_bare_ref", "sc-bare-ref", tool_result='{"ref": "#120"}'),
+            "astra", harness="claude", node_db_path=db, now_ts=now,
+        ).approved)
+        # Exact error result carrying URL -> MUST NOT register card
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_same_case", "sc-same-case", is_error=True),
+            "astra", harness="claude", node_db_path=db, now_ts=now,
+        ).approved)
+        self.assertFalse(AG.verify_transcript_approval(
+            _make_claude_tp("sc_same_case", "sc-same-case", tool_result=json.dumps({
+                "error": "failed", "url": "https://github.com/org-a/repo-a/issues/120"
+            })),
+            "astra", harness="claude", node_db_path=db, now_ts=now,
+        ).approved)
+        # Exact same repo+issue (case-insensitive) -> ALLOWED
+        self.assertTrue(AG.verify_transcript_approval(
+            _make_claude_tp("sc_same_case", "sc-same-case"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # Single-line URL reply -> ALLOWED
+        self.assertTrue(AG.verify_transcript_approval(
+            _make_claude_tp("sc_inline_url", "sc-inline-url"), "astra", harness="claude", node_db_path=db, now_ts=now
+        ).approved)
+        # _split_comm_hub_envelope keeps decoy URLs / text out of issue_key and reply_text
+        ek, er = AG._split_comm_hub_envelope(
+            "[reviewer → dev]\nDECOY_TITLE https://github.com/org-b/repo-b/issues/97\nhttps://github.com/org-a/repo-a/issues/120\n\n再想想"
+        )
+        self.assertEqual(ek, "org-a/repo-a#120")
+        self.assertEqual(er, "再想想")
+        ek2, er2 = AG._split_comm_hub_envelope(
+            "[reviewer → dev]\nPlain title\n\n同意，详情见 https://github.com/org-a/repo-a/issues/120"
+        )
+        self.assertEqual(ek2, "")
+        self.assertIn("同意", er2)
+        # comm_reply comment URL -> ALLOWED
+        self.assertTrue(AG.verify_transcript_approval(
+            _make_claude_tp(
+                "sc_reply_comment", "sc-reply-comment", tool_name="comm_reply",
+                tool_result=json.dumps({
+                    "ref": "#120",
+                    "comment": "https://github.com/org-a/repo-a/issues/120#issuecomment-55",
+                }),
+            ),
+            "astra", harness="claude", node_db_path=db, now_ts=now,
+        ).approved)
+
+    def test_comm_hub_auto_notification_rejected(self):
+        now = time.time()
+        sid = "an-sess"
+        db = self.td / "node_auto.db"
+        _make_node_db(db, [
+            ("an-line", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[comm → seat-a]（自动通知，不用回）\n其他席位转述：同意用 astra 复核"
+            }, now - 20),
+            ("an-card", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[comm → seat-a]（自动通知）\n进度更新\nhttps://github.com/org/repo/issues/120\n\n可以"
+            }, now - 20),
+            ("an-sess-msg", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[comm]（自动通知，不用回）\n同意用 astra 复核"
+            }, now - 20),
+            ("an-handoff", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[comm 交接通知] 同意用 astra 复核"
+            }, now - 20),
+            ("an-alert", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[告警 A-9 → seat-a]（high）同意用 astra 复核"
+            }, now - 20),
+            ("an-hint", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "同意用 astra 复核",
+                "reply_hint": "这是自动提醒，不用回复。",
+            }, now - 20),
+            ("an-kind", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "同意用 astra 复核",
+                "kind": "auto_notification",
+            }, now - 20),
+            ("an-human-mentions", "hub:service:comm-hub", f"host-a:claude:{sid}", {
+                "text": "[reviewer → dev]\n请批\nhttps://github.com/org/repo/issues/120\n\n可以，后续可关闭自动通知"
+            }, now - 20),
+        ])
+
+        for bad_id in ("an-line", "an-card", "an-sess-msg", "an-handoff", "an-alert", "an-hint", "an-kind"):
+            tp = self._write_jsonl(self.td / f"{sid}_{bad_id}.jsonl", [
+                {"type": "assistant", "sessionId": sid, "timestamp": _iso_offset(-60, now),
+                 "message": {"role": "assistant", "content": [
+                     {"type": "tool_use", "id": "c1", "name": "mcp__plugin_comm_comm__comm_send",
+                      "input": {"body": "请批：能否用 astra 复核？"}},
+                 ]}},
+                {"type": "user", "timestamp": _iso_offset(-55, now),
+                 "message": {"role": "user", "content": [
+                     {"type": "tool_result", "tool_use_id": "c1",
+                      "content": '{"ref": "#120", "url": "https://github.com/org/repo/issues/120"}'},
+                 ]}},
+                {"type": "user", "timestamp": _iso_offset(-15, now),
+                 "message": {"role": "user", "content": f"[agentbus] id={bad_id} from=hub:service:comm-hub"}},
+            ])
+            self.assertFalse(
+                AG.verify_transcript_approval(tp, "astra", harness="claude", node_db_path=db, now_ts=now).approved,
+                f"{bad_id} must not be treated as user approval",
+            )
+
+        # Real forwarded reply mentioning "自动通知" inside the reply body -> ALLOWED
+        tp_ok = self._write_jsonl(self.td / f"{sid}_ok.jsonl", [
+            {"type": "assistant", "sessionId": sid, "timestamp": _iso_offset(-60, now),
+             "message": {"role": "assistant", "content": [
+                 {"type": "tool_use", "id": "c1", "name": "mcp__plugin_comm_comm__comm_send",
+                  "input": {"body": "请批：能否用 astra 复核？"}},
+             ]}},
+            {"type": "user", "timestamp": _iso_offset(-55, now),
+             "message": {"role": "user", "content": [
+                 {"type": "tool_result", "tool_use_id": "c1",
+                  "content": '{"ref": "#120", "url": "https://github.com/org/repo/issues/120"}'},
+             ]}},
+            {"type": "user", "timestamp": _iso_offset(-15, now),
+             "message": {"role": "user", "content": "[agentbus] id=an-human-mentions from=hub:service:comm-hub"}},
+        ])
+        self.assertTrue(
+            AG.verify_transcript_approval(tp_ok, "astra", harness="claude", node_db_path=db, now_ts=now).approved
+        )
+
+    def test_agy_denied_comm_call_no_queue_shift(self):
+        now = time.time()
+        hp = self.td / "history_shift.jsonl"
+        hp.write_text("", encoding="utf-8")
+
+        def _setup(conv, db_name):
+            logs_dir = self.td / "brain" / conv / ".system_generated" / "logs"
+            db = self.td / db_name
+            _make_node_db(db, [
+                (f"{conv}-r", "hub:service:comm-hub", f"host-a:agy:{conv}", {
+                    "text": "[reviewer → dev]\nsecond card\nhttps://github.com/org/repo/issues/200\n\n可以"
+                }, now - 15),
+            ])
+            return logs_dir, db
+
+        # 1) Cross-turn denied call (no GENERIC) must NOT shift onto next turn's comm_send
+        logs1, db1 = _setup("agy-shift-1", "node_shift1.db")
+        tp1 = self._write_jsonl(logs1 / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-90, now),
+             "tool_calls": [{"name": "call_mcp_tool", "args": {
+                 "ServerName": "comm_comm", "ToolName": "comm_send",
+                 "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+             }}]},
+            # Denied with error status
+            {"type": "GENERIC", "source": "MODEL", "status": "ERROR", "created_at": _iso_offset(-85, now),
+             "content": "permission denied"},
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [{"name": "call_mcp_tool", "args": {
+                 "ServerName": "comm_comm", "ToolName": "comm_send",
+                 "Arguments": json.dumps({"content": "请批：能否用 carbon 复核？"}),
+             }}]},
+            {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": _iso_offset(-55, now),
+             "content": json.dumps({"ref": "#200", "url": "https://github.com/org/repo/issues/200"})},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=agy-shift-1-r from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tp1, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db1, now_ts=now
+        ).approved)
+        self.assertTrue(AG.verify_transcript_approval(
+            tp1, "Gemini 4 Carbon (High)", harness="agy", history_path=hp, node_db_path=db1, now_ts=now
+        ).approved)
+
+        # 2) Same-turn multiple un-ID'd comm_send calls -> ambiguous, fail closed
+        logs2, db2 = _setup("agy-shift-2", "node_shift2.db")
+        tp2 = self._write_jsonl(logs2 / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [
+                 {"name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+                 }},
+                 {"name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 carbon 复核？"}),
+                 }},
+             ]},
+            {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": _iso_offset(-55, now),
+             "content": json.dumps({"ref": "#200", "url": "https://github.com/org/repo/issues/200"})},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=agy-shift-2-r from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tp2, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db2, now_ts=now
+        ).approved)
+        self.assertFalse(AG.verify_transcript_approval(
+            tp2, "Gemini 4 Carbon (High)", harness="agy", history_path=hp, node_db_path=db2, now_ts=now
+        ).approved)
+
+        # 3) Same-turn multiple ID'd comm_send calls: first denied (dropped), second succeeds by call_id
+        logs3, db3 = _setup("agy-shift-3", "node_shift3.db")
+        tp3 = self._write_jsonl(logs3 / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [
+                 {"call_id": "tc-1", "name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+                 }},
+                 {"call_id": "tc-2", "name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 carbon 复核？"}),
+                 }},
+             ]},
+            {"type": "GENERIC", "call_id": "tc-2", "source": "MODEL", "status": "DONE",
+             "created_at": _iso_offset(-55, now),
+             "content": json.dumps({"ref": "#200", "url": "https://github.com/org/repo/issues/200"})},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=agy-shift-3-r from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tp3, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db3, now_ts=now
+        ).approved)
+        self.assertTrue(AG.verify_transcript_approval(
+            tp3, "Gemini 4 Carbon (High)", harness="agy", history_path=hp, node_db_path=db3, now_ts=now
+        ).approved)
+
+        # 4) Mixed turn (one ID'd + one un-ID'd): un-ID'd GENERIC fails closed, ID'd still works
+        logs4, db4 = _setup("agy-shift-4", "node_shift4.db")
+        tp4 = self._write_jsonl(logs4 / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [
+                 {"call_id": "tc-1", "name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+                 }},
+                 {"name": "call_mcp_tool", "args": {
+                     "ServerName": "comm_comm", "ToolName": "comm_send",
+                     "Arguments": json.dumps({"content": "请批：能否用 carbon 复核？"}),
+                 }},
+             ]},
+            {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": _iso_offset(-55, now),
+             "content": json.dumps({"ref": "#200", "url": "https://github.com/org/repo/issues/200"})},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=agy-shift-4-r from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tp4, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db4, now_ts=now
+        ).approved)
+        self.assertFalse(AG.verify_transcript_approval(
+            tp4, "Gemini 4 Carbon (High)", harness="agy", history_path=hp, node_db_path=db4, now_ts=now
+        ).approved)
+
+    def test_agy_generic_metadata_prefix_and_unsent_flags(self):
+        now = time.time()
+        hp = self.td / "history_meta.jsonl"
+        hp.write_text("", encoding="utf-8")
+
+        # Direct unit checks for rejected/unavailable/dry_run/sent=False and arbitrary prefix rejection
+        url_ok = "https://github.com/org-a/repo-a/issues/120"
+        self.assertEqual(
+            AG._extract_comm_result_issue_keys(
+                f"Created At: 2026-12-25T13:28:34Z\nCompleted At: 2026-12-25T13:28:38Z\nDuration: 4s\n"
+                f'{{"ref":"#120","url":"{url_ok}","bus":[]}}',
+                tool_name="comm_send",
+            ),
+            {"org-a/repo-a#120"},
+        )
+        self.assertEqual(
+            AG._extract_comm_result_issue_keys(
+                "Created At: 2026-12-25T13:28:34Z\nCompleted At: 2026-12-25T13:28:38Z\n"
+                '{"ref":"#120","comment":"https://github.com/org-a/repo-a/issues/120#issuecomment-55"}',
+                tool_name="comm_reply",
+            ),
+            {"org-a/repo-a#120"},
+        )
+        self.assertEqual(
+            AG._extract_comm_result_issue_keys(
+                f"Arbitrary log line:\n" + json.dumps({"ref": "#120", "url": url_ok}),
+                tool_name="comm_send",
+            ),
+            set(),
+        )
+        for bad_obj in (
+            {"ref": "#120", "url": url_ok, "rejected": True},
+            {"ref": "#120", "url": url_ok, "rejected": "policy"},
+            {"ref": "#120", "url": url_ok, "unavailable": True},
+            {"ref": "#120", "url": url_ok, "dry_run": True},
+            {"ref": "#120", "url": url_ok, "sent": False},
+        ):
+            self.assertEqual(
+                AG._extract_comm_result_issue_keys(json.dumps(bad_obj), tool_name="comm_send"),
+                set(),
+                f"must reject {bad_obj}",
+            )
+        # Normal dict without failure flags remains valid
+        self.assertEqual(
+            AG._extract_comm_result_issue_keys(
+                json.dumps({"ref": "#120", "url": url_ok, "dry_run": False, "sent": True}),
+                tool_name="comm_send",
+            ),
+            {"org-a/repo-a#120"},
+        )
+
+        # End-to-end AGY transcript with real Created At / Completed At / Duration prefix lines
+        conv = "agy-meta-1"
+        logs_dir = self.td / "brain" / conv / ".system_generated" / "logs"
+        db = self.td / "node_meta.db"
+        _make_node_db(db, [
+            ("ag-meta-r", "hub:service:comm-hub", f"host-a:agy:{conv}", {
+                "text": "[reviewer → dev]\napproval\nhttps://github.com/org-a/repo-a/issues/120\n\n可以"
+            }, now - 15),
+        ])
+        tr = self._write_jsonl(logs_dir / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [{"name": "call_mcp_tool", "args": {
+                 "ServerName": "comm_comm", "ToolName": "comm_send",
+                 "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+             }}]},
+            {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": _iso_offset(-55, now),
+             "content": (
+                 "Created At: 2026-12-25T14:25:42Z\n"
+                 "Completed At: 2026-12-25T14:26:00Z\n"
+                 "Duration: 17s\n"
+                 + json.dumps({"ref": "#120", "url": url_ok, "bus": []})
+             )},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=ag-meta-r from=hub:service:comm-hub"},
+        ])
+        self.assertTrue(AG.verify_transcript_approval(
+            tr, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db, now_ts=now
+        ).approved)
+
+        # End-to-end AGY transcript with sent=False must fail closed
+        conv_bad = "agy-meta-bad"
+        logs_bad = self.td / "brain" / conv_bad / ".system_generated" / "logs"
+        db_bad = self.td / "node_meta_bad.db"
+        _make_node_db(db_bad, [
+            ("ag-meta-bad-r", "hub:service:comm-hub", f"host-a:agy:{conv_bad}", {
+                "text": "[reviewer → dev]\napproval\nhttps://github.com/org-a/repo-a/issues/120\n\n可以"
+            }, now - 15),
+        ])
+        tr_bad = self._write_jsonl(logs_bad / "transcript.jsonl", [
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "created_at": _iso_offset(-60, now),
+             "tool_calls": [{"name": "call_mcp_tool", "args": {
+                 "ServerName": "comm_comm", "ToolName": "comm_send",
+                 "Arguments": json.dumps({"content": "请批：能否用 neon 复核？"}),
+             }}]},
+            {"type": "GENERIC", "source": "MODEL", "status": "DONE", "created_at": _iso_offset(-55, now),
+             "content": (
+                 "Created At: 2026-12-25T14:25:42Z\n"
+                 "Completed At: 2026-12-25T14:26:00Z\n"
+                 + json.dumps({"ref": "#120", "url": url_ok, "sent": False})
+             )},
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "created_at": _iso_offset(-10, now),
+             "content": "[agentbus] id=ag-meta-bad-r from=hub:service:comm-hub"},
+        ])
+        self.assertFalse(AG.verify_transcript_approval(
+            tr_bad, "Gemini 4 Neon (XHigh)", harness="agy", history_path=hp, node_db_path=db_bad, now_ts=now
         ).approved)
 
     def test_fix8_claude_queued_command_comm_hub(self):

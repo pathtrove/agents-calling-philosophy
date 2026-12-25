@@ -195,14 +195,27 @@ AGENTBUS_BODY_RE = re.compile(
     r"---\s*message body begins\s*---\s*(.*?)\s*---\s*message body ends\s*---",
     re.S | re.I,
 )
-REF_NUM_RE = re.compile(r"(?:#|issues/)(\d+)", re.I)
-
 DENIAL_MARKER_RE = re.compile(r"已拦截：当前会话中用户未点名或同意使用高价模型")
 DENIAL_MODEL_RE = re.compile(r"已拦截：当前会话中用户未点名或同意使用高价模型（([^）]+)）")
 
-_COMM_HUB_URL_RE = re.compile(r"https?://github\.com/[^\s]+/(?:issues|pull)/\d+[^\n]*")
+_GITHUB_ISSUE_URL_ANCHORED_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)(?=[#/?]|$)",
+    re.I,
+)
+_COMM_HUB_URL_LINE_RE = re.compile(
+    r"^\s*(https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d+)(?:[#/?]\S*)?)\s*$",
+    re.I,
+)
+_COMM_HUB_URL_RE = re.compile(r"https?://github\.com/[^\s]+/(?:issues|pull)/\d+(?:[#/?][^\s]*)?")
 _COMM_HUB_APPROVE_BTN_RE = re.compile(r"文浩批准了这条请求")
 _COMM_HUB_REJECT_BTN_RE = re.compile(r"文浩驳回了这条请求")
+_COMM_HUB_AUTO_NOTIFY_HEADER_RE = re.compile(
+    r"(?:^\s*\[comm(?:[-_\s→]|\]))"
+    r"|(?:^\s*\[(?:告警|alert)(?:[-_\s→]|\]))"
+    r"|(?:[（(]\s*自动(?:通知|提醒)[^）)]*[）)])"
+    r"|(?:这是自动(?:通知|提醒))",
+    re.I,
+)
 
 _SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
@@ -1009,8 +1022,84 @@ def _extract_tool_result_text(content):
     return ""
 
 
-def _extract_refs(text):
-    return {f"#{m}" for m in REF_NUM_RE.findall(str(text or ""))}
+def _normalize_github_issue_key(url):
+    """Normalize a GitHub issue URL to lowercase 'owner/repo#N', or '' if invalid."""
+    m = _GITHUB_ISSUE_URL_ANCHORED_RE.match(str(url or "").strip())
+    if not m:
+        return ""
+    repo = m.group(1).strip().casefold()
+    num = int(m.group(2))
+    return f"{repo}#{num}"
+
+
+_AGY_GENERIC_META_LINE_RE = re.compile(r"^(?:Created At|Completed At|Duration)\s*:", re.I)
+
+
+def _extract_comm_result_issue_keys(tool_result_text, *, tool_name=""):
+    """Extract normalized 'owner/repo#N' keys ONLY from a comm tool result URL field.
+
+    Strips only AGY GENERIC leading metadata lines (Created At / Completed At / Duration)
+    before strict json.loads. Never scrapes JSON out of arbitrary text, never scans card
+    body text, never accepts bare '#N' without a repository, and ignores failed/unsent results.
+    """
+    text = str(tool_result_text or "").strip()
+    if not text:
+        return set()
+    if not text.startswith("{"):
+        lines = text.splitlines()
+        idx = 0
+        while idx < len(lines):
+            ln = lines[idx].strip()
+            if not ln or _AGY_GENERIC_META_LINE_RE.match(ln):
+                idx += 1
+                continue
+            break
+        text = "\n".join(lines[idx:]).strip()
+        if not text:
+            return set()
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return set()
+    if not isinstance(obj, dict):
+        return set()
+    if (
+        obj.get("error")
+        or obj.get("ok") is False
+        or obj.get("rejected")
+        or obj.get("unavailable")
+        or obj.get("dry_run") is True
+        or obj.get("sent") is False
+    ):
+        return set()
+    status_val = str(obj.get("status") or "").strip().casefold()
+    if status_val in ("error", "failed", "denied", "rejected"):
+        return set()
+    if tool_name == "comm_send":
+        fields = ("url",)
+    elif tool_name == "comm_reply":
+        fields = ("comment", "url")
+    else:
+        fields = ("url", "comment")
+    keys = set()
+    for field in fields:
+        val = obj.get(field)
+        if isinstance(val, str) and val.strip():
+            key = _normalize_github_issue_key(val.strip())
+            if key:
+                keys.add(key)
+    return keys
+
+
+def _is_comm_hub_auto_notification(text):
+    """Return True if a comm-hub message header marks it as an automated notification."""
+    cleaned = strip_untrusted_markup(text).strip()
+    if not cleaned:
+        return False
+    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+    if not first_line:
+        return False
+    return bool(_COMM_HUB_AUTO_NOTIFY_HEADER_RE.search(first_line))
 
 
 def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=None, expected_session_ids=None):
@@ -1066,6 +1155,12 @@ def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=Non
         try:
             env = json.loads(envelope_raw)
             if isinstance(env, dict):
+                env_kind = str(env.get("kind") or env.get("type") or "").strip().casefold()
+                if env_kind in ("notification", "auto_notification", "system", "alert"):
+                    return False, "", recv_ts, "comm_hub_auto_notification"
+                env_hint = str(env.get("reply_hint") or "")
+                if "自动通知" in env_hint or "自动提醒" in env_hint:
+                    return False, "", recv_ts, "comm_hub_auto_notification"
                 for key in ("text", "body", "message"):
                     val = env.get(key)
                     if isinstance(val, str) and val.strip():
@@ -1077,6 +1172,8 @@ def _verify_agentbus_comm_hub(msg_id, raw_text, *, node_db_path=None, now_ts=Non
         m = AGENTBUS_BODY_RE.search(str(raw_text or ""))
         if m:
             body = m.group(1).strip()
+    if body and _is_comm_hub_auto_notification(body):
+        return False, "", recv_ts, "comm_hub_auto_notification"
     return True, body, recv_ts, "ok"
 
 
@@ -1159,54 +1256,71 @@ def _parse_ask_tool_result_answers(rec, tool_result_block, questions):
     return pairs
 
 
-def _extract_comm_hub_reply_text(body):
-    """Isolate actual reply text from multi-line comm-hub envelopes:
-      [文浩 → ...]
-      <issue title>
-      https://github.com/.../issues/<N>...
+def _split_comm_hub_envelope(body):
+    """Split a multi-line comm-hub envelope into (issue_key, reply_text).
 
-      <actual_reply_text>
-    So an agent-written issue title naming a model NEVER forges user approval.
+    Only extracts issue_key ('owner/repo#N') from a GitHub issue URL in the envelope header
+    (before the first blank line), preferring a standalone URL line so decoy URLs or '#N'
+    mentions in the issue title or reply body never cross-match cards or forge approvals.
     """
     text = strip_untrusted_markup(body).strip()
     if not text:
-        return ""
-    m_url = _COMM_HUB_URL_RE.search(text)
+        return "", ""
+    blank_parts = re.split(r"\r?\n[ \t]*\r?\n", text, maxsplit=1)
+    header = blank_parts[0]
+    body_after_blank = blank_parts[1].strip() if len(blank_parts) > 1 else ""
+
+    header_lines = header.splitlines()
+    for idx, ln in enumerate(header_lines):
+        m_line = _COMM_HUB_URL_LINE_RE.match(ln)
+        if m_line:
+            key = f"{m_line.group(2).strip().casefold()}#{int(m_line.group(3))}"
+            rest_header = "\n".join(header_lines[idx + 1 :]).strip()
+            if rest_header and body_after_blank:
+                reply_text = f"{rest_header}\n\n{body_after_blank}"
+            else:
+                reply_text = rest_header or body_after_blank
+            return key, reply_text
+
+    m_url = _COMM_HUB_URL_RE.search(header)
     if m_url:
+        key = _normalize_github_issue_key(m_url.group(0))
         after = text[m_url.end() :].lstrip("\r\n ")
-        return after.strip()
+        return key, after.strip()
+
     lines = text.splitlines()
     if len(lines) >= 2 and lines[0].lstrip().startswith("[") and "→" in lines[0]:
-        return "\n".join(lines[1:]).strip()
-    return text
+        return "", "\n".join(lines[1:]).strip()
+    return "", text
+
+
+def _extract_comm_hub_reply_text(body):
+    """Isolate actual reply text from multi-line comm-hub envelopes."""
+    return _split_comm_hub_envelope(body)[1]
 
 
 def _append_comm_hub_events(events, body, raw_text, recv_ts, sent_comm_cards):
+    del raw_text
     raw_cleaned = strip_untrusted_markup(body)
-    if not raw_cleaned:
+    if not raw_cleaned or _is_comm_hub_auto_notification(raw_cleaned):
         return
-    refs = _extract_refs(raw_cleaned) | _extract_refs(raw_text)
-    matched_card = ""
-    for ref in refs:
-        if sent_comm_cards.get(ref):
-            matched_card = sent_comm_cards[ref]
-            break
+    issue_key, reply_text = _split_comm_hub_envelope(raw_cleaned)
+    if not reply_text:
+        return
+    matched_card = sent_comm_cards.get(issue_key, "") if issue_key else ""
 
     # Card-button notifications (only valid when matched to THIS session's comm_send card)
-    if _COMM_HUB_REJECT_BTN_RE.search(raw_cleaned):
+    if _COMM_HUB_REJECT_BTN_RE.search(reply_text):
         if matched_card:
             events.append({"role": "assistant", "text": matched_card, "ts": recv_ts, "source": "comm_hub_card", "raw_user_text": "", "is_human_verified": False})
             events.append({"role": "user", "text": "文浩驳回了这条请求", "ts": recv_ts, "source": "comm_hub", "raw_user_text": "文浩驳回了这条请求", "is_human_verified": True})
         return
-    if _COMM_HUB_APPROVE_BTN_RE.search(raw_cleaned):
+    if _COMM_HUB_APPROVE_BTN_RE.search(reply_text):
         if matched_card:
             events.append({"role": "assistant", "text": matched_card, "ts": recv_ts, "source": "comm_hub_card", "raw_user_text": "", "is_human_verified": False})
             events.append({"role": "user", "text": "文浩批准了这条请求", "ts": recv_ts, "source": "comm_hub", "raw_user_text": "文浩批准了这条请求", "is_human_verified": True})
         return
 
-    reply_text = _extract_comm_hub_reply_text(raw_cleaned)
-    if not reply_text:
-        return
     if matched_card:
         events.append({"role": "assistant", "text": matched_card, "ts": recv_ts, "source": "comm_hub_card", "raw_user_text": "", "is_human_verified": False})
     events.append({"role": "user", "text": reply_text, "ts": recv_ts, "source": "comm_hub", "raw_user_text": reply_text, "is_human_verified": True})
@@ -1337,12 +1451,13 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
                             qs = tinput.get("questions")
                             ask_user_q_calls[tid] = qs if isinstance(qs, list) else []
                         elif tid and (tname.endswith("comm_send") or tname.endswith("comm_reply")):
+                            short_tool = "comm_send" if tname.endswith("comm_send") else "comm_reply"
                             card_parts = []
-                            for k in ("subject", "title", "content", "body", "text", "message", "question", "reply", "ref"):
+                            for k in ("subject", "title", "content", "body", "text", "message", "question", "reply"):
                                 v = tinput.get(k)
                                 if isinstance(v, str) and v.strip():
                                     card_parts.append(v)
-                            pending_comm_calls[tid] = "\n".join(card_parts)
+                            pending_comm_calls[tid] = (short_tool, "\n".join(card_parts))
             text = _extract_plain_text(content).strip()
             if text:
                 events.append({"role": "assistant", "text": text, "ts": ts, "source": "assistant", "raw_user_text": "", "is_human_verified": False})
@@ -1360,9 +1475,10 @@ def _collect_claude_events(transcript_path, *, now_ts=None, node_db_path=None, _
                         denied_model = dm.group(1).strip() if dm else ""
                         denials.append((len(events), ts, denied_model))
                     if tid in pending_comm_calls:
-                        card_text = pending_comm_calls.pop(tid)
-                        for ref in _extract_refs(tr_text) | _extract_refs(card_text):
-                            sent_comm_cards[ref] = card_text
+                        short_tool, card_text = pending_comm_calls.pop(tid)
+                        if not block.get("is_error") and card_text:
+                            for ref in _extract_comm_result_issue_keys(tr_text, tool_name=short_tool):
+                                sent_comm_cards[ref] = card_text
                     if tid in ask_user_q_calls:
                         qs = ask_user_q_calls.pop(tid)
                         pairs = _parse_ask_tool_result_answers(rec, block, qs)
@@ -1528,7 +1644,9 @@ def _verify_agy_transcript(
     history_displays, _history_ok = _load_agy_history_displays(str(tp), history_path=history_path)
 
     events = []
-    pending_comm_texts = []
+    pending_comm_by_id = {}
+    unid_turn_comm_calls = []
+    unid_turn_ambiguous = False
     sent_comm_cards = {}
     pending_ask_q = None
 
@@ -1548,6 +1666,10 @@ def _verify_agy_transcript(
         content = rec.get("content") if isinstance(rec.get("content"), str) else ""
 
         if rtype == "PLANNER_RESPONSE":
+            # Never carry un-ID'd comm tool calls across turns (a denied/failed call must never shift later pairings).
+            unid_turn_comm_calls = []
+            unid_turn_ambiguous = False
+            turn_comm_total = 0
             if content.strip():
                 events.append({"role": "assistant", "text": content.strip(), "ts": ts, "source": "assistant", "raw_user_text": "", "is_human_verified": False})
             for tc in rec.get("tool_calls") or []:
@@ -1559,6 +1681,7 @@ def _verify_agy_transcript(
                     srv = str(args.get("ServerName") or "").strip().strip('"')
                     tool = str(args.get("ToolName") or "").strip().strip('"')
                     if "comm" in srv and tool in ("comm_send", "comm_reply"):
+                        turn_comm_total += 1
                         raw_args = args.get("Arguments")
                         parsed_args = {}
                         if isinstance(raw_args, str):
@@ -1570,23 +1693,66 @@ def _verify_agy_transcript(
                             parsed_args = raw_args
                         parts = [
                             str(parsed_args.get(k))
-                            for k in ("subject", "title", "content", "body", "text", "message", "question", "reply", "ref")
+                            for k in ("subject", "title", "content", "body", "text", "message", "question", "reply")
                             if isinstance(parsed_args.get(k), str) and parsed_args.get(k).strip()
                         ]
-                        if parts:
-                            pending_comm_texts.append("\n".join(parts))
+                        card_text = "\n".join(parts)
+                        tc_id = next(
+                            (
+                                str(tc.get(k)).strip()
+                                for k in ("call_id", "tool_call_id", "tool_use_id", "id")
+                                if isinstance(tc.get(k), str) and str(tc.get(k)).strip()
+                            ),
+                            "",
+                        )
+                        if tc_id:
+                            pending_comm_by_id[tc_id] = (tool, card_text)
+                        else:
+                            unid_turn_comm_calls.append((tool, card_text))
                 elif tname == "ask_question":
                     pending_ask_q = _extract_ask_question_text(args)
+            if unid_turn_comm_calls and turn_comm_total > 1:
+                unid_turn_ambiguous = True
+                unid_turn_comm_calls = []
             continue
 
         if rtype == "GENERIC":
-            if pending_comm_texts and content and (re.search(r'"ref"\s*:', content) or re.search(r"issues/\d+", content)):
-                card_text = pending_comm_texts.pop(0)
-                for ref in _extract_refs(content) | _extract_refs(card_text):
-                    sent_comm_cards[ref] = card_text
+            res_id = next(
+                (
+                    str(rec.get(k)).strip()
+                    for k in ("tool_call_id", "call_id", "tool_use_id", "id")
+                    if isinstance(rec.get(k), str) and str(rec.get(k)).strip()
+                ),
+                "",
+            )
+            rec_status = rec.get("status")
+            is_failed = (
+                (isinstance(rec_status, str) and rec_status.strip().upper() not in ("DONE", "OK", "SUCCESS", "COMPLETED"))
+                or (rec.get("exit_code") is not None and rec.get("exit_code") != 0)
+            )
+            raw_gen = rec.get("content")
+            gen_text = raw_gen if isinstance(raw_gen, str) else _extract_tool_result_text(raw_gen)
+            if res_id:
+                if res_id in pending_comm_by_id:
+                    short_tool, card_text = pending_comm_by_id.pop(res_id)
+                    if not is_failed and card_text and gen_text:
+                        for ref in _extract_comm_result_issue_keys(gen_text, tool_name=short_tool):
+                            sent_comm_cards[ref] = card_text
+                continue
+            if is_failed or unid_turn_ambiguous or len(unid_turn_comm_calls) != 1 or not gen_text:
+                continue
+            short_tool, card_text = unid_turn_comm_calls[0]
+            keys = _extract_comm_result_issue_keys(gen_text, tool_name=short_tool)
+            if keys:
+                unid_turn_comm_calls = []
+                if card_text:
+                    for ref in keys:
+                        sent_comm_cards[ref] = card_text
             continue
 
         if rtype == "SYSTEM_MESSAGE" and source == "SYSTEM":
+            unid_turn_comm_calls = []
+            unid_turn_ambiguous = False
             m_ab = AGENTBUS_ID_RE.search(content)
             if m_ab:
                 ok, body, recv_ts, _ = _verify_agentbus_comm_hub(
@@ -1598,6 +1764,8 @@ def _verify_agy_transcript(
             continue
 
         if rtype == "USER_INPUT" and source == "USER_EXPLICIT":
+            unid_turn_comm_calls = []
+            unid_turn_ambiguous = False
             unwrapped = strip_untrusted_markup(content)
             if not unwrapped:
                 continue
