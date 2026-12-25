@@ -9,8 +9,8 @@ SKILL = 本文件所在目录（`scripts/`、`references/` 均相对此目录）
 
 ## 范围
 
-**agents**：想用哪个模型、哪个执行者，一查就知道怎么调、现在能不能用。
-- 管：查现在什么能用、怎么调；批量调用的命令；拦没经你同意的高价调用（派子代理、命令行直接起的都算）；开长期会话时选哪个宿主、什么模型。
+**agents**：想用哪个模型、哪个执行者，一查就知道现在能不能用、能做什么、不能做什么、怎么调。
+- 管：查现在什么能用、能做什么、不能做什么、怎么调；批量调用的命令；拦没经你同意的高价调用（派子代理、命令行直接起的都算）；开长期会话时选哪个宿主、什么模型。
 - 不管：模型和宿主的状态（CPA、harness 运维出，它只转述）；这件事该不该派出去（delegation-nudge）；会话在目标机器上怎么启动（agentbus）。
 
 ## 1. 先查实时状态与入口
@@ -27,7 +27,7 @@ SKILL = 本文件所在目录（`scripts/`、`references/` 均相对此目录）
 
 ## 2. 两个客户端
 
-- **判定器优先**：分类、筛选、打分等成批判定优先用 `scripts/tool-call.py jev`（成本低、可出概率、可复现）。初版效果不够时不要直接改调大模型，先改问法、收紧选项边界或补齐必要输入；实测调优后精召仍不达标时再升级直接调 LLM API。
+- **判定工具（jev）**：`scripts/tool-call.py jev` 面向分类、筛选、打分等成批判定，按题输出概率、支持传图（`images`），输入为单字符串 `state` 与闭合题型（`noul`/`choice`/`score`）。
 - **统一 API 入口**：直接调 LLM API 的批量任务统一走 `scripts/llm-call.py`（`references/llm-call.md` 明示例外除外），不另写平行封装或临时请求循环。
 - `scripts/llm-call.py`：直接调 LLM API 的 JSONL 批量客户端，协议为 Chat 或 Messages，并发、重试、续跑，并在发请求前对照 `/tools-status/models` 校验下线、`not_allowed`、`ask_first` 与受控前缀/高价裸名（受控前缀在端点与缓存均不可达时 fail-closed 拦截）。用法见 `references/llm-call.md` 与 `--help`。
 - `scripts/tool-call.py`：调 CPA 工具网关 `/tool/<name>` 的 JSONL 批量客户端，工具为 jev、mineru、oxr、gemini，另可只读查询（其中 `gemini` 通过子进程委派给 `cpa-gemini`）。用法见 `references/tools.md` 与 `--help`。

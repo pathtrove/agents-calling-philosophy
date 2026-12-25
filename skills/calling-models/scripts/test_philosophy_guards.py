@@ -4031,7 +4031,7 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
 
     def test_scope_section_present_754(self):
         repo_root = HERE.parents[2]
-        expected_line = "**agents**：想用哪个模型、哪个执行者，一查就知道怎么调、现在能不能用。"
+        expected_line = "**agents**：想用哪个模型、哪个执行者，一查就知道现在能不能用、能做什么、不能做什么、怎么调。"
         for rel in ("skills/calling-models/SKILL.md", "README.md"):
             txt = (repo_root / rel).read_text(encoding="utf-8")
             self.assertIn("## 范围", txt, rel)
