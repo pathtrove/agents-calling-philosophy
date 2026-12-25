@@ -85,6 +85,11 @@ $AGENTS_DATA_ROOT/private/credentials.env
 | `agents-mcp.py` MCP 进程与 `SKILL.md` 元数据 | 冷生效 | 长会话需重载插件或重开会话。 |
 | `hooks/guard_expensive_subagent.py` | 热生效 | 每次 Claude Code `PreToolUse` 调用重新执行。 |
 
+## 发版与上架
+
+- 本仓库自带的市场索引文件（`.claude-plugin/marketplace.json` 与 `.agents/plugins/marketplace.json`）保留给外部用户按上文「安装」方式直接安装。
+- 在集中式插件市场（`pathtrove-plugins`）管理的环境中，版本按 40 位提交 SHA 统一钉选：**合入本仓 `main` 分支不再自动上架，更新集中式插件市场清单中的对应钉版条目才算正式上架**。
+
 ## 文档结构
 
 - Skill: `skills/calling-models/SKILL.md`
