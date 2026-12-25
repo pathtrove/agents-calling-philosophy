@@ -118,6 +118,8 @@ _VISION_BAN_RE = re.compile(r"(看不到图|不能看图|不支持看图|无视�
 _KNOWN_FAMILY_TOKENS = {"opus", "fable", "sonnet", "haiku", "luna", "astra", "sol"}
 _CLAUDE_NATIVE_FAMILIES = {"opus", "fable", "sonnet", "haiku"}
 _CLAUDE_NATIVE_RE = re.compile(r"^claude[-_\s]?(opus|fable|sonnet|haiku)\b", re.I)
+_CLAUDE_VENDOR_PREFIX_RE = re.compile(r"^claude[-_\s]+", re.I)
+_EFFORT_SUFFIX_RE = re.compile(r"[-_\s]+(?:low|medium|high|xhigh|max)$", re.I)
 _CLAUDE_NATIVE_NOTE = "Claude Code 原生子代理：opus/fable/sonnet 须先问文浩，haiku 免问直用"
 _STATUS_RANK = {"ok": 0, "unknown": 1, "degraded": 2, "down": 3}
 _DEFAULT_HOST_FALLBACKS = ("71", "wsl", "cc-docker", "docker3", "macmini", "cc-clean", "cc-docker2", "nku_3090", "nku_3090_g2a")
@@ -275,7 +277,7 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
         pattern = re.compile(
             r"(?:^|(?<=[\s，,]))(?<![a-z0-9_-])"
             + re.escape(t_low)
-            + r"(?:(?:\s*上的|\s*上|\s*里的|\s*里|\s+)|(?=[^\x00-\x7f])|(?=$))",
+            + r"(?:(?:\s*上的|\s*上|\s*里的|\s*里|\s*的|\s+)|(?=[^\x00-\x7f])|(?=$))",
             re.I | re.ASCII,
         )
         m = pattern.match(norm)
@@ -283,7 +285,7 @@ def extract_host_from_query(raw_query, host_aliases=None, harnesses_payload=None
             rest = norm[m.end():].strip()
             return normalize_host(tok, host_aliases), rest or "overview"
         m_mid = re.search(
-            r"(?:(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*(?:上的?|里的?)(?:\s*|$)"
+            r"(?:(?:^|\s|在)(?<![a-z0-9_-])" + re.escape(t_low) + r"\s*(?:上的?|里的?|的)(?:\s*|$)"
             r"|(?:^|\s)(?:on|in)\s+(?<![a-z0-9_-])" + re.escape(t_low) + r"(?=$|[\s?？。!！,，]))",
             norm,
             re.I | re.ASCII,
@@ -578,6 +580,79 @@ def _family_tokens(text):
     return {tok for tok in re.split(r"[/_\-\s.:]+", normalize(text)) if tok}
 
 
+def _strip_effort_suffix(text):
+    """Strip trailing effort suffix (e.g. -xhigh, -high) when a non-empty model base remains."""
+    norm = normalize(text)
+    if not norm:
+        return ""
+    stripped = _EFFORT_SUFFIX_RE.sub("", norm).strip(" -_")
+    return stripped if stripped else norm
+
+
+def _model_version_tokens(text):
+    """Split normalized model name on separators (including dots) into exact token tuple."""
+    norm = normalize(text)
+    if not norm:
+        return ()
+    return tuple(tok for tok in re.split(r"[\s_.\-]+", norm) if tok)
+
+
+def _build_harness_model_keys(m_entry):
+    """Build (exact_keys, version_token_tuples, family_tokens_set) for a harness model entry."""
+    mname = str(m_entry.get("model") or "").strip()
+    if not mname:
+        return set(), set(), set()
+    raw_candidates = [mname]
+    if "/" in mname:
+        raw_candidates.append(mname.rsplit("/", 1)[-1])
+    raw_candidates.extend(_iter_aliases(m_entry))
+    exact_keys = set()
+    token_keys = set()
+    for cand in raw_candidates:
+        cn = normalize(cand)
+        if not cn:
+            continue
+        exact_keys.add(cn)
+        exact_keys.add(_compact_key(cn))
+        tk = _model_version_tokens(cn)
+        if tk:
+            token_keys.add(tk)
+        # Allow claude-opus-5-6 to match shorthand opus-5.6 / opus-5-6 without cross-version false hits
+        if _CLAUDE_VENDOR_PREFIX_RE.match(cn):
+            no_vendor = _CLAUDE_VENDOR_PREFIX_RE.sub("", cn).strip()
+            nv_tk = _model_version_tokens(no_vendor)
+            if nv_tk:
+                token_keys.add(nv_tk)
+    return exact_keys, token_keys, _family_tokens(mname)
+
+
+def _match_harness_model_hit(m_entry, q_norm, q_comp=None):
+    """Return True when q_norm matches m_entry (exact, alias, effort-stripped, claude- shorthand, or family token)."""
+    if not q_norm:
+        return False
+    exact_keys, token_keys, fam_tokens = _build_harness_model_keys(m_entry)
+    if not exact_keys and not token_keys:
+        return False
+    if q_norm in exact_keys or (q_comp and q_comp in exact_keys):
+        return True
+    if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in fam_tokens:
+        return True
+    q_base = _strip_effort_suffix(q_norm)
+    q_candidates = [q_norm]
+    if q_base and q_base != q_norm:
+        q_candidates.append(q_base)
+        q_base_comp = _compact_key(q_base)
+        if q_base in exact_keys or (q_base_comp and q_base_comp in exact_keys):
+            return True
+        if q_base in _KNOWN_FAMILY_TOKENS and q_base in fam_tokens:
+            return True
+    for qc in q_candidates:
+        q_tk = _model_version_tokens(qc)
+        if q_tk and q_tk in token_keys:
+            return True
+    return False
+
+
 _HARNESS_ONLY_SUBSTR_SKIP = {"claude", "codex", "agy", "dsh", "grok", "gemini"}
 
 
@@ -667,20 +742,7 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
         for m in h.get("models") or []:
             if not isinstance(m, dict):
                 continue
-            mname = str(m.get("model") or "").strip()
-            if not mname:
-                continue
-            m_keys = {normalize(mname), _compact_key(mname)}
-            if "/" in mname:
-                short = mname.rsplit("/", 1)[-1]
-                m_keys.add(normalize(short))
-                m_keys.add(_compact_key(short))
-            for alias in _iter_aliases(m):
-                m_keys.add(normalize(alias))
-                m_keys.add(_compact_key(alias))
-            if q_norm in m_keys or (q_comp and q_comp in m_keys):
-                matched_models.append(m)
-            elif q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+            if _match_harness_model_hit(m, q_norm, q_comp):
                 matched_models.append(m)
         if matched_models:
             for m in matched_models:
@@ -689,9 +751,9 @@ def _match_harness_entries(query, harnesses_payload, target_host, host_aliases, 
 
         def_model = h.get("default_model")
         if isinstance(def_model, str) and def_model.strip():
-            dm_keys = {normalize(def_model), _compact_key(def_model)}
-            if q_norm in dm_keys or (q_comp and q_comp in dm_keys):
-                results.append((h, {"model": def_model, "use": "ask_first", "note": "未在 models 列表单列，默认须先问文浩"}, False))
+            dm_entry = {"model": def_model.strip(), "use": "ask_first", "note": "未在 models 列表单列，默认须先问文浩"}
+            if _match_harness_model_hit(dm_entry, q_norm, q_comp):
+                results.append((h, dm_entry, False))
     return results
 
 
@@ -752,25 +814,10 @@ def _harness_model_match_rank(h, m_entry, q_norm, q_comp, q_prefix=None, q_bare=
     mname = str(m_entry.get("model") or "").strip()
     if not mname:
         return None
-    m_keys = {normalize(mname), _compact_key(mname)}
-    if "/" in mname:
-        short = mname.rsplit("/", 1)[-1]
-        m_keys.add(normalize(short))
-        m_keys.add(_compact_key(short))
-    for alias in _iter_aliases(m_entry):
-        m_keys.add(normalize(alias))
-        m_keys.add(_compact_key(alias))
-    if q_norm in m_keys or (q_comp and q_comp in m_keys):
-        return 0
-    if q_norm in _KNOWN_FAMILY_TOKENS and q_norm in _family_tokens(mname):
+    if _match_harness_model_hit(m_entry, q_norm, q_comp):
         return 0
     if q_prefix and q_bare:
-        bare_hit = (
-            q_bare in m_keys
-            or (q_bare_comp and q_bare_comp in m_keys)
-            or (q_bare in _KNOWN_FAMILY_TOKENS and q_bare in _family_tokens(mname))
-        )
-        if bare_hit:
+        if _match_harness_model_hit(m_entry, q_bare, q_bare_comp):
             ch = _resolve_harness_model_channel(h, mname)
             ch_norm = normalize(ch) if ch else ""
             if (ch_norm and ch_norm == q_prefix) or normalize(mname).startswith(f"{q_prefix}/"):
@@ -1790,13 +1837,22 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
             ver_note = f"启动命令状态：{launch['verification']}（{ver_at}）" if ver_at else f"启动命令状态：{launch['verification']}"
         elif ver_at:
             ver_note = f"启动命令核过：{ver_at}"
-        if launch.get("command"):
-            cmd_line = f"  启动：`{launch['command']}`"
+        cmd_text = str(launch.get("command") or "")
+        remote_entry = launch.get("remote_entry")
+        remote_note = ""
+        if isinstance(remote_entry, dict) and "跨机：" not in cmd_text:
+            prefix = str(remote_entry.get("prefix") or "").strip()
+            if prefix:
+                remote_note = f"跨机：`{prefix}`"
+        if cmd_text:
+            cmd_line = f"  启动：`{cmd_text}`"
             if ver_note:
                 cmd_line += f" | {ver_note}"
             lines.append(cmd_line)
         elif ver_note:
             lines.append(f"  {ver_note}")
+        if remote_note:
+            lines.append(f"  {remote_note}")
         lims = launch.get("limitations") or []
         if lims:
             lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))

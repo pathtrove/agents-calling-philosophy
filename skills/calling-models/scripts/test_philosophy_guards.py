@@ -3914,5 +3914,119 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
                 os.environ.pop("CLAUDE_INSTANCE_NAME", None)
 
 
+
+    def test_harness_effort_suffix_chinese_de_and_remote_entry_866(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("agents_query_866_test", str(HERE / "agents-query.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        harnesses_payload = {
+            "generated_at": "2026-12-25T02:00:00Z",
+            "freshness_seconds": 3600,
+            "host_aliases": {"71": ["cascades"], "macmini": ["mac-mini"]},
+            "harnesses": [
+                {
+                    "id": "71/claude",
+                    "host": "71",
+                    "harness": "claude",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": "2026-12-25T01:59:00Z",
+                    "default_model": "opus",
+                    "models": [
+                        {"model": "claude-haiku-5-5", "use": "direct"},
+                        {"model": "claude-opus-5-6", "use": "ask_first"},
+                        {"model": "claude-sonnet-5-6", "use": "ask_first"},
+                        {"model": "claude-fable-5-2", "use": "ask_first"},
+                    ],
+                    "launch": {
+                        "command": "bash -lic 'claude --model haiku --effort low'；跨机：暂缺 ssh alias",
+                        "remote_entry": {"via": "ssh", "ssh_alias": None, "prefix": "ssh 71 <cmd>"},
+                        "verification": "verified",
+                        "verified_at": "2026-12-24",
+                    },
+                },
+                {
+                    "id": "macmini/claude",
+                    "host": "macmini",
+                    "harness": "claude",
+                    "installed": True,
+                    "status": "ok",
+                    "login_status": "logged_in",
+                    "checked_at": "2026-12-25T01:59:00Z",
+                    "default_model": "opus",
+                    "models": [
+                        {"model": "claude-haiku-5-5", "use": "direct"},
+                        {"model": "claude-opus-5-6", "use": "ask_first"},
+                    ],
+                    "launch": {
+                        "command": "zsh -lc 'claude --model haiku --effort low'",
+                        "remote_entry": {"via": "ssh", "ssh_alias": "macmini", "prefix": "ssh macmini <cmd>"},
+                        "verification": "verified",
+                        "verified_at": "2026-12-24",
+                    },
+                },
+            ],
+        }
+        models_payload = {"generated_at": "2026-12-25T02:00:00Z", "data": [], "retired": []}
+        now_ts = 1798164000.0  # 2026-12-25T02:00:00Z
+        meta = {"source": "live", "stale": False, "error": None}
+
+        # 1. Positive queries: effort suffix + Chinese 的 + claude- shorthand
+        for q, expected_id in (
+            ("71 的 opus-5.6-xhigh", "71/claude"),
+            ("71的opus-5.6-xhigh", "71/claude"),
+            ("71 的 opus", "71/claude"),
+            ("71 opus-5.6-xhigh", "71/claude"),
+            ("71 上的 opus-5-6-max", "71/claude"),
+            ("macmini 的 opus-5.6-high", "macmini/claude"),
+        ):
+            with self.subTest(query=q):
+                text, rc = mod._render_ask_with_payloads(
+                    q, None, models_payload, meta, harnesses_payload, meta, None, now_ts
+                )
+                self.assertEqual(rc, 0, msg=text)
+                self.assertIn(expected_id, text)
+                self.assertIn("claude-opus-5-6", text)
+                self.assertIn("--effort", text)
+
+        # 2. Negative cross-version query: opus-4.5-xhigh must NOT match claude-opus-5-6
+        text_neg, rc_neg = mod._render_ask_with_payloads(
+            "71 的 opus-4.5-xhigh", None, models_payload, meta, harnesses_payload, meta, None, now_ts
+        )
+        self.assertNotIn("claude-opus-5-6", text_neg)
+        self.assertNotEqual(rc_neg, 0)
+
+        # 2b. Effort suffix alone must not falsely match
+        self.assertFalse(mod._match_harness_model_hit({"model": "claude-opus-5-6"}, "xhigh", "xhigh"))
+
+        # 3. Cross-host lookup via _harness_model_match_rank / _match_harnesses_for_model
+        cross_hits = mod._match_harnesses_for_model(
+            "opus-5.6-xhigh",
+            harnesses_payload,
+            harnesses_payload["host_aliases"],
+            exclude_host="cc-docker",
+            active_only=True,
+            now_ts=now_ts,
+        )
+        cross_ids = {h["id"] for h, _, _ in cross_hits}
+        self.assertEqual(cross_ids, {"71/claude", "macmini/claude"})
+
+        # 4. remote_entry dedup: 71/claude already has 跨机： in command -> do not duplicate;
+        #    macmini/claude lacks 跨机： -> append remote_entry.prefix
+        text_71, _ = mod._render_ask_with_payloads(
+            "71 的 opus-5.6-xhigh", None, models_payload, meta, harnesses_payload, meta, None, now_ts
+        )
+        self.assertEqual(text_71.count("跨机："), 1, msg=text_71)
+        self.assertNotIn("ssh 71 <cmd>", text_71)
+
+        text_mm, _ = mod._render_ask_with_payloads(
+            "macmini 的 opus-5.6-high", None, models_payload, meta, harnesses_payload, meta, None, now_ts
+        )
+        self.assertEqual(text_mm.count("跨机："), 1, msg=text_mm)
+        self.assertIn("ssh macmini <cmd>", text_mm)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
