@@ -750,15 +750,15 @@ def _build_turns_from_events(
     now_ts=None,
     max_total_chars=MAX_JEV_STATE_CHARS,
 ):
-    """Build structured jev turns strictly following base's finalized windowing rules:
+    """Build structured jev turns from recent conversation events:
     1. Keep only events within 24h TTL and truncate to last verified human turn.
     2. Collapse consecutive assistant messages before each user reply to ONLY the last one
        (keeping its FULL text, never truncated per-message).
-    3. Start from the FIRST event within 24h that mentions target_model (not the last).
-    4. If that first mentioning event is a user turn, also include the immediately preceding
-       assistant turn (if any).
-    5. Cap serialized state at max_total_chars (default 24000 for 32k jev window), dropping
-       oldest turns from the front; if no remaining turn mentions target_model, deny.
+    3. Pass the full collapsed window to jev without literal model-name pre-filtering so
+       typos, shorthand, and colloquial references remain intact for semantic judgment.
+    4. Cap serialized state at max_total_chars (default 24000 for 32k jev window), dropping
+       oldest turns from the front; reject with state_exceeds_limit if the single last user
+       turn alone exceeds the budget.
     """
     if not events:
         return None, None, "no_recent_human_turn"
@@ -786,26 +786,8 @@ def _build_turns_from_events(
     # Collapse consecutive assistant turns before each user reply (keep last one FULL, never truncated)
     collapsed = _collapse_consecutive_assistant(window_events)
 
-    cands = model_approval_candidates(target_model, aliases=target_aliases)
-    if not cands:
-        return None, last_human_ev, "no_explicit_approval"
-
-    # Find FIRST event in 24h window that mentions target_model
-    first_mention = -1
-    for idx, ev in enumerate(collapsed):
-        if _text_matches_candidates(ev.get("text") or "", cands):
-            first_mention = idx
-            break
-    if first_mention < 0:
-        return None, last_human_ev, "no_explicit_approval"
-
-    start = first_mention
-    if collapsed[start].get("role") == "user" and start > 0 and collapsed[start - 1].get("role") == "assistant":
-        start -= 1
-    selected = collapsed[start:]
-
     turns = []
-    for ev in selected:
+    for ev in collapsed:
         role = "user" if ev.get("role") == "user" else "assistant"
         body = strip_untrusted_markup(ev.get("text") or "").strip()
         if body:
@@ -827,9 +809,6 @@ def _build_turns_from_events(
     if _state_len(turns) > max_total_chars:
         # Even the single last user turn exceeds budget -> cannot safely judge
         return None, last_human_ev, "state_exceeds_limit"
-
-    if not any(_text_matches_candidates(t["text"], cands) for t in turns):
-        return None, last_human_ev, "no_explicit_approval"
 
     return turns, last_human_ev, "ok"
 

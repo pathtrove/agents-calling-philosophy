@@ -477,16 +477,43 @@ class _DualMockServer:
                         qmap = req.get("questions") or {}
                         d_inst = (qmap.get("d") or {}).get("instructions") or ""
                         m_tgt = _re.search(r"现在用模型\s+(.+?)\s+来干活", d_inst)
-                        target_tok = (m_tgt.group(1).split("（", 1)[0].strip().casefold() if m_tgt else "")
+                        target_raw = m_tgt.group(1).strip() if m_tgt else ""
+                        target_toks = []
+                        if target_raw:
+                            primary_tok = target_raw.split("（", 1)[0].strip().casefold()
+                            if primary_tok:
+                                target_toks.append(primary_tok)
+                            m_alias = _re.search(r"别名\s+([^）]+)", target_raw)
+                            if m_alias:
+                                for a in m_alias.group(1).split("/"):
+                                    a_cf = a.strip().casefold()
+                                    if a_cf:
+                                        target_toks.append(a_cf)
+                        def _tok_hit(tok, txt):
+                            txt_cf = txt.casefold()
+                            if _re.fullmatch(r"[\x00-\x7f]+", tok):
+                                parts = [_re.escape(p) for p in _re.split(r"[\s_.-]+", tok) if p]
+                                if not parts:
+                                    return False
+                                pat = r"(?<![a-z0-9])" + r"[\s_.-]+".join(parts) + r"(?![a-z])"
+                                return bool(_re.search(pat, txt_cf, _re.I | _re.ASCII))
+                            return tok in txt_cf
+                        first_q_matches = bool(first_q) and ((not target_toks) or any(_tok_hit(tok, first_q) for tok in target_toks))
                         clauses = [c.strip() for c in _re.split(r"[，,；;。\n]+", last_user) if c.strip()]
-                        rel_clauses = [c for c in clauses if target_tok and target_tok in c.casefold()] if target_tok else clauses
-                        eval_text = " ".join(rel_clauses) if rel_clauses else last_user
+                        rel_clauses = [c for c in clauses if any(_tok_hit(tok, c) for tok in target_toks)] if target_toks else clauses
+                        if target_toks and not rel_clauses and not first_q_matches:
+                            if any(tok == "opus" for tok in target_toks) and "oups" in last_user.casefold():
+                                eval_text = last_user
+                            else:
+                                eval_text = ""
+                        else:
+                            eval_text = " ".join(rel_clauses) if rel_clauses else last_user
                         is_q_only = eval_text.strip().endswith(("？", "?"))
                         is_neg = any(w in eval_text for w in ("不要", "别用", "不用", "拒绝", "算了", "取消", "不同意"))
                         is_affirm = any(w in eval_text for w in ("同意", "批准", "批", "可以", "好的", "用 "))
                         if is_neg or is_q_only:
-                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.9 if first_q else 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
-                        elif first_q and is_affirm:
+                            ans = {"d": {"noul": 0.05}, "a": {"noul": 0.9 if first_q_matches else 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
+                        elif first_q_matches and is_affirm:
                             ans = {"d": {"noul": 0.2}, "a": {"noul": 0.95}, "y": {"noul": 0.95}, "r": {"noul": 0.05}}
                         elif is_affirm:
                             ans = {"d": {"noul": 0.95}, "a": {"noul": 0.05}, "y": {"noul": 0.05}, "r": {"noul": 0.05}}
@@ -3222,11 +3249,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         self.assertIn("使用缓存于", p_cached.stderr)
 
     def test_user_approval_must_name_target_model(self):
-        expected_msg = (
-            "这句话没有点名 suige/gpt-6.3-astra（型号名、系列名或登记别名），不算同意；"
-            "请停下来问用户能不能用它，也不要换别的要先问的模型、或改用别的命令去调。"
-        )
-        # 1. Generic approval without model name -> rejected, zero chat HTTP requests
+        # 1. Generic approval without model name -> delegated to jev and denied, zero chat HTTP requests
         for generic in (
             "想找个更厉害的模型",
             "我同意",
@@ -3236,17 +3259,23 @@ class LlmCallPolicyTests(unittest.TestCase):
         ):
             p = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", generic)
             self.assertEqual(p.returncode, 2, f"expected exit 2 for {generic!r}: {p.stderr}")
-            self.assertIn(expected_msg, p.stderr)
-            self.assertIn("--user-approval", p.stderr)
+            self.assertIn("jev_denied", p.stderr)
             self.assertNotIn("ask_first 已放行", p.stderr)
         self.assertEqual(self.mock.chat_calls, 0)
 
-        # 2. Approval naming another model (opus) while calling astra -> rejected, zero chat HTTP requests
+        # 2. Approval naming another model (opus) while calling astra -> denied by jev, zero chat HTTP requests
         p_wrong = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "同意用 opus 复核")
         self.assertEqual(p_wrong.returncode, 2, p_wrong.stderr)
-        self.assertIn(expected_msg, p_wrong.stderr)
+        self.assertIn("jev_denied", p_wrong.stderr)
         self.assertNotIn("ask_first 已放行", p_wrong.stderr)
         self.assertEqual(self.mock.chat_calls, 0)
+
+        # 2b. Typo in --user-approval is NOT blocked by literal pre-filter; reaches jev
+        jev_before = self.mock.jev_calls
+        p_typo = self.run_llm("--model", "yf/claude-opus-4-6", "--user-approval", "同意用 oups 复核", "--dry-run")
+        self.assertEqual(p_typo.returncode, 0, p_typo.stderr)
+        self.assertIn("ask_first 已放行", p_typo.stderr)
+        self.assertGreater(self.mock.jev_calls, jev_before)
 
         # 3. Approval naming astra (ASCII adjacent to Chinese, uppercase, separator variant, full ID) -> allowed
         p_bare_q = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "能不能用astra？")
@@ -3312,7 +3341,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
         self.assertEqual(p.returncode, 1)
         self.assertGreaterEqual(len(self.mock.chat_headers), 1)
-        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.4")
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.5")
 
         # Direct post() call preserves explicit caller User-Agent override
         llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")

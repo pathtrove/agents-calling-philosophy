@@ -1,6 +1,6 @@
 {
   "name": "agents",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "Live CPA and harness status lookup and portable clients for LLM APIs and gateway tools.",
   "author": {
     "name": "DearCaat"
