@@ -1,6 +1,6 @@
 {
   "name": "agents",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "homepage": "https://github.com/DearCaat/agents-calling-philosophy",
   "repository": "https://github.com/DearCaat/agents-calling-philosophy",
   "description": "Live CPA and harness status lookup and portable clients for LLM APIs and gateway tools.",
