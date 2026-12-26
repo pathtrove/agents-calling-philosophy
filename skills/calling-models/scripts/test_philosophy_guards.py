@@ -3569,7 +3569,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
         self.assertEqual(p.returncode, 1)
         self.assertGreaterEqual(len(self.mock.chat_headers), 1)
-        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.7")
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.8")
 
         # Direct post() call preserves explicit caller User-Agent override
         llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")
