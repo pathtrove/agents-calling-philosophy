@@ -3169,10 +3169,133 @@ class DualEndpointQueryTests(unittest.TestCase):
             self.assertEqual(p_no.returncode, 0, f"{q}: {p_no.stderr}")
             self.assertNotIn("示例（", p_no.stdout, f"{q} unexpectedly emitted example:\n{p_no.stdout}")
 
+
+
+_PG_FAKE_COMM = r'''import json, os, re, sys, urllib.request
+from datetime import datetime, timezone
+
+if sys.argv[1:2] != ["consent"]:
+    sys.exit(2)
+
+req = json.load(sys.stdin)
+base = os.environ.get("AGENTS_CPA_BASE_URL", "").rstrip("/")
+model = str(req.get("model") or "")
+names = [str(n) for n in (req.get("names") or []) if isinstance(n, str)]
+label = model.rsplit("/", 1)[-1]
+for fam in ("opus", "sonnet", "fable", "astra", "luna", "neon", "carbon", "helium", "grok", "kimi", "glm", "argon", "pro"):
+    if fam in label.casefold():
+        label = fam
+        break
+_generic = {"yf", "wb", "suige", "fh", "zzz", "auto-interactive", "auto-batch", "boyue", "pj-lab", "pjlab", "auto-free", "ag", "claude", "gpt", "gemini", "flash", "ultra", "auto", "web", "gemini web", "gemini-web", "网页 gemini"}
+extra = [n.strip() for n in names if n.strip() and n.strip().casefold() not in _generic and label.casefold() not in n.casefold()][:3]
+m_label = f"{label}（别名 {' / '.join(extra)}）" if extra else label
+
+def _clean(t):
+    t = str(t or "")
+    for tag in ("pasted_content", "system-reminder", "CONTEXT_SUMMARY", "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE"):
+        t = re.sub(rf"<{tag}\b[^>]*>.*?(?:</{tag}(?:\s+[^>]*)?>|$)", "", t, flags=re.S | re.I)
+    t = re.sub(r"<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>", lambda m: m.group(1), t, flags=re.S | re.I)
+    return t.strip()
+
+def _ask_jev(turns):
+    qs = {
+        "d": {"type": "noul", "instructions": f"用户有没有用自己的话要求、同意或安排现在用模型 {m_label} 来干活？"},
+        "a": {"type": "noul", "instructions": f"助手有没有向用户提议或请示：接下来用模型 {m_label} 干活？"},
+        "y": {"type": "noul", "instructions": f"对助手提出的「用模型 {m_label}」，用户最后的答复是不是接受？"},
+        "r": {"type": "noul", "instructions": f"用户先前同意过用模型 {m_label}。同意已经用完或收回了吗？"},
+    }
+    state = json.dumps([{"说话人": "用户" if t["role"] == "user" else "助手", "内容": t["text"]} for t in turns], ensure_ascii=False)
+    body = json.dumps({"model": "d3-ultra", "state": state, "questions": qs}, ensure_ascii=False).encode("utf-8")
+    r = urllib.request.Request(base + "/tool/jev/systemone", data=body, headers={"Content-Type": "application/json", "Authorization": "Bearer test"}, method="POST")
+    with urllib.request.urlopen(r, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    ans = data.get("answers") or {}
+    scores = {k: float((ans.get(k) or {}).get("noul", 0.0)) for k in ("d", "a", "y", "r")}
+    said = max(scores["d"], min(scores["a"], scores["y"]))
+    if said >= 0.6 and scores["r"] < 0.6:
+        return "yes", "他安排过，或答应过", scores
+    if said >= 0.1:
+        return "unsure", "他的话说得不明确", scores
+    return "no", "没看到他同意用它", scores
+
+tp = str(req.get("transcript") or "")
+quote = str(req.get("quote") or "")
+now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+if not tp and not req.get("session"):
+    q = _clean(quote)
+    m = re.match(r"^(?:问\s*[:：]\s*(.+?)\s*(?:\n+|\s+)答\s*[:：]\s*(.+)|(.+?)\s*(?:→|->|=>)\s*(.+)|([^\n]+[?？])\s*(?:答\s*[:：]\s*|\n+\s*)(.+))$", q, re.S)
+    if m:
+        qs_ = [g for g in (m.group(1), m.group(3), m.group(5)) if g]
+        as_ = [g for g in (m.group(2), m.group(4), m.group(6)) if g]
+        turns = [{"role": "assistant", "text": qs_[0].strip()}, {"role": "user", "text": as_[0].strip()}]
+    else:
+        turns = [{"role": "user", "text": q}]
+    v, why, scores = _ask_jev(turns)
+    print(json.dumps({"consent": "unsure", "why": "没有会话记录，核不了这句是不是他说的", "quote": q[:200], "source": "quote", "quote_reads_as": v, "scores": scores, "ask": f"要用 {model}，可以吗？"}, ensure_ascii=False), flush=True)
+    sys.exit(0)
+
+if not tp or not os.path.isfile(tp):
+    print(json.dumps({"consent": "unsure", "why": "没查成：找不到会话记录", "ask": f"要用 {model}，可以吗？"}, ensure_ascii=False), flush=True)
+    sys.exit(0)
+
+turns = []
+last_ts = now_iso
+with open(tp, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("isSidechain"):
+            continue
+        kind = rec.get("type")
+        msg = rec.get("message") or {}
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        elif isinstance(content, str):
+            text = content
+        else:
+            text = ""
+        text = _clean(text)
+        if kind == "assistant" and text:
+            turns.append({"role": "assistant", "text": text})
+        elif kind == "user" and text and not rec.get("isMeta") and not rec.get("isCompactSummary"):
+            origin = rec.get("origin")
+            if isinstance(origin, dict) and origin.get("kind") == "human":
+                turns.append({"role": "user", "text": text})
+                last_ts = str(rec.get("timestamp") or now_iso)
+while turns and turns[-1]["role"] != "user":
+    turns.pop()
+if not turns:
+    print(json.dumps({"consent": "no", "why": "24 小时内没有他的话", "ask": f"要用 {model}，可以吗？"}, ensure_ascii=False), flush=True)
+    sys.exit(0)
+v, why, scores = _ask_jev(turns)
+out = {"consent": v, "why": why, "quote": turns[-1]["text"][:200], "at": last_ts, "source": "typed", "scores": scores}
+if v != "yes":
+    out["ask"] = f"要用 {model}，可以吗？"
+print(json.dumps(out, ensure_ascii=False), flush=True)
+'''
+
+
+def _pg_install_fake_comm(home_dir):
+    pkg = Path(home_dir) / ".claude" / "plugins" / "cache" / "test-market" / "comm" / "0.5.54" / "comm"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "verify_approval.py").write_text(_PG_FAKE_COMM, encoding="utf-8")
+    (pkg / "consent.py").write_text("# stub\n", encoding="utf-8")
+
+
 class LlmCallPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.mock = _DualMockServer()
+        self.home_dir = Path(self.tmp.name) / "home"
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        _pg_install_fake_comm(self.home_dir)
         self.cache_dir = Path(self.tmp.name) / "cache"
         self.in_file = Path(self.tmp.name) / "in.jsonl"
         self.out_file = Path(self.tmp.name) / "out.jsonl"
@@ -3186,6 +3309,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         env = dict(os.environ)
         for k in ("AGENTS_LOCAL_ROOT", "AGENTS_LOCAL_DIR"):
             env.pop(k, None)
+        env["HOME"] = str(self.home_dir)
         env["AGENTS_CPA_BASE_URL"] = cpa_base if cpa_base is not None else self.mock.base_url
         env["AGENTS_CACHE_DIR"] = str(self.cache_dir)
         env["OPENAI_LOCAL_8317_TOKEN"] = "test-placeholder-token"
@@ -3363,14 +3487,14 @@ class LlmCallPolicyTests(unittest.TestCase):
         ):
             p = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", generic)
             self.assertEqual(p.returncode, 2, f"expected exit 2 for {generic!r}: {p.stderr}")
-            self.assertIn("jev_denied", p.stderr)
+            self.assertIn("未能确认用户明确同意使用", p.stderr)
             self.assertNotIn("ask_first 已放行", p.stderr)
         self.assertEqual(self.mock.chat_calls, 0)
 
         # 2. Approval naming another model (opus) while calling astra -> denied by jev, zero chat HTTP requests
         p_wrong = self.run_llm("--model", "suige/gpt-6.3-astra", "--user-approval", "同意用 opus 复核")
         self.assertEqual(p_wrong.returncode, 2, p_wrong.stderr)
-        self.assertIn("jev_denied", p_wrong.stderr)
+        self.assertIn("未能确认用户明确同意使用", p_wrong.stderr)
         self.assertNotIn("ask_first 已放行", p_wrong.stderr)
         self.assertEqual(self.mock.chat_calls, 0)
 
@@ -3445,7 +3569,7 @@ class LlmCallPolicyTests(unittest.TestCase):
         p = self.run_llm("--model", "demo/gpt-6-luna", "--attempts", "1", "--no-stream")
         self.assertEqual(p.returncode, 1)
         self.assertGreaterEqual(len(self.mock.chat_headers), 1)
-        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.7")
+        self.assertEqual(self.mock.chat_headers[-1].get("user-agent"), "agents-llm-call/0.4.8")
 
         # Direct post() call preserves explicit caller User-Agent override
         llm_mod = _load("llm_call_ua_test", HERE / "llm-call.py")
@@ -3652,6 +3776,7 @@ class GuardExpensiveSubagentHookTests(unittest.TestCase):
         self.home_dir = Path(self.tmp.name) / "home"
         self.data_dir = Path(self.tmp.name) / "data"
         self.home_dir.mkdir(parents=True, exist_ok=True)
+        _pg_install_fake_comm(self.home_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):

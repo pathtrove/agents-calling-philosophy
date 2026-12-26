@@ -163,6 +163,7 @@ def _slow_main(data, harness, cmd, default_host):
     import threading
     import time
 
+    hook_deadline = time.monotonic() + 16.0
     MAX_SCRIPT_BYTES = 307200
     SCRIPT_READ_TIMEOUT_SEC = 0.5
     MAX_DEPTH = 12
@@ -2998,6 +2999,15 @@ def _slow_main(data, harness, cmd, default_host):
             transcript_path = tp.strip()
 
     for f in findings:
+        remaining = hook_deadline - time.monotonic()
+        if remaining < 2.0:
+            reason = (
+                f"已拦截：命令将调用须先征得用户同意的 CLI/模型（{f['program']} / {f['model']}，"
+                f"目标机 {f['host']}；核验结果：hook_timeout（审批核验耗时接近上限））。"
+                "请立即停下并向用户说明原因、询问是否同意使用该模型；"
+                "不要擅自换别的须批准模型，也不要改用其他命令、脚本或通道绕过。"
+            )
+            return _emit_deny(harness, reason)
         try:
             res = verify_transcript_approval(
                 transcript_path,
@@ -3005,6 +3015,9 @@ def _slow_main(data, harness, cmd, default_host):
                 harness=harness,
                 target_aliases=f["aliases"],
                 conversation_id=agy_conv_id,
+                machine=f.get("host", ""),
+                purpose="调用高价/需确认模型",
+                timeout_s=min(8.0, remaining),
             )
         except Exception:
             reason = (

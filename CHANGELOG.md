@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.4.8 (2026-12-26)
+
+### 主要变更
+
+- **审批核验委托至 `comm` 插件（`_approval_guard.py`、`guard_expensive_subagent.py`、`guard_cli_command.py`）**：
+  - 移除本地重复的转录解析、`jev` HTTP 判定、会话总线 SQLite 查询与签名校验实现，改为 fail-closed 委托调用 `comm` 插件的 `verify_approval.py consent`（自动按同级目录、`installed_plugins.json`、缓存版本及插件目录顺序发现），显著精简 `_approval_guard.py`。
+  - 独立原话（无会话记录）仅在 `comm` 不可用时保留单句离线兜底（`同意用 <model>`）；`has_recent_expensive_denial` 跳过 `isSidechain` 记录、收紧普通 `tool_result` 的零子进程 fast-path，在切片时保留原文件名与 `sessionId` 并核对 `approved_at` 是否晚于拦截时间。
+  - hook 调用方与 `llm-call.py` 向 `consent` 传入 `purpose`、`machine`、`aliases` 与 `conversation_id` 上下文。
+- **Hook 超时与多模型预算（`hooks.json`、`hooks/hooks.json`、`guard_cli_command.py`）**：
+  - 将 `PreToolUse` hook 超时从 `15s` 调整为 `20s`，并在 `guard_cli_command.py` 多模型核验循环中维护 `16s` 总预算，剩余时间不足 `2s` 时按 `hook_timeout` fail-closed 拦截。
+- **独立原话核验与审计标记（`_approval_guard.py`、`llm-call.py`）**：
+  - 独立 `--user-approval` 原话校验改为读取 `comm` `consent` 返回的 `quote_reads_as`（`yes`/`no`/`unsure`）；`llm-call.py` 在 stderr 标注未核对会话记录，审计日志中对 `quote*` 来源写入 `unverified_quote: true`。
+
+### 升级说明
+
+- **前置依赖**：审批核验要求安装支持 `consent` 子命令的 `comm >= 0.5.54`；若 `comm` 缺失或版本过旧，受控高价模型调用将 fail-closed 拦截并提示升级。
+- 可直接从 `0.4.7` 升级至 `0.4.8`（升级或回滚时请保留本地凭据目录 `credentials`）；回滚目标版本为 `v0.4.7`。
+
 ## v0.4.7 (2026-12-26)
 
 ### 主要变更

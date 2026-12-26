@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse gate: deny unapproved high-cost native subagents.
 
-Delegates jev-backed approval verification, provenance checks, TTL, subagent parent
-lookup, comm-hub node.db verification, and sanitized audit logging to
-skills/calling-models/scripts/_approval_guard.py.
+Delegates consent verification (via comm verify_approval.py consent) and
+sanitized audit logging to skills/calling-models/scripts/_approval_guard.py.
 
 Fail-open on malformed stdin / non-target tools.
 Fail-closed once a call is confirmed to target an expensive (ask_first) model and the
@@ -97,6 +96,7 @@ def main():
             transcript_path,
             model,
             harness="claude",
+            purpose="派高价子代理",
         )
     except Exception:
         return _deny_model(model, "verify_error")
