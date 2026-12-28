@@ -2549,6 +2549,28 @@ class Commit5ClosingFixesTests(unittest.TestCase):
                 denied, r = self._run_cli(cmd)
                 self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
 
+    def test_model_verify_starts_codex_itself(self):
+        script = "./mv2 local-fp --codex-bin /opt/codex --models gpt-6.1-sol --shots 6"
+        encoded = base64.b64encode(script.encode()).decode()
+        for cmd in (
+            script,
+            "/tmp/model-verify-123 local-fp -models=gpt-6-luna,gpt-6.1-sol",
+            f"ssh cc-docker 'echo {encoded} | base64 -d | bash'",
+            "./model-verify probe --channel fh --model gpt-6.1-sol --gateway-url http://127.0.0.1:8317",
+        ):
+            with self.subTest(deny=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
+        for cmd in (
+            "./model-verify local-fp --help",
+            "./model-verify probe --model gpt-6.1-sol --text 1,2,3",
+            "grep local-fp --models gpt-6.1-sol notes.md",
+            "echo local-fp --models gpt-6.1-sol",
+        ):
+            with self.subTest(allow=cmd):
+                denied, r = self._run_cli(cmd)
+                self.assertFalse(denied, f"unexpected deny for {cmd}: {r}")
+
     def test_codex_suige_luna_offline_consistency(self):
         (self.codex_home / "suige-luna-max.config.toml").write_text(
             'model = "suige/gpt-6-luna"\n', encoding="utf-8"

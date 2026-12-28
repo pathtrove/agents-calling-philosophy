@@ -322,6 +322,27 @@ def _slow_main(data, harness, cmd, default_host):
         r"(?:^|[;\n&|])\s*for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;\n]+?)\s*(?:;|\n)\s*do(?:\s|;|\n|$)",
     )
 
+    def _model_verify_models(args):
+        """Models a model-verify call asks codex for, or None when it is not such a call.
+
+        Told apart by its subcommand, not its file name: the binary is copied under many names.
+        """
+        if not args or args[0] not in ("local-fp", "probe"):
+            return None
+        flags = {}
+        for i, a in enumerate(args[1:], 1):
+            if a.startswith("-"):
+                name, eq, val = a.lstrip("-").partition("=")
+                flags[name] = val if eq else "".join(args[i + 1 : i + 2])
+        if "h" in flags or "help" in flags:
+            return None
+        if args[0] == "local-fp":
+            models = flags.get("models") or "gpt-6.3-astra,gpt-6-luna"  # its own default
+            return [m.strip() for m in models.split(",") if m.strip()]
+        if not flags.get("gateway-url") or not flags.get("model"):
+            return None
+        return ["/".join(filter(None, (flags.get("channel"), flags["model"])))]
+
     # Zero-network offline local host tokens (used ONLY for is_local check during static parsing)
     def _cheap_local_host_tokens():
         toks = set()
@@ -2324,6 +2345,24 @@ def _slow_main(data, harness, cmd, default_host):
                             "program": "llm-call.py",
                             "args": args,
                             "env_vars": env_vars,
+                            "raw_host": target_host,
+                            "in_script_file": in_script_file,
+                            "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
+                        })
+                    pipe_payloads = []
+                    pipe_from_literal = False
+                    continue
+
+                # model-verify starts codex itself, once per model
+                tested_models = _model_verify_models(args) if base not in NON_EXEC_CMDS else None
+                if tested_models is not None:
+                    for m in tested_models:
+                        invocations.append({
+                            "kind": "cli",
+                            "program": "codex",
+                            "args": ["exec", "-m", m],
+                            "env_vars": env_vars,
+                            "codex_home": env_vars.get("CODEX_HOME") or svars.get("CODEX_HOME"),
                             "raw_host": target_host,
                             "in_script_file": in_script_file,
                             "xargs_placeholders": set(xargs_placeholders) if xargs_placeholders else None,
