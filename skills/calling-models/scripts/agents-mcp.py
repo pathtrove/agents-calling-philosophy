@@ -78,7 +78,7 @@ def dispatch(method, params):
         return {"result": {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "agents", "version": "0.4.8"},
+            "serverInfo": {"name": "agents", "version": "0.4.9"},
         }}
     if method == "tools/list":
         return {"result": {"tools": [TOOL]}}
