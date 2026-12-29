@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.9 (2026-12-29)
+
+### 主要变更
+
+- **拦截 `model-verify` 启动的模型（`guard_cli_command.py`）**：`model-verify local-fp` 和 `model-verify probe --gateway-url` 会自己启动 codex，以前不问就放行。现在要测哪些模型，就按直接用 codex 调这些模型来判；不带路径或改了文件名的也认得。
+- **放宽审批核验时限（`_approval_guard.py`、`guard_cli_command.py`、`hooks.json`、`hooks/hooks.json`）**：单次核验从 `8s` 调整为 `15s`，一条命令的总预算从 `16s` 调整为 `34s`，hook 超时从 `20s` 调整为 `40s`。跨洋链路慢时，已同意的调用不再因超时被拦。核不出来仍然拦下。
+
+### 升级说明
+
+- 可直接从 `0.4.8` 升级至 `0.4.9`（升级或回滚时请保留本地凭据目录 `credentials`）；回滚目标版本为 `v0.4.8`。
+
 ## v0.4.8 (2026-12-26)
 
 ### 主要变更
