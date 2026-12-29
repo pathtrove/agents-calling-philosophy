@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.4.10 (2026-12-29)
+
+### 变更
+- `agents-query` / `agents_ask`：查询结果不再截短备注（展示完整说明），并将网页 Gemini 解析归类为工具（#30）。
+- `tool-call.py jev`：放开本地对对象 `state` 与 `span` 题型的拦截，透传 `roles`/`assets`/`videos`/`pdfs`/`documents` 等扩展顶层字段，并保留后端返回的 `spans`/`thresholds` 等扩展字段（#31）。
+- `routes.py`：当 `PLUGIN_DATA` / `AGENTS_DATA_ROOT` 非空但 `<data_root>/private/credentials.env` 缺失、且 `~/.config/agents/credentials.env` 存在时回退后者（#31）。
+- 文档：更新 `references/tools.md` 与 `vela` 退役提示以区分 `d3-ultra` 与 `mobius-1`（#31）。
+
+### 升级与回滚
+- 可直接从 `0.4.9` 升级至 `0.4.10`（升级或回滚时请保留本地凭据目录 `credentials`）；回滚目标版本为 `v0.4.9`。
+
 ## v0.4.9 (2026-12-29)
 
 ### 主要变更
