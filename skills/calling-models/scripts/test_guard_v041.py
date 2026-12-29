@@ -984,14 +984,14 @@ class GuardCliCommandTests(unittest.TestCase):
         self.assertTrue(any("Bash" in m and "wsl-bridge" in m for m in matchers))
         for e in ch["hooks"]["PreToolUse"]:
             self.assertEqual(e["hooks"][0].get("onFailure"), "continue")
-            self.assertEqual(e["hooks"][0].get("timeout"), 20)
+            self.assertEqual(e["hooks"][0].get("timeout"), 40)
 
         ah = json.loads(AGY_HOOKS_JSON.read_text(encoding="utf-8"))
         agy_entry = ah["agents"]["PreToolUse"][0]
         agy_m = agy_entry["matcher"]
         self.assertIn("run_command", agy_m)
         self.assertIn("call_mcp_tool", agy_m)
-        self.assertEqual(agy_entry["hooks"][0].get("timeout"), 20)
+        self.assertEqual(agy_entry["hooks"][0].get("timeout"), 40)
         self.assertNotIn("invoke_subagent", agy_m)
 
     def test_non_invoking_mentions_and_subcommands_allowed(self):
@@ -1144,7 +1144,8 @@ class GuardCliCommandTests(unittest.TestCase):
         for req in reqs:
             self.assertEqual(req["purpose"], "调用高价/需确认模型")
             self.assertEqual(req["machine"], "workstation")
-            self.assertLessEqual(req["timeout_s"], 8.0)
+            self.assertGreater(req["timeout_s"], 8.0)
+            self.assertLessEqual(req["timeout_s"], 15.0)
 
     def test_resilience_and_fail_closed_missing_transcript(self):
         # Malformed JSON / empty stdin -> fail open
