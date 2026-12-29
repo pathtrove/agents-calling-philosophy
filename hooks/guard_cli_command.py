@@ -163,7 +163,8 @@ def _slow_main(data, harness, cmd, default_host):
     import threading
     import time
 
-    hook_deadline = time.monotonic() + 16.0
+    # Must end before the 40 s hook timeout: a hook that times out lets the command through.
+    hook_deadline = time.monotonic() + 34.0
     MAX_SCRIPT_BYTES = 307200
     SCRIPT_READ_TIMEOUT_SEC = 0.5
     MAX_DEPTH = 12
@@ -3056,7 +3057,7 @@ def _slow_main(data, harness, cmd, default_host):
                 conversation_id=agy_conv_id,
                 machine=f.get("host", ""),
                 purpose="调用高价/需确认模型",
-                timeout_s=min(8.0, remaining),
+                timeout_s=min(15.0, remaining),
             )
         except Exception:
             reason = (
