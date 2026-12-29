@@ -787,6 +787,35 @@ class DualEndpointQueryTests(unittest.TestCase):
         self.assertEqual(p_amb.returncode, 1)
         self.assertEqual(json.loads(p_amb.stdout)["status"], "ambiguous")
 
+    def test_notes_and_limitations_are_shown_in_full(self):
+        """Restrictions sit at the end of a note, so shortening it hides them."""
+        payload = _sample_models_payload()
+        tail = "只收字符串 state，不接 span 题型"
+        for m in payload["data"]:
+            if m["id"] == "d3-ultra":
+                m["note"] = "判定模型。" + "说明" * 60 + tail
+        self.mock.models_payload = payload
+        harnesses = _sample_harnesses_payload()
+        limits = ["限制一", "限制二", "限制三", "很长的限制" * 15 + "结尾"]
+        for h in harnesses["harnesses"]:
+            if h["id"] == "wsl/codex":
+                h["launch"]["limitations"] = limits
+        self.mock.harnesses_payload = harnesses
+
+        p_tool = self.run_cli("ask", "--", "d3-ultra")
+        self.assertEqual(p_tool.returncode, 0, p_tool.stderr)
+        self.assertIn(tail, p_tool.stdout)
+        p_host = self.run_cli("ask", "--host", "wsl", "--", "codex")
+        self.assertEqual(p_host.returncode, 0, p_host.stderr)
+        self.assertIn("; ".join(limits), p_host.stdout)
+
+    def test_web_gemini_resolves_as_a_tool(self):
+        for name, tool in (("gemini4-carbon", True), ("oxr", True), ("demo/gpt-6-luna", False)):
+            p = self.run_cli("resolve", "--json", "--", name)
+            d = json.loads(p.stdout)
+            self.assertEqual((d["kind"], d["api_id"]), ("tool", "tool") if tool else ("model", "cpa"), name)
+            self.assertTrue(d["base_url"].endswith("/tool" if tool else "/v1"), name)
+
     def test_retired_short_name_does_not_hijack_active_model(self):
         payload = _sample_models_payload()
         payload["retired"].append({

@@ -143,11 +143,9 @@ def _compact_key(value):
     return re.sub(r"[\s_-]+", "", normalize(value))
 
 
-def _short_note(text, limit=96):
-    s = re.sub(r"\s+", " ", str(text or "")).strip()
-    if len(s) <= limit:
-        return s
-    return s[: limit - 1] + "…"
+def _one_line(text):
+    """Collapse whitespace. Never shorten: notes end with the restrictions a caller must see."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
 def _is_gateway_query(raw_query):
@@ -1280,7 +1278,7 @@ def _format_limits(model_entry, perf_entry=None):
     else:
         val = "没核到"
     if note_raw:
-        return f"上限 {val}({_short_note(note_raw, 24)})"
+        return f"上限 {val}({_one_line(note_raw)})"
     return f"上限 {val}"
 
 
@@ -1765,9 +1763,9 @@ def _format_model_line(entry):
     if conc is not None:
         bits.append(f"建议并发={conc}")
     if entry.get("note"):
-        bits.append(f"备注: {_short_note(entry['note'], 90)}")
+        bits.append(f"备注: {_one_line(entry['note'])}")
     if entry.get("detail") and st in ("degraded", "down"):
-        bits.append(f"详情: {_short_note(entry['detail'], 60)}")
+        bits.append(f"详情: {_one_line(entry['detail'])}")
     return " | ".join(bits)
 
 
@@ -1793,11 +1791,11 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
     if h.get("recover_at") and eff_st in ("degraded", "down"):
         lines.append(f"  预计恢复：{h['recover_at']}")
     if h.get("model_windows") is not None:
-        lines.append("  窗口：" + _short_note(json.dumps(h["model_windows"], ensure_ascii=False), 100))
+        lines.append("  窗口：" + json.dumps(h["model_windows"], ensure_ascii=False))
 
     if matched_model is not None:
         use = _harness_model_use(matched_model)
-        note = f"（{_short_note(matched_model['note'], 70)}）" if matched_model.get("note") else ""
+        note = f"（{_one_line(matched_model['note'])}）" if matched_model.get("note") else ""
         lines.append(f"  模型：{matched_model.get('model')} [{_USE_LABELS[use]}]{note}")
         if perf_index:
             perf_entry, model_for_limits = _lookup_harness_model_perf_and_limits(
@@ -1855,7 +1853,7 @@ def _format_harness_block(h, matched_model, harnesses_payload, routes_mod, now_t
             lines.append(f"  {remote_note}")
         lims = launch.get("limitations") or []
         if lims:
-            lines.append("  限制：" + "; ".join(_short_note(x, 60) for x in lims[:3]))
+            lines.append("  限制：" + "; ".join(_one_line(x) for x in lims))
     return lines
 
 
@@ -2650,7 +2648,7 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
         candidates.append(h_cand)
 
     for m in model_hits:
-        kind = str(m.get("entry_kind") or m.get("type") or "model")
+        is_tool = str(m.get("entry_kind") or m.get("type") or "").strip().casefold() in ("tool", "tool_gemini_web")
         st = str(m.get("status") or "unknown").strip().casefold()
         use = _model_use(m)
         if use == "not_allowed":
@@ -2668,14 +2666,14 @@ def resolve_target(name, *, host=None, base_url=None, cache_dir=None, timeout=No
                 m_notice = None
         cand = {
             "id": m.get("id"),
-            "kind": "tool" if kind == "tool" else "model",
+            "kind": "tool" if is_tool else "model",
             "model": m.get("id"),
             "state": m_state,
             "status_label": _MODEL_STATUS_LABELS.get(st, st or "近 1 小时无实测，可以试"),
             "use": use,
             "ask_first": use != "direct",
-            "api_id": "tool" if kind == "tool" else "cpa",
-            "base_url": f"{cpa_base}/tool" if kind == "tool" else f"{cpa_base}/v1",
+            "api_id": "tool" if is_tool else "cpa",
+            "base_url": f"{cpa_base}/tool" if is_tool else f"{cpa_base}/v1",
             "command": m_cmd,
             "suggested_concurrency": m.get("suggested_concurrency"),
             "note": m.get("note"),
