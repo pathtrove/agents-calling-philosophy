@@ -18,8 +18,8 @@ class ToolError(Exception):
 RETIRED_MESSAGES = {
     'vela': (
         "tool 'vela' has been retired; migrate standard judgment tasks to "
-        "'tool-call.py jev --model d3-ultra' "
-        "(flatten object states into a single string state; extractive span questions have no drop-in replacement)"
+        "'tool-call.py jev --model d3-ultra', or use 'tool-call.py jev --model mobius-1' "
+        "for object states, span/extract/verify/relation tasks when mobius-1 is enabled"
     ),
 }
 

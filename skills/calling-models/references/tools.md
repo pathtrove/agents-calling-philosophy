@@ -44,11 +44,12 @@ tool-call.py mineru --file paper.pdf --out results.jsonl --out-dir ./parsed
 
 ## jev
 
-- 能力与输入：面向分类、筛选、打分等成批判定，按题输出概率、可传图（`images`）；输入须为单字符串 `state` 与闭合题型（`noul`/`choice`/`score`）。
+- 能力与输入：面向分类、筛选、打分、抽取、核对等成批判定，按题输出概率与可选扩展字段（如 `spans`、`thresholds`）。
 - 入口：`POST /tool/jev/systemone`。
-- 输入：`state` 为字符串；`questions` 为非空对象，题型为 noul、choice、score；`model` 写在行内或用 `--model`；可选 `images`，为图片文件路径或 base64 data URI，`--max-side PIXELS` 可先缩小（需要 Pillow）。
-- 发送前本地拒收（整批都不发送）：`state` 是对象；任一题 `type` 为 `span`；模型名带上游前缀。模型名只写 id，上游由 CPA 选择。原 `vela` 工具已下线：纯判定任务可把 `context`/`answer` 展平为单字符串 `state` 后改用 `tool-call.py jev --model d3-ultra`；抽取式 `span` 题暂无直接替代。
-- 返回的 `answers` 按题给出概率。阈值按任务另定，不同模型的概率不能共用阈值。
+- 输入：`state` 为非空字符串或对象（扩展请求带 `roles`/`assets` 时可省略 `state`）；`questions` 为非空对象；`model` 写在行内或用 `--model`；可选 `images`（图片路径或 base64 data URI，`--max-side PIXELS` 可缩小）以及 `roles`/`assets`/`videos`/`pdfs`/`documents` 等扩展顶层字段原样透传。
+- 按模型区分协议（由模型后端校验）：`d3-ultra` 仅收字符串 `state` 与 `noul`/`choice`/`score`（`score` 用 `levels`）；`mobius-1` 支持 `vllm-sr/5.0`（对象 `state`、`roles`/`assets`、`span`/`extract`/`verify`/`relation` 等扩展题型，`score` 用 `criteria`、`span` 用 dict `criteria`）。当前 `mobius-1` 处于评估态，视觉/PDF/box/track 以 `GET /tool/jev/models` 返回为准。
+- 发送前本地拒收（整批都不发送）：模型名带上游前缀（模型名只写 id，上游由 CPA 选择）；缺少 `questions` 或既无有效 `state` 也无 `roles`/`assets`。原 `vela` 工具已下线：常规判定用 `d3-ultra`，对象 `state` 与 `span`/抽取类任务可在 `mobius-1` 启用时改用 `--model mobius-1`。
+- 返回保留 `answers`、`usage`、`model` 及后端给出的 `spans`/`thresholds` 等扩展顶层字段。阈值按任务另定，不同模型的概率不能共用阈值。
 - 默认 `-j 128`，超时 160 秒。
 
 输入行示例：

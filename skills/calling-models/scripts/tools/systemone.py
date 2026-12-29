@@ -45,12 +45,18 @@ def judgment_body(item, args, state, questions):
     if UPSTREAM_PREFIX.match(model):
         raise ToolError('names model %r with an upstream prefix; write the model only (the id from '
                         '--list-models), CPA chooses the upstream' % model)
-    body = {'model': model, 'state': state, 'questions': questions}
+    body = {'model': model, 'questions': questions}
+    if state is not None:
+        body['state'] = state
     if 'images' in item:
         images = item['images']
         if not isinstance(images, list):
             raise ToolError('"images" must be a list')
         body['images'] = [image_to_data_uri(image, args.max_side) for image in images]
+    for key, value in item.items():
+        if key in ('id', 'model', 'state', 'questions', 'images') or str(key).startswith('_'):
+            continue
+        body[key] = value
     return model, body
 
 
@@ -130,5 +136,8 @@ def run_judgment(client, path, prepared, args):
                 observed = response.get('model')
                 record.update(ok=True, answers=response['answers'], usage=response.get('usage'),
                               model=observed or prepared['model'], error=None)
+                for key, value in response.items():
+                    if key not in ('model', 'answers', 'usage') and key not in record:
+                        record[key] = value
                 record['_observed'] = observed
     return record

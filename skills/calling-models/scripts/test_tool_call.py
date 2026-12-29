@@ -103,7 +103,7 @@ def start_mock():
 
         def judge(self, body):
             data = json.loads(body)
-            state = data['state']
+            state = data.get('state', '')
             sample = state['answer'] if isinstance(state, dict) else state
             with mock.lock:
                 mock.counts[sample] = mock.counts.get(sample, 0) + 1
@@ -298,21 +298,64 @@ class ToolCallTests(unittest.TestCase):
         self.assertEqual(call['auth'], 'Bearer ' + KEY)
         self.assertEqual(json.loads(call['body'])['model'], 'm1')
 
-    def test_jev_refuses_object_state_before_any_call(self):
-        self.write_rows([self.row('ok1', 'normal'), self.row('obj', {'context': 'a', 'answer': 'b'})])
-        result = self.batch('jev', '--model', 'm1')
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('d3-ultra', result.stderr)
-        self.assertEqual(self.mock.calls, [])
-        self.assertFalse(self.output.exists())
+    def test_jev_forwards_object_state_span_and_ext_fields(self):
+        obj_row = self.row('obj', {'context': 'a', 'answer': 'b'})
+        span_row = self.row('span', 'normal')
+        span_row['questions'] = {'s': {'type': 'span', 'criteria': {'city': 'city name'}}}
+        roles_row = {
+            'id': 'roles1',
+            'roles': {'context': ['a'], 'answer': 'b'},
+            'assets': [{'kind': 'video', 'url': 'x'}],
+            'questions': {'v': {'type': 'verify'}},
+        }
+        self.write_rows([obj_row, span_row, roles_row])
+        result = self.batch('jev', '--model', 'mobius-1', '-j', '1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [json.loads(c['body']) for c in self.posts('/tool/jev/systemone')]
+        self.assertEqual(len(calls), 3)
+        by_id = {}
+        for rec in self.output_rows():
+            self.assertTrue(rec['ok'])
+            by_id[rec['id']] = rec
+        self.assertEqual(calls[0]['state'], {'context': 'a', 'answer': 'b'})
+        self.assertEqual(calls[1]['questions'], {'s': {'type': 'span', 'criteria': {'city': 'city name'}}})
+        self.assertNotIn('state', calls[2])
+        self.assertEqual(calls[2]['roles'], {'context': ['a'], 'answer': 'b'})
+        self.assertEqual(calls[2]['assets'], [{'kind': 'video', 'url': 'x'}])
 
-    def test_jev_refuses_span_question_before_any_call(self):
-        row = self.row('span', 'normal')
-        row['questions'] = {'s': {'type': 'span', 'criteria': ['city']}}
-        self.write_rows([row])
+    def test_jev_preserves_extra_response_fields_like_spans(self):
+        from tools import systemone
+
+        class FakeReply:
+            status = 200
+            attempts = 1
+            error = None
+            rate_limits = None
+            raw = json.dumps({
+                'model': 'vllm-sr/mobius-1',
+                'answers': {'s': {'type': 'span', 'noul': 0.8}},
+                'spans': {'s': [{'label': 'city', 'text': 'Beijing', 'start': 0, 'end': 7}]},
+                'thresholds': {'s': 0.5},
+                'usage': {'input_tokens': 10, 'output_tokens': 0},
+            }).encode('utf-8')
+
+        class FakeClient:
+            def call(self, *args, **kwargs):
+                return FakeReply()
+
+        class FakeArgs:
+            attempts = 1
+            timeout = 10.0
+
+        rec = systemone.run_judgment(FakeClient(), '/jev/systemone', {'id': 'r1', 'model': 'mobius-1', 'body': {}}, FakeArgs())
+        self.assertTrue(rec['ok'])
+        self.assertEqual(rec['spans'], {'s': [{'label': 'city', 'text': 'Beijing', 'start': 0, 'end': 7}]})
+        self.assertEqual(rec['thresholds'], {'s': 0.5})
+
+    def test_jev_refuses_missing_state_without_roles_or_assets(self):
+        self.write_rows([{'id': 'bad', 'questions': self.question()}])
         result = self.batch('jev', '--model', 'm1')
         self.assertEqual(result.returncode, 2)
-        self.assertIn('span', result.stderr)
         self.assertEqual(self.mock.calls, [])
 
     def test_jev_refuses_upstream_prefixed_model_before_any_call(self):

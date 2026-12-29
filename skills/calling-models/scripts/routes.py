@@ -99,10 +99,13 @@ def local_dir(skill_dir):
 def credentials_file(plugin_dir):
     if os.environ.get('AGENTS_CREDENTIALS_FILE'):
         return os.environ['AGENTS_CREDENTIALS_FILE']
+    stable = os.path.join(os.path.expanduser('~'), '.config', 'agents', 'credentials.env')
     root = data_root()
     if root:
-        return os.path.join(root, 'private', 'credentials.env')
-    stable = os.path.join(os.path.expanduser('~'), '.config', 'agents', 'credentials.env')
+        candidate = os.path.join(root, 'private', 'credentials.env')
+        if not os.path.isfile(candidate) and os.path.isfile(stable):
+            return stable
+        return candidate
     legacy = os.path.join(plugin_dir, 'private', 'credentials.env')
     return legacy if os.path.isfile(legacy) and not os.path.isfile(stable) else stable
 
