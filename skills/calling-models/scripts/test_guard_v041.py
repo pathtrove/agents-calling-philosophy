@@ -2557,12 +2557,16 @@ class Commit5ClosingFixesTests(unittest.TestCase):
             "/tmp/model-verify-123 local-fp -models=gpt-6-luna,gpt-6.1-sol",
             f"ssh cc-docker 'echo {encoded} | base64 -d | bash'",
             "./model-verify probe --channel fh --model gpt-6.1-sol --gateway-url http://127.0.0.1:8317",
+            "model-verify local-fp --models gpt-6.2-astra",
+            "mv2 local-fp -models=gpt-6.1-sol",
+            "model-verify probe --channel fh --model gpt-6.1-sol --gateway-url http://127.0.0.1:8317",
         ):
             with self.subTest(deny=cmd):
                 denied, r = self._run_cli(cmd)
                 self.assertTrue(denied, f"expected deny for {cmd}, got allow ({r})")
         for cmd in (
             "./model-verify local-fp --help",
+            "model-verify local-fp --help",
             "./model-verify probe --model gpt-6.1-sol --text 1,2,3",
             "grep local-fp --models gpt-6.1-sol notes.md",
             "echo local-fp --models gpt-6.1-sol",

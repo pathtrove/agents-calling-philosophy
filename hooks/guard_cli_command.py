@@ -32,7 +32,7 @@ import sys
 
 # Ultra-light fast-path trigger: avoid importing shlex/base64/pathlib/sqlite3/urllib for ordinary commands.
 _FAST_TRIGGER_RE = re.compile(
-    r"(?:codex|agy|claude|grok|dsh|llm-call|wsl-shell|\bssh\b|\bscp\b|\brsync\b|wsl-cp|"
+    r"(?:codex|agy|claude|grok|dsh|llm-call|local-fp|gateway-url|wsl-shell|\bssh\b|\bscp\b|\brsync\b|wsl-cp|"
     r"\bbase64\b|\btar\b|\bgzip\b|\bgunzip\b|\bzcat\b|\bsource\b|"
     r"\bsetsid\b|\bnohup\b|\.(?:sh|bash|zsh|py)\b|"
     r"(?:^|[\s;|&(])(?:sh|bash|zsh|dash|python3?|env)\b|"
