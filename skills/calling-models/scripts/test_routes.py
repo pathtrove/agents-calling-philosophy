@@ -329,6 +329,12 @@ class CredentialsFileTests(RouteTestCase):
         self.assertEqual(routes.credentials_file(str(self.root / 'plugin')),
                          str(self.root / 'data' / 'private' / 'credentials.env'))
 
+    def test_data_root_missing_falls_back_to_home_config(self):
+        os.environ['PLUGIN_DATA'] = str(self.root / 'empty-plugin-data')
+        stable = self.home / '.config' / 'agents' / 'credentials.env'
+        self.put(stable, 'OPENAI_LOCAL_8317_TOKEN=tok\n')
+        self.assertEqual(routes.credentials_file(str(self.root / 'plugin')), str(stable))
+
     def test_only_legacy_plugin_file_exists(self):
         legacy = self.root / 'plugin' / 'private' / 'credentials.env'
         self.put(legacy, 'OPENAI_LOCAL_8317_TOKEN=x\n')

@@ -1,7 +1,9 @@
 """Tool jev: judgment (systemone) through the jev-* gateways.
 
-Input line: {"id", "state": "<text>", "questions": {...}, "model"?: "<id>", "images"?: [<path or data URI>]}.
-Object states and span questions are refused here (the retired vela tool is no longer available).
+Input line: {"id", "state"?: "<text>" | {...}, "questions": {...}, "model"?: "<id>",
+"images"?: [<path or data URI>], ...}. Extended top-level fields such as roles, assets,
+videos, pdfs, or documents and extension question types (span, extract, verify, relation,
+box, track, set) are forwarded unchanged so each model backend validates its own schema.
 """
 from tools import ToolError
 from tools import systemone
@@ -22,18 +24,26 @@ def check_args(args):
 
 
 def prepare(item, args):
-    state = item.get('state')
-    if isinstance(state, dict):
-        raise ToolError('object states (context/answer) are rejected by /tool/jev/systemone '
-                        '(vela has been retired); flatten context and answer into a single string "state" '
-                        'and call: tool-call.py jev --model d3-ultra')
-    if not isinstance(state, str) or not state.strip():
-        raise ToolError('needs a nonempty string "state"')
+    has_ext_context = (
+        (isinstance(item.get('roles'), (dict, list)) and bool(item.get('roles')))
+        or (isinstance(item.get('assets'), (dict, list)) and bool(item.get('assets')))
+    )
+    if 'state' in item and item['state'] is not None:
+        state = item['state']
+        if isinstance(state, str):
+            if not state.strip():
+                raise ToolError('needs a nonempty string or object "state"')
+        elif isinstance(state, dict):
+            if not state:
+                raise ToolError('needs a nonempty string or object "state"')
+        else:
+            raise ToolError('needs a nonempty string or object "state"')
+    elif has_ext_context:
+        state = None
+    else:
+        raise ToolError('needs a nonempty "state" (string or object) or nonempty "roles"/"assets"')
     questions = item.get('questions')
     systemone.check_questions(questions)
-    if any(isinstance(q, dict) and q.get('type') == 'span' for q in questions.values()):
-        raise ToolError('span questions are rejected by /tool/jev/systemone '
-                        '(vela has been retired); there is no drop-in replacement for extractive span tasks')
     model, body = systemone.judgment_body(item, args, state, questions)
     return {'model': model, 'body': body, 'preview': body}
 
